@@ -59,3 +59,63 @@ class DashboardHTTPTests(unittest.TestCase):
         client.request(method, path, None if body is None else json.dumps(body), headers or {})
         response = client.getresponse()
         return response.status, json.loads(response.read()), dict(response.getheaders())
+
+
+    def test_bad_requests_and_unavailable_snapshots(self):
+        from unittest import mock
+
+        snapshot = mock.Mock(side_effect=OSError("private path"))
+        with DashboardServer(0, snapshot) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.connection(server) as client:
+                    status, _, _ = self.request(client, "GET", "/api/factory", headers={"Host": "wrong.invalid"})
+                    self.assertEqual(status, 403)
+                    status, _, _ = self.request(client, "GET", "/missing")
+                    self.assertEqual(status, 404)
+                    client.request("GET", "/")
+                    page = client.getresponse()
+                    self.assertEqual(page.status, 200)
+                    self.assertIn("nonce-", page.getheader("Content-Security-Policy"))
+                    self.assertIn(b"100xPrism Factory", page.read())
+                    origin = {"Origin": server.origin}
+                    status, _, _ = self.request(client, "POST", "/missing", {}, origin)
+                    self.assertEqual(status, 404)
+                    status, _, _ = self.request(client, "POST", "/api/session", {"token": "wrong"}, origin)
+                    self.assertEqual(status, 401)
+                    status, _, _ = self.request(client, "POST", "/api/session", {"token": "x" * 4096}, origin)
+                    self.assertEqual(status, 400)
+                    _, _, headers = self.request(client, "POST", "/api/session", {"token": server.token}, origin)
+                    cookie = {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
+                    status, body, _ = self.request(client, "GET", "/api/factory", headers=cookie)
+                    self.assertEqual((status, body), (503, {"error": "factory data unavailable"}))
+                    status, _, _ = self.request(client, "POST", "/api/session", {}, {**cookie, **origin})
+                    self.assertEqual(status, 200)
+                snapshot.assert_called_once()
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_dashboard_entry_point_selects_the_demo_snapshot(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from dashboard_server import serve
+
+        with mock.patch("dashboard_server.DashboardServer") as server, mock.patch("dashboard_server.webbrowser.open",
+                                                                                   return_value=True):
+            conn = server.return_value.__enter__.return_value
+            conn.origin = "http://127.0.0.1:8000"
+            conn.url = conn.origin + "/#token=fixture"
+            conn.serve_forever.side_effect = KeyboardInterrupt
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(serve(0, open_browser=False, demo=True), 0)
+            snapshot = server.call_args.args[1]()
+            self.assertEqual([r["epic_status"] for r in snapshot["demo_runs"]], ["verified", "open"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(serve(0, open_browser=True, demo=False), 0)
+
+    def test_unknown_rollout_demo_is_rejected(self):
+        with self.assertRaises(ValueError):
+            run_demo("unexpected")
