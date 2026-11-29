@@ -14,10 +14,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    env:
-      FACTORY_REGISTRY: ${{ runner.temp }}/factory-registry.json
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+        env:
+          FACTORY_REGISTRY: ${{ runner.temp }}/factory-registry.json
       - run: ./bin/100xprism-factory demo healthy
       - run: ./bin/100xprism-factory demo rollback
