@@ -702,21 +702,24 @@ class HandoffLifecycleTests(RunnerTestCase):
         self.assertFalse(self.runner.block_task("TASK-1", "x", decision="y"))
         self.assertEqual(self.task_state(), "cancelled")
 
-    def make_idle(self, inv, seconds=3600):
-        old = time.time() - seconds
-        log = Path(inv["inbox"]) / "session.log"
-        log.touch()
-        os.utime(log, (old, old))
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime(old))
-        self.store.conn.execute("UPDATE invocations SET started_at = ? WHERE id = ?", (stamp, inv["id"]))
+    def idle_runner(self, **kw):
+        clock = {"t": 1000.0}
+        return self.make_runner(idle_timeout=600, monotonic=lambda: clock["t"], **kw), clock
 
     def test_idle_worker_is_stopped_requeued_then_blocked_on_repeat(self):
         self.mode = "hang"
-        runner = self.make_runner(idle_timeout=600)
+        runner, clock = self.idle_runner()
         attempt = runner.start_attempt("TASK-1")
         inv = runner.launch(attempt["id"], "worker")
-        self.assertEqual(runner.enforce_idle(), [], "a fresh session is not idle")
-        self.make_idle(inv)
+        log = Path(inv["inbox"]) / "session.log"
+        self.assertEqual(runner.enforce_idle(), [], "the first look only records a baseline")
+        clock["t"] += 590
+        with open(log, "a") as fh:
+            fh.write('{"type": "assistant"}\n')  # progress resets the clock
+        self.assertEqual(runner.enforce_idle(), [])
+        clock["t"] += 599
+        self.assertEqual(runner.enforce_idle(), [])
+        clock["t"] += 2
         handle = runner._handle(self.inv_row(inv["id"]))
         self.assertEqual(runner.enforce_idle(), [inv["id"]])
         self.assertFalse(sessions.is_owned_alive(handle))
@@ -729,23 +732,113 @@ class HandoffLifecycleTests(RunnerTestCase):
         # A second idle session in a row blocks the task for the owner.
         attempt = runner.start_attempt("TASK-1")
         inv = runner.launch(attempt["id"], "worker")
-        self.make_idle(inv)
         runner.enforce_idle()
+        clock["t"] += 601
+        self.assertEqual(runner.enforce_idle(), [inv["id"]])
         task = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
         self.assertEqual((task["state"], task["blocked_reason"]), ("blocked", "session_exited_without_handoff"))
 
-    def test_idle_check_skips_finished_sessions_and_can_be_disabled(self):
+    def test_sleep_and_restarts_do_not_count_as_idle(self):
         self.mode = "hang"
-        runner = self.make_runner(idle_timeout=600)
+        runner, clock = self.idle_runner()
         attempt = runner.start_attempt("TASK-1")
         inv = runner.launch(attempt["id"], "worker")
-        self.make_idle(inv)
+        # Old file and start times (a sleeping Mac, or a session from before a restart) do not matter:
+        old = time.time() - 7200
+        os.utime(Path(inv["inbox"]) / "session.log", (old, old))
+        self.store.conn.execute("UPDATE invocations SET started_at = '2000-01-01T00:00:00.000000Z' WHERE id = ?",
+                                (inv["id"],))
+        self.assertEqual(runner.enforce_idle(), [])
+        restarted, _ = self.idle_runner()
+        self.assertEqual(restarted.enforce_idle(), [], "a new controller starts a fresh baseline")
         self.assertEqual(self.make_runner(idle_timeout=0).enforce_idle(), [])
-        runner.handoff_path(inv["id"]).write_text("{}")  # written, not yet accepted
-        self.assertEqual(runner.enforce_idle(), [], "a session that handed off is left for reconcile")
-        runner.handoff_path(inv["id"]).unlink()
-        (Path(inv["inbox"]) / "session.log").unlink()  # no output at all: idle since it started
-        self.assertEqual(runner.enforce_idle(), [inv["id"]])
+        runner.shutdown_invocation(inv["id"])
+        clock["t"] += 601
+        self.assertEqual(runner.enforce_idle(), [])
+        self.assertEqual(runner._log_seen, {}, "baselines of ended sessions are dropped")
+
+    def test_idle_check_respects_handoffs_and_pending_cleanup(self):
+        self.mode = "hang"
+        runner, clock = self.idle_runner()
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        runner.enforce_idle()
+        clock["t"] += 601
+        runner.handoff_path(inv["id"]).write_text("{}")  # written, waiting to be judged
+        self.assertEqual(runner.enforce_idle(), [])
+        with self.store.transaction() as conn:
+            runner._event(conn, "handoff.rejected", "invocation", inv["id"], {"code": "x"})
+        self.store.conn.execute("UPDATE invocations SET cleanup_status = 'pending' WHERE id = ?", (inv["id"],))
+        self.assertEqual(runner.enforce_idle(), [], "reconcile owns sessions with pending cleanup")
+        self.store.conn.execute("UPDATE invocations SET cleanup_status = 'none' WHERE id = ?", (inv["id"],))
+        self.assertEqual(runner.enforce_idle(), [], "the dropped baseline starts again")
+        clock["t"] += 601
+        # A rejected handoff no longer shields the session; the rejected file is not accepted either.
+        with mock.patch.object(Runner, "accept_handoff", autospec=True,
+                               side_effect=Conflict("handoff_invalid", "bad")) as accept:
+            self.assertEqual(runner.enforce_idle(), [inv["id"]])
+        accept.assert_called_once()
+        self.assertEqual(self.task_state(), "queued")
+
+    def test_a_handoff_written_while_stopping_is_accepted(self):
+        self.mode = "hang"
+        runner, clock = self.idle_runner()
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        runner.enforce_idle()
+        clock["t"] += 601
+        real_shutdown = Runner.shutdown_invocation
+
+        def shutdown_then_handoff(self_, inv_id):
+            out = real_shutdown(self_, inv_id)
+            self_.handoff_path(inv_id).write_text("{}")
+            return out
+
+        with mock.patch.object(Runner, "shutdown_invocation", autospec=True, side_effect=shutdown_then_handoff), \
+                mock.patch.object(Runner, "accept_handoff", autospec=True, return_value={"accepted": True}) as accept, \
+                mock.patch.object(Runner, "_settle_without_handoff", autospec=True) as settle:
+            self.assertEqual(runner.enforce_idle(), [inv["id"]])
+        accept.assert_called_once_with(runner, inv["id"], shutdown=False)
+        settle.assert_not_called()
+
+    def test_unconfirmed_stop_is_not_reported_again(self):
+        self.mode = "hang"
+        runner, clock = self.idle_runner()
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        runner.enforce_idle()
+        clock["t"] += 601
+        with mock.patch.object(Runner, "shutdown_invocation", autospec=True, return_value={"confirmed": False}):
+            self.assertEqual(runner.enforce_idle(), [])
+        runner.shutdown_invocation(inv["id"])
+
+    def test_idle_check_only_sees_its_own_repo(self):
+        self.mode = "hang"
+        runner, clock = self.idle_runner()
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        runner.enforce_idle()
+        clock["t"] += 601
+        self.store.conn.execute("INSERT INTO repos (canonical, origin_url, confirmed_at, created_at)"
+                                " VALUES ('github.com/other/repo', 'x', 'now', 'now')")
+        other = self.store.conn.execute("SELECT id FROM repos WHERE canonical = 'github.com/other/repo'").fetchone()[0]
+        mine = runner.repo_id
+        self.store.conn.execute("UPDATE tasks SET repo_id = ? WHERE task_id = 'TASK-1'", (other,))
+        self.assertEqual(runner.enforce_idle(), [], "another repo's session is never touched")
+        self.store.conn.execute("UPDATE tasks SET repo_id = ? WHERE task_id = 'TASK-1'", (mine,))
+        runner.shutdown_invocation(inv["id"])
+
+    def test_a_session_timeout_counts_toward_the_repeat_block(self):
+        self.mode = "hang"
+        runner, clock = self.idle_runner()
+        attempt = runner.start_attempt("TASK-1")
+        runner.end_attempt(attempt["id"], status="failed", outcome="session_timeout", task_state="queued")
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        runner.enforce_idle()
+        clock["t"] += 601
+        runner.enforce_idle()
+        self.assertEqual(self.task_state(), "blocked")
 
     def test_attached_view_is_recorded_as_the_terminal(self):
         self.mode = "hang"

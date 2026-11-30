@@ -24,6 +24,7 @@ import os
 import secrets
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -152,7 +153,8 @@ class Runner:
                  launcher=None, command: Callable[[LaunchSpec], list[str]] | None = None,
                  lease_seconds: int = 3600, session_timeout: int = 3600, grace: float = 10.0,
                  notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None,
-                 carry_login: bool = True, idle_timeout: int = DEFAULT_IDLE_TIMEOUT):
+                 carry_login: bool = True, idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+                 monotonic: Callable[[], float] | None = None):
         self.store = store
         self.repo = repo
         self.root = Path(root)
@@ -165,6 +167,10 @@ class Runner:
         self.lease_seconds = lease_seconds
         self.session_timeout = session_timeout
         self.idle_timeout = idle_timeout  # seconds without new session.log output; 0 disables
+        # Idle time is measured from this controller's own observations on a monotonic clock,
+        # which does not advance while macOS sleeps: a closed lid never makes sessions look idle.
+        self.monotonic = monotonic or time.monotonic
+        self._log_seen: dict[str, tuple[int, float]] = {}  # invocation -> (log size, monotonic time it changed)
         self.grace = grace
         self.notifier = notifier or (lambda event: None)
         self.carry_login = carry_login  # sessions use the operator's Claude Code subscription login
@@ -766,7 +772,7 @@ class Runner:
             prior = self.store.conn.execute(
                 "SELECT outcome FROM attempts WHERE task_pk = ? AND id != ? AND status != 'active'"
                 " ORDER BY id DESC LIMIT 1", (attempt["task_pk"], attempt["id"])).fetchone()
-            repeated = prior is not None and prior["outcome"] == "exited_without_handoff"
+            repeated = prior is not None and prior["outcome"] in ("exited_without_handoff", "session_timeout")
         else:
             repeated = self.store.conn.execute(
                 "SELECT 1 FROM events e JOIN invocations i ON i.id = e.entity_id WHERE e.type = 'session.no_handoff'"
@@ -809,37 +815,61 @@ class Runner:
         return timed_out
 
     def enforce_idle(self) -> list[str]:
-        """Stop sessions whose log has not changed for ``idle_timeout`` seconds.
+        """Stop this repo's sessions whose log has not grown for ``idle_timeout`` seconds.
 
+        Growth is observed by this controller on a monotonic clock, so sleep and controller
+        restarts never count as idle time (a restarted controller starts a fresh baseline).
         An idle session is settled like one that exited without a handoff: a worker's task is
         requeued once and blocked if it happens again, and a reviewer is relaunched on the same
-        attempt. A session that already wrote its handoff is left for reconcile to accept.
+        attempt. A session whose handoff is waiting to be judged is left for reconcile; a
+        handoff that appears while the session is being stopped is still accepted.
         """
         if not self.idle_timeout:
             return []
-        now = self._now()
+        now = self.monotonic()
+        rows = self.store.conn.execute(
+            "SELECT i.id FROM invocations i JOIN attempts a ON a.id = i.attempt_id JOIN tasks t ON t.id = a.task_pk"
+            " WHERE t.repo_id = ? AND i.status = 'running' AND i.pid IS NOT NULL AND i.cleanup_status != 'pending'",
+            (self.repo_id,)).fetchall()
+        live = {row["id"] for row in rows}
+        for gone in set(self._log_seen) - live:
+            del self._log_seen[gone]
         stopped = []
-        for row in self.store.conn.execute(
-                "SELECT id FROM invocations WHERE status = 'running' AND pid IS NOT NULL").fetchall():
-            inv = self._invocation(row["id"])
-            inbox = Path(inv["inbox"])
-            if (inbox / f"{inv['worktree_name']}{worktrees.HANDOFF_SUFFIX}").exists():
-                continue
-            last = _parse_ts(inv["started_at"])
+        for inv_id in sorted(live):
+            inv = self._invocation(inv_id)
             try:
-                last = max(last, _dt.datetime.fromtimestamp((inbox / "session.log").stat().st_mtime, _dt.timezone.utc))
+                size = (Path(inv["inbox"]) / "session.log").stat().st_size
             except OSError:
-                pass
-            idle = (now - last).total_seconds()
-            if idle < self.idle_timeout:
+                size = -1
+            seen = self._log_seen.get(inv_id)
+            if seen is None or seen[0] != size:
+                self._log_seen[inv_id] = (size, now)
+                continue
+            if now - seen[1] < self.idle_timeout or self._handoff_pending(inv):
                 continue
             with self.store.transaction() as conn:
-                self._event(conn, "session.idle_timeout", "invocation", inv["id"],
-                            {"role": inv["role"], "idle_seconds": int(idle), "limit_seconds": self.idle_timeout})
-            if self.shutdown_invocation(inv["id"])["confirmed"]:
-                self._settle_without_handoff(self._invocation(inv["id"]))
-            stopped.append(inv["id"])
+                self._event(conn, "session.idle_timeout", "invocation", inv_id,
+                            {"role": inv["role"], "idle_seconds": int(now - seen[1]), "limit_seconds": self.idle_timeout})
+            if not self.shutdown_invocation(inv_id)["confirmed"]:
+                continue  # cleanup is pending; reconcile retries it and settles the session
+            del self._log_seen[inv_id]
+            stopped.append(inv_id)
+            if self.handoff_path(inv_id).is_file():  # written while it was being stopped
+                try:
+                    self.accept_handoff(inv_id, shutdown=False)
+                    continue
+                except (Conflict, InvalidInput):
+                    pass
+            self._settle_without_handoff(self._invocation(inv_id))
         return stopped
+
+    def _handoff_pending(self, inv) -> bool:
+        """A handoff file exists and has not been rejected since it was written."""
+        path = Path(inv["inbox"]) / f"{inv['worktree_name']}{worktrees.HANDOFF_SUFFIX}"
+        if not path.is_file():
+            return False
+        return self.store.conn.execute(
+            "SELECT 1 FROM events WHERE type = 'handoff.rejected' AND entity_id = ?", (inv["id"],)).fetchone() is None
 
     def expire_leases(self) -> list[int]:
         expired = []
