@@ -140,7 +140,8 @@ class FakeGitHub:
         self._maybe_fail("get_issue")
         return self.issues.get(int(number))
 
-    def create_deployment(self, *, ref: str, environment: str, description: str) -> dict:
+    def create_deployment(self, *, ref: str, environment: str, description: str,
+                          required_contexts: list[str] | None = None) -> dict:
         self._maybe_fail("create_deployment")
         if getattr(self, "refuse_deployments", False):
             from prism_factory.errors import Conflict

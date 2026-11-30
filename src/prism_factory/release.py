@@ -384,7 +384,8 @@ class ReleaseController:
         if self.gh is not None and hasattr(self.gh, "create_deployment") and "github_deployment" not in ev:
             try:
                 dep = self.gh.create_deployment(ref=rel["sha"], environment=policy.target,
-                                                description=f"Factory {ev.get('kind', 'release')} {rel['artifact_digest']}")
+                                                description=f"Factory {ev.get('kind', 'release')} {rel['artifact_digest']}",
+                                                required_contexts=policy.extra.get("required_contexts"))
             except Conflict as exc:
                 return self._save(release_id, status="failed", decision=exc.message, protected_ci="refused")
             rel = self._save(release_id, github_deployment={"id": dep.get("id"), "environment": policy.target})

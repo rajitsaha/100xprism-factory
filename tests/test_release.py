@@ -437,7 +437,8 @@ class GhCliDeploymentTests(IsolatedTestCase):
 
         os.environ["FACTORY_GH_BIN"] = str(write_exe(self.bin / "gh", script))
         gh = GhCli("example/checkout")
-        self.assertEqual(gh.create_deployment(ref="a" * 40, environment="staging", description="d")["id"], 77)
+        self.assertEqual(gh.create_deployment(ref="a" * 40, environment="staging", description="d",
+                                              required_contexts=["test"])["id"], 77)
         with self.assertRaises(Conflict) as caught:
             gh.create_deployment(ref="bad", environment="staging", description="d")
         self.assertEqual(caught.exception.code, "protected_ci_refused")
@@ -448,6 +449,7 @@ class GhCliDeploymentTests(IsolatedTestCase):
         dep = next(c for c in calls if c[1].endswith("/deployments"))
         self.assertIn("environment=staging", dep)
         self.assertIn("auto_merge=false", dep)
+        self.assertIn("required_contexts[]=test", dep)
 
 
 @unittest.skipUnless(_docker_ready(), "needs Docker and the local postgres:16-alpine image")

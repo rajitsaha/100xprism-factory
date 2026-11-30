@@ -101,7 +101,8 @@ class GitHub(Protocol):
 
     def get_issue(self, number: int) -> Issue | None: ...
 
-    def create_deployment(self, *, ref: str, environment: str, description: str) -> dict: ...
+    def create_deployment(self, *, ref: str, environment: str, description: str,
+                          required_contexts: list[str] | None = None) -> dict: ...
 
     def set_deployment_status(self, deployment_id: int, *, state: str, description: str) -> None: ...
 
@@ -279,13 +280,20 @@ class GhCli:
         return Issue(row["number"], row["title"], row["body"], row["url"], row.get("state", "OPEN"),
                      (row.get("author") or {}).get("login"))
 
-    def create_deployment(self, *, ref: str, environment: str, description: str) -> dict:
-        """Register a deployment. GitHub refuses it (409) unless the ref's required checks pass."""
+    def create_deployment(self, *, ref: str, environment: str, description: str,
+                          required_contexts: list[str] | None = None) -> dict:
+        """Register a deployment. GitHub refuses it (409) unless the required checks passed on ``ref``.
+
+        With ``required_contexts`` the checks are named explicitly (this works without branch
+        protection); otherwise GitHub uses the branch's required status checks.
+        """
+        args = ["api", f"repos/{self.slug}/deployments", "--method", "POST", "-f", f"ref={ref}",
+                "-f", f"environment={environment}", "-f", f"description={description[:140]}",
+                "-F", "auto_merge=false", "-F", "production_environment=false", "-F", "transient_environment=false"]
+        for context in required_contexts or []:
+            args += ["-f", f"required_contexts[]={context}"]
         try:
-            return self._json(["api", f"repos/{self.slug}/deployments", "--method", "POST",
-                               "-f", f"ref={ref}", "-f", f"environment={environment}",
-                               "-f", f"description={description[:140]}", "-F", "auto_merge=false",
-                               "-F", "production_environment=false", "-F", "transient_environment=false"]) or {}
+            return self._json(args) or {}
         except FactoryError as exc:
             if "409" in exc.message or "Conflict" in exc.message:
                 raise Conflict("protected_ci_refused", f"GitHub refused the {environment} deployment of {ref[:12]}: "
