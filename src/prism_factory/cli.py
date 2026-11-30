@@ -324,6 +324,27 @@ def _dashboard(ctx: Context, args) -> dict:
     return envelope(ctx, "ok", "dashboard_stopped", url=server.url.split("#")[0], port=server.port)
 
 
+@command("cleanup", capability=WORKER_LAUNCH)
+def _cleanup(ctx: Context, args) -> dict:
+    """REL-02: remove an epic's worktrees after its verified release, or a task's on owner request."""
+    import getpass
+    from pathlib import Path
+
+    from . import cleanup
+
+    with _open_controller(ctx, args) as c:
+        root = Path(c.repo.root)
+        if args.task:
+            out = cleanup.owner_cleanup(c.store, repo=c.repo.canonical, task_id=args.task, main_root=root,
+                                        owner=args.owner or getpass.getuser())
+            return envelope(ctx, "ok", "task_cleanup", repo=c.repo.canonical, **out)
+        if not args.epic_id:
+            raise InvalidInput("invalid_arguments", "Pass EPIC-<n> (after a verified release) or --task TASK-<n>.")
+        out = cleanup.cleanup_after_release(c.store, repo=c.repo.canonical, epic_id=args.epic_id, main_root=root,
+                                            target=args.target)
+        return envelope(ctx, "ok", "release_cleanup", repo=c.repo.canonical, **out)
+
+
 def _sleeper(interval: float):
     import time
 
@@ -459,6 +480,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=0)
     p.add_argument("--max-seconds", type=float, default=None, help=argparse.SUPPRESS)
     p.set_defaults(handler="dashboard")
+
+    p = sub.add_parser("cleanup", help="Remove worktrees after a verified release (REL-02) or on owner request")
+    p.add_argument("epic_id", type=_epic_arg, nargs="?", default=None)
+    p.add_argument("--task", type=_task_id, default=None, help="Owner cleanup of a cancelled or abandoned task")
+    p.add_argument("--target", default="staging")
+    p.add_argument("--owner", default=None)
+    p.add_argument("--repo", default=".")
+    p.add_argument("--json", action="store_true", help="JSON output (always on)")
+    p.set_defaults(handler="cleanup")
 
     p = sub.add_parser("run", help="Drive an approved epic until every task is verified")
     p.add_argument("epic_id", type=_epic_arg)

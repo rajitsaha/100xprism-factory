@@ -28,7 +28,8 @@ MIGRATION_DIR = "migrations/sqlite"
 _MIGRATION_NAME = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
 REQUIRED_TABLES = ("schema_migrations", "repos", "epics", "plan_revisions", "tasks", "events", "external_actions",
                    "worktrees", "attempts", "invocations", "handoffs", "evidence", "ci_failures", "usage",
-                   "usage_fields", "usage_reports", "usage_conflicts", "pr_allocations", "infra_costs")
+                   "usage_fields", "usage_reports", "usage_conflicts", "pr_allocations", "infra_costs",
+                   "releases", "closeouts")
 
 
 def utcnow() -> str:
