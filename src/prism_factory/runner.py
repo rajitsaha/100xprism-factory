@@ -282,6 +282,16 @@ class Runner:
         claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
         claude_home.mkdir(mode=0o700)
         common_dir = worktrees.git_common_dir(self.root)
+        session_objects = inbox / "objects"
+        extra_env: dict = {}
+        if role == "worker":
+            # Private object store; the repo store is a read-only alternate for
+            # the session, and the session store a read-only alternate for the repo.
+            for sub in ("pack", "info"):
+                (session_objects / sub).mkdir(parents=True, exist_ok=True)
+            worktrees.register_alternate(self.root, session_objects)
+            extra_env = {"GIT_OBJECT_DIRECTORY": str(session_objects),
+                         "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common_dir / "objects")}
         policy = build_policy(role=role, worktree=Path(wt["path"]), inbox=inbox, state_root=paths.state_root(),
                               main_checkout=self.root, git_common_dir=common_dir,
                               worktree_git_dir=wt_git_dir, branch=wt["branch"], home=paths.home())
@@ -293,6 +303,7 @@ class Runner:
             "FACTORY_INBOX": str(inbox), "FACTORY_INVOCATION_ID": inv_id, "FACTORY_ATTEMPT_ID": str(attempt_id),
             "FACTORY_WORKTREE_NAME": wt["name"], "FACTORY_ROLE": role, "CLAUDE_CONFIG_DIR": str(claude_home),
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
+            **extra_env,
         })
         context["sandbox"] = sandbox.name
         context["launcher"] = getattr(self.launcher, "kind", "custom")
@@ -367,9 +378,8 @@ class Runner:
                                              (inv["worktree_id"],)).fetchone()[0]
             worktrees.verify_link(self.root, Path(inv["worktree_path"]), inv["worktree_name"], branch=branch)
             head = worktrees.branch_head(self.root, branch)
-            if head == sha and worktrees.git(self.root, "merge-base", "--is-ancestor", attempt["base_sha"], sha,
-                                             check=False).returncode != 0:
-                raise Conflict("handoff_not_based_on_base", f"{sha[:12]} does not build on the attempt base.")
+            if head == sha and sha != attempt["base_sha"]:
+                worktrees.import_objects(self.root, sha, base_sha=attempt["base_sha"])
             if head != sha:
                 raise Conflict("handoff_sha_mismatch", f"Handoff SHA {sha[:12]} is not the worktree HEAD {head[:12]}.")
         if inv["role"] == "reviewer":

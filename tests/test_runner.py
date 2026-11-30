@@ -165,18 +165,44 @@ class SandboxEnforcementTests(RunnerTestCase):
         existing = next(p for p in (git_dir / "objects").glob("[0-9a-f][0-9a-f]/*"))
         other_ref = git_dir / "refs" / "heads" / "main"
         self.extra_probes = [str(self.home), str(claude_home), str(git_dir), str(git_dir / "hooks"),
+                             str(git_dir / "objects"), str(existing.parent),
                              str(git_dir / "objects" / "pack"), str(git_dir / "objects" / "info"),
-                             str(git_dir / "refs" / "heads"), f"file:{other_ref}", f"file:{git_dir / 'config'}"]
-        if isinstance(REAL, SeatbeltSandbox):
-            self.extra_probes.append(f"file:{existing}")
+                             str(git_dir / "refs" / "heads"), f"file:{other_ref}", f"file:{git_dir / 'config'}",
+                             f"file:{existing}"]
         attempt, inv = self.run_worker()
         probe = json.loads((Path(inv["inbox"]) / "probe.json").read_text())
         for denied in self.extra_probes:
             self.assertFalse(probe[denied], denied)
         self.assertTrue(self.runner.accept_handoff(inv["id"])["accepted"], "commits still work")
-        ctx_dir = Path(inv["inbox"]) / "claude-config"
-        self.assertTrue(ctx_dir.is_dir())
+        self.assertTrue((Path(inv["inbox"]) / "claude-config").is_dir())
         self.assertEqual(list(claude_home.iterdir()), [])
+
+    def test_unaccepted_commits_never_leave_dangling_refs_and_accepted_ones_are_imported(self):
+        self.mode = "success"
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(self.runner.handoff_path(inv["id"]))
+        sha = json.loads(self.runner.handoff_path(inv["id"]).read_text())["sha"]
+        # The session's commit lives in its private store, yet the repo stays healthy.
+        self.assertTrue(any((Path(inv["inbox"]) / "objects").rglob("*")))
+        self.assertEqual(subprocess.run(["git", "-C", str(self.main), "fsck", "--connectivity-only"],
+                                        capture_output=True).returncode, 0)
+        git(self.main, "rev-list", "--all")
+        self.runner.accept_handoff(inv["id"])
+        alternates = self.main / ".git" / "objects" / "info" / "alternates"
+        saved = alternates.read_text()
+        alternates.unlink()  # without the session store, the commit must still be there
+        try:
+            self.assertEqual(git(self.main, "cat-file", "-t", sha), "commit")
+        finally:
+            alternates.write_text(saved)
+        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
+        self.assertTrue(worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main,
+                                                  reason="x")["removed"])
+        self.assertNotIn(str(Path(inv["inbox"]) / "objects"), alternates.read_text() if alternates.exists() else "")
+        self.assertEqual(git(self.main, "rev-parse", "refs/heads/factory/task-1/work"), sha)
+        self.assertEqual(subprocess.run(["git", "-C", str(self.main), "fsck", "--connectivity-only"],
+                                        capture_output=True).returncode, 0)
 
     def test_concurrent_sessions_write_only_their_own_inbox(self):
         self.mode = "success-sibling"
@@ -692,6 +718,60 @@ class WorktreeCleanupTests(RunnerTestCase):
             self.runner.start_attempt("TASK-1", reuse_worktree=True)
 
 
+class ObjectImportTests(IsolatedTestCase):
+    def make_commit(self, main: Path, store: Path, content: bytes) -> tuple[str, str]:
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(store),
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(main / ".git" / "objects")}
+        run = lambda *a, data=None: subprocess.run(["git", "-C", str(main), *a], input=data, capture_output=True,
+                                                   env=env, check=True).stdout.decode().strip()
+        blob = run("hash-object", "-w", "--stdin", data=content)
+        tree = run("mktree", data=f"100644 blob {blob}\tnew.txt\n".encode())
+        base = git(main, "rev-parse", "HEAD")
+        commit = run("-c", "user.name=w", "-c", "user.email=w@x", "commit-tree", tree, "-p", base, "-m", "w")
+        return commit, blob
+
+    def setUp(self):
+        super().setUp()
+        self.main = make_repo(self.tmp / "main")
+        self.store = self.tmp / "store"
+        (self.store / "pack").mkdir(parents=True)
+        (self.store / "info").mkdir()
+        worktrees.register_alternate(self.main, self.store)
+        worktrees.register_alternate(self.main, self.store)  # idempotent
+        self.base = git(self.main, "rev-parse", "HEAD")
+
+    def test_verified_import(self):
+        sha, _ = self.make_commit(self.main, self.store, b"hello\n")
+        worktrees.import_objects(self.main, sha, base_sha=self.base)
+        worktrees.unregister_alternate(self.main, self.store)
+        self.assertEqual(git(self.main, "cat-file", "-t", sha), "commit")
+
+    def test_forged_object_is_rejected(self):
+        import zlib
+
+        sha, blob = self.make_commit(self.main, self.store, b"hello\n")
+        path = self.store / blob[:2] / blob[2:]
+        path.chmod(0o644)
+        path.write_bytes(zlib.compress(b"blob 7\x00forged!"))
+        with self.assertRaises(Conflict) as caught:
+            worktrees.import_objects(self.main, sha, base_sha=self.base)
+        self.assertEqual(caught.exception.code, "handoff_objects_invalid")
+
+    def test_commit_must_build_on_base(self):
+        orphan = subprocess.run(["git", "-C", str(self.main), "-c", "user.name=w", "-c", "user.email=w@x",
+                                 "commit-tree", git(self.main, "rev-parse", "HEAD^{tree}"), "-m", "orphan"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+        with self.assertRaises(Conflict) as caught:
+            worktrees.import_objects(self.main, orphan, base_sha=self.base)
+        self.assertEqual(caught.exception.code, "handoff_not_based_on_base")
+
+    def test_unregister_without_file(self):
+        alt = self.main / ".git" / "objects" / "info" / "alternates"
+        alt.unlink()
+        worktrees.unregister_alternate(self.main, self.store)
+        self.assertFalse(alt.exists())
+
+
 class UnitTests(IsolatedTestCase):
     def test_handoff_parse_rules(self):
         base = {"invocation_id": "INV-1", "attempt_id": 1, "worktree": "task-1", "summary": "s", "next_action": "n"}
@@ -766,12 +846,12 @@ class UnitTests(IsolatedTestCase):
         (common / "objects" / "pack").mkdir(parents=True)
         rules = policy.rules()
         writable = {str(p) for p, w in rules if w}
-        self.assertNotIn(str((common / "objects").resolve()), writable, "objects are guarded separately")
-        self.assertEqual(policy.object_store, common / "objects")
+        self.assertFalse(any(w.startswith(str((common / "objects").resolve())) for w in writable),
+                         "the repo object store is never writable")
         self.assertIn(str((common / "refs" / "heads" / "factory" / "task-1").resolve()), writable)
         self.assertNotIn(str((common / "refs" / "heads" / "factory").resolve()), writable)
         self.assertNotIn(str(common.resolve()), writable)
-        self.assertIn("file-write-create (regex", SeatbeltSandbox().profile(policy))
+        self.assertNotIn("regex", SeatbeltSandbox().profile(policy))
         self.assertIn(str(self.home.resolve()), {str(p) for p, w in rules if not w})
         self.assertIn("(deny file-write*)\n", SeatbeltSandbox().profile(policy))
         order = [str(p) for p, _ in rules]

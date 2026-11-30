@@ -7,13 +7,11 @@ session it wraps the command in an OS sandbox whose write policy is:
 * allowed: the task worktree (workers only), the session's own inbox (which
   also holds the session's private Claude config directory), temp dirs,
   ``/dev``, and only the Git metadata a commit needs: this task's own
-  ``factory/<task>/`` ref and reflog directory, its worktree git dir, and the
-  creation of *new* loose objects. ``objects/pack`` and ``objects/info``
-  (alternates) are never writable. On macOS, Seatbelt also forbids
-  modifying, chmod-ing, or unlinking an existing object; bubblewrap cannot
-  express that, so on Linux an existing loose object could be overwritten
-  by a session (Git does not re-hash on read) — run ``git fsck`` if that
-  matters for your threat model;
+  ``factory/<task>/`` ref and reflog directory and its worktree git dir.
+  New objects go to a private store in the session inbox
+  (``GIT_OBJECT_DIRECTORY``); the repo's object store is never writable. The
+  controller lists that store as an alternate so references resolve, and
+  imports accepted commits with ``index-pack --strict``;
 * explicitly protected even inside allowed trees: ``$HOME`` (shell profiles,
   ``~/.claude``), the Factory state root (controller database, locks,
   sibling inboxes), the operator's main checkout, and the repo's Git config
@@ -58,7 +56,6 @@ class Policy:
     writable: list[Path]            # worktree (worker), inbox, git dirs, tmp, claude config
     protected: list[Path]           # state root, main checkout, sibling inboxes
     readonly_worktree: Path | None = None  # reviewer: the worktree is readable only
-    object_store: Path | None = None       # worker: may add new loose objects only
     probes: dict = field(default_factory=dict)
 
     def resolved(self) -> "Policy":
@@ -67,7 +64,6 @@ class Policy:
 
         return Policy(r(self.writable), r(self.protected),
                       Path(os.path.realpath(self.readonly_worktree)) if self.readonly_worktree else None,
-                      Path(os.path.realpath(self.object_store)) if self.object_store else None,
                       dict(self.probes))
 
     def rules(self) -> list[tuple[Path, bool]]:
@@ -133,15 +129,6 @@ class Sandbox:
         return results
 
 
-def _sb_regex(path: Path) -> str:
-    import re
-
-    text = str(path)
-    if '"' in text or "\\" in text:
-        raise Conflict("unsafe_path", f"Unsupported character in sandbox path {text!r}.")
-    return re.escape(text).replace("/", "/")
-
-
 def _sb_quote(path: Path) -> str:
     text = str(path)
     if '"' in text or "\\" in text:
@@ -163,15 +150,6 @@ class SeatbeltSandbox(Sandbox):
         for path, writable in policy.rules():
             verb = "allow" if writable else "deny"
             lines.append(f"({verb} file-write* (subpath {_sb_quote(path)}))")
-        store = policy.resolved().object_store
-        if store is not None:
-            # New loose objects only: create the fan-out dir and a tmp_obj file,
-            # write/chmod/rename that tmp file, and link its final name. Existing
-            # objects, packs, and alternates stay untouchable.
-            base = _sb_regex(store)
-            lines.append(f'(allow file-write-create (regex #"^{base}/[0-9a-f][0-9a-f]$"))')
-            lines.append(f'(allow file-write-create (regex #"^{base}/[0-9a-f][0-9a-f]/[0-9a-f][0-9a-f]*$"))')
-            lines.append(f'(allow file-write* (regex #"^{base}/([0-9a-f][0-9a-f]/)?tmp_obj_[A-Za-z0-9]+$"))')
         return "\n".join(lines) + "\n"
 
     def wrap(self, argv: list[str], policy: Policy) -> list[str]:
@@ -201,12 +179,6 @@ class BubblewrapSandbox(Sandbox):
         for path, writable in policy.rules():
             if path.exists():
                 args += ["--bind" if writable else "--ro-bind", str(path), str(path)]
-        store = policy.resolved().object_store
-        if store is not None and store.exists():
-            args += ["--bind", str(store), str(store)]
-            for sub in ("pack", "info"):
-                if (store / sub).exists():
-                    args += ["--ro-bind", str(store / sub), str(store / sub)]
         return [*args, "--", *argv]
 
 
@@ -260,5 +232,4 @@ def build_policy(*, role: str, worktree: Path, inbox: Path, state_root: Path, ma
                 writable.append(worktree_git_dir)
     else:
         readonly = worktree
-    store = git_common_dir / "objects" if (role == "worker" and git_common_dir) else None
-    return Policy(writable=writable, protected=protected, readonly_worktree=readonly, object_store=store)
+    return Policy(writable=writable, protected=protected, readonly_worktree=readonly)

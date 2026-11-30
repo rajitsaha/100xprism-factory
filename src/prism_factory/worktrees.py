@@ -118,6 +118,73 @@ def is_dirty(path: Path, *, main_root: Path | None = None, name: str | None = No
     return bool(git(path, "status", "--porcelain", "--untracked-files=all").stdout.strip())
 
 
+def _alternates_file(main_root: Path) -> Path:
+    return git_common_dir(main_root) / "objects" / "info" / "alternates"
+
+
+def register_alternate(main_root: Path, store: Path) -> None:
+    """Let the repo *read* a session's private object store (never write it).
+
+    Git looks up local objects before alternates, so a session store can add
+    objects but can never shadow an object the repo already has.
+    """
+    alt = _alternates_file(main_root)
+    alt.parent.mkdir(parents=True, exist_ok=True)
+    lines = alt.read_text().splitlines() if alt.exists() else []
+    if str(store) not in lines:
+        lines.append(str(store))
+        _write_alternates(alt, lines)
+
+
+def unregister_alternate(main_root: Path, store: Path) -> None:
+    alt = _alternates_file(main_root)
+    if not alt.exists():
+        return
+    lines = [l for l in alt.read_text().splitlines() if l.strip() and l != str(store)]
+    _write_alternates(alt, lines)
+
+
+def _write_alternates(alt: Path, lines: list[str]) -> None:
+    tmp = alt.with_name(f".alternates.{os.getpid()}.tmp")
+    tmp.write_text("".join(f"{l}\n" for l in lines))
+    os.replace(tmp, alt)
+
+
+def import_objects(main_root: Path, sha: str, *, base_sha: str) -> None:
+    """Copy a session commit into the repo's own store, re-hashed and fsck'd.
+
+    ``pack-objects`` reads through the session alternate; ``index-pack
+    --strict`` recomputes every object ID from its content and runs fsck
+    checks before the pack lands in the repo, so a forged object is rejected.
+    """
+    if git(main_root, "merge-base", "--is-ancestor", base_sha, sha, check=False).returncode != 0:
+        raise Conflict("handoff_not_based_on_base", f"{sha[:12]} does not build on the attempt base {base_sha[:12]}.")
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1"}
+    pack = subprocess.run(["git", *HARDENED, "-C", str(main_root), "pack-objects", "--revs", "--stdout", "-q"],
+                          input=f"{sha}\n^{base_sha}\n".encode(), capture_output=True, env=env, timeout=300,
+                          check=False)
+    if pack.returncode != 0:
+        raise Conflict("handoff_objects_invalid", f"Could not read the session commit: {pack.stderr.decode()[:300]}")
+    index = subprocess.run(["git", *HARDENED, "-C", str(main_root), "index-pack", "--stdin", "--strict"],
+                           input=pack.stdout, capture_output=True, env=env, timeout=300, check=False)
+    if index.returncode != 0:
+        raise Conflict("handoff_objects_invalid", f"The session commit failed verification: {index.stderr.decode()[:300]}")
+    # The commit must now be in the repo's own pack under its true ID.
+    pack_hash = index.stdout.decode().split()[-1]
+    idx = git_common_dir(main_root) / "objects" / "pack" / f"pack-{pack_hash}.idx"
+    listing = subprocess.run(["git", *HARDENED, "-C", str(main_root), "show-index"], stdin=open(idx, "rb"),
+                             capture_output=True, env=env, timeout=60, check=False).stdout.decode()
+    imported = {line.split()[1] for line in listing.splitlines() if len(line.split()) >= 2}
+    # Every object the commit needs (beyond the base) must be in that pack under
+    # its recomputed ID; a forged object would only resolve via the alternate.
+    needed = subprocess.run(["git", *HARDENED, "-C", str(main_root), "rev-list", "--objects", sha, f"^{base_sha}"],
+                            capture_output=True, env=env, timeout=300, check=False).stdout.decode()
+    missing = [line.split()[0] for line in needed.splitlines() if line.split() and line.split()[0] not in imported]
+    if sha not in imported or missing:
+        raise Conflict("handoff_objects_invalid",
+                       f"{len(missing) or 1} object(s) of {sha[:12]} did not verify against their content.")
+
+
 def _registered(main_root: Path, path: Path) -> bool:
     listing = git(main_root, "worktree", "list", "--porcelain").stdout
     target = os.path.realpath(path)
@@ -226,6 +293,13 @@ def remove_worktree(store: Store, worktree_id: int, *, main_root: Path, reason: 
         return {"worktree_id": worktree_id, "removed": False, "reasons": ["not_confirmed"], "path": str(path)}
     if _crash_after_remove:
         raise KeyboardInterrupt("simulated crash after worktree removal")
+    # Point the task branch at its last accepted (imported) head, then stop
+    # reading this worktree's session stores, so no ref is left dangling.
+    accepted = wt["head_sha"] or wt["base_sha"]
+    git(main_root, "update-ref", f"refs/heads/{wt['branch']}", accepted)
+    for inv in store.conn.execute("SELECT inbox FROM invocations WHERE worktree_id = ? AND role = 'worker'",
+                                  (worktree_id,)).fetchall():
+        unregister_alternate(main_root, Path(inv["inbox"]) / "objects")
     with store.transaction() as conn:
         conn.execute("UPDATE worktrees SET status = 'removed', removed_at = ? WHERE id = ?", (utcnow(), worktree_id))
         Store.append_event(conn, "worktree.removed", repo_id=wt["repo_id"], entity_type="worktree",
