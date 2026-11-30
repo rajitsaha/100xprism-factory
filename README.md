@@ -104,7 +104,7 @@ Inside Claude Code, use any of these forms:
 /factory TASK-107
 ```
 
-A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. If an ID is ambiguous or does not resolve, Factory asks for clarification before starting a worker.
+A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. Enter an ID by itself. A malformed ID or one missing from the current repo produces a specific error. The skill asks which ID or repo you intended before proceeding.
 
 The first demo will use one feature and three tasks in one repository.
 
@@ -114,4 +114,4 @@ The first demo will use one feature and three tasks in one repository.
 
 ## Contribute
 
-The first milestone includes a checkout-to-Claude workflow. Clone this repo, run `100xprism init`, open Claude Code, and use `/factory-dev` to test the checkout. The [contributor guide](CONTRIBUTING.md) covers setup, automated tests, and the Claude smoke test.
+The first milestone plans a checkout-to-Claude workflow. Once it lands, clone this repo, run `100xprism init`, open Claude Code, and use `/factory-dev` to test the checkout. The [contributor guide](CONTRIBUTING.md) specifies setup, automated tests, and the Claude smoke test.

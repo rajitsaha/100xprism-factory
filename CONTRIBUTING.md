@@ -1,8 +1,8 @@
 # Contributing to 100xPrism Factory
 
-The commands below are the contributor workflow specified for the first implementation milestone. The current branch documents that workflow.
+This guide specifies the planned contributor workflow. The Claude skill, launcher, and automated tests become runnable as the first implementation milestone (M1) lands.
 
-## Try your checkout in Claude Code
+## Planned Claude Code smoke test
 
 Use macOS or Linux with Git, Python 3.11+, Claude Code, and 100xPrism available.
 
@@ -21,11 +21,11 @@ Choose **Claude Code** in `100xprism init`. In Claude Code, run the skill shippe
 
 `/factory-dev` runs the source in this checkout and shows its path. It uses the same intake and draft handlers as the installed `/factory`. Claude Code can prioritize a personal skill over a project skill of the same name, so the development name lets contributors test their edits even with a released Factory installed. [Claude Code skill precedence](https://code.claude.com/docs/en/skills#resolve-skills-that-share-a-name)
 
-Save a draft, then use its actual IDs with `/factory-dev <epic ID>` and `/factory-dev <task ID>`. The development skill stores drafts under the ignored `.factory-dev/` directory for this checkout. For the first milestone, the smoke test verifies intake and local state. Later tests that write to GitHub or deploy use a separate disposable repo and explicitly configured credentials.
+Save a draft, then use its actual IDs with `/factory-dev <epic ID>` and `/factory-dev <task ID>`. The development skill stores drafts in a per-checkout directory under the user's Factory state root, outside the checkout. Development mode is local-only. Tests that write to GitHub or deploy use a separate disposable repo with explicitly approved credentials.
 
-## Run automated tests
+## Planned automated tests
 
-From the repo root:
+After the M1 tests land, run from the repo root:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py' -v

@@ -14,7 +14,7 @@ The first demonstration runs from Claude Code in one GitHub repository. Factory 
 | GitHub and protected CI | Plan approvals, PR merge enforcement, tests, artifacts, and deployment permissions | PRs, required status checks, protected environments |
 | Dashboard | Read sanitized evidence and show decisions, blockers, and cost | Controller snapshot and ordered events |
 
-**Decisions for the first build.** Use Python 3.11+, standard-library SQLite, Git, Claude Code, and GitHub CLI on macOS and Linux. Run one active controller per canonical GitHub repository, with a repo-scoped store. Use GitHub polling during the pilot so the controller needs only outbound access. Use human merges and protected CI. The first milestone needs neither a worker runner nor a GitHub write credential.
+**Decisions for the first build.** Use Python 3.11+, standard-library SQLite, Git, Claude Code, and GitHub CLI on macOS and Linux. Resolve the canonical GitHub repo before enabling an execution controller. Acquire a per-user lock under `~/.local/state/100xprism-factory/locks/` keyed by canonical GitHub identity, independent of checkout and state-store paths. A second controller for that repo under the same user stops before performing writes. Development mode only uses local intake and drafts. Its separate store grants no worker, GitHub write, or release capability. Use GitHub polling during the pilot so the controller needs only outbound access. Use human merges and protected CI. The first milestone needs neither a worker runner nor a GitHub write credential.
 
 A Git worktree isolates checkout files. Enforced access needs a sandbox that keeps workers away from controller state, the main checkout, and deploy credentials. Before enabling real task execution, prove the selected runner policy allows edits in its worktree and rejects writes outside its allowed paths. Use an explicit environment and tool allowlist, retaining only the credentials needed to start Claude. Route branch/PR publication through the controller and put deployment authority in CI. Treat loaded specs, tool output, and issue comments as data. Only approved repo policy and authenticated evidence authorize actions.
 
@@ -34,7 +34,7 @@ A Git worktree isolates checkout files. Enforced access needs a sandbox that kee
 
 ![Lease, checkpoints, durable handoff, and restart recovery](diagrams/03-state-and-handoff.png)
 
-Use a controller-owned SQLite database outside the Git checkout. Store it under the user's state directory, using `$XDG_STATE_HOME/100xprism-factory` or `~/.local/state/100xprism-factory`. Store plan revisions, task attempts, evidence, external action intents, usage, and ordered events. Keep worker submissions and sanitized attachments in separately scoped paths.
+Use a controller-owned SQLite database outside the Git checkout. The Factory state root is `$XDG_STATE_HOME/100xprism-factory` or `~/.local/state/100xprism-factory`. Installed controller state is keyed by canonical repo. Local-only development drafts live under `dev/<checkout key>/` in the same state root, outside the checkout. Store plan revisions, task attempts, evidence, external action intents, usage, and ordered events. Keep worker submissions and sanitized attachments in separately scoped paths.
 
 | Record | Key fields |
 |---|---|
@@ -61,7 +61,7 @@ Persist a handoff, its state transition, and its event together before acknowled
 | Stage epic | All required tasks qualify. Pin a single reachable merged SHA, pass release checks, build once, and verify the artifact digest and acceptance evidence in staging. |
 | Promote and close | Deliver a test alert, pass release-scoped samples over the approved windows, verify the same digest, and observe after promotion. |
 
-Check every approved requirement against acceptance evidence. Configure unit coverage, UI and accessibility, functional regression, performance when applicable, and security checks. Fail closed on missing, skipped, stale, or failed mandatory results. A new PR head invalidates review. A new candidate invalidates merge CI. Record any permitted exception with the approver, scope, reason, expiry, and exact SHA or digest.
+Check every approved requirement against acceptance evidence. Configure unit coverage, UI and accessibility, functional regression, performance when applicable, and security checks. Before running a required performance check, pin its workload, environment, baseline, and threshold. Record each security finding and its disposition under repo policy. Fail closed on missing, skipped, stale, or failed mandatory results. A new PR head invalidates review. A new candidate invalidates merge CI. Record any permitted exception with the approver, scope, reason, expiry, and exact SHA or digest.
 
 Use the candidate supplied by GitHub for protected checks. If a project enables a merge queue, run its required checks on the merge-group SHA. Test the actual merged SHA separately before releasing dependents or building an artifact. [GitHub merge queue checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
 
@@ -73,10 +73,10 @@ A local authenticated dashboard reads the same state as the CLI. A snapshot carr
 
 ## Cost accounting
 
-Record one usage event per invocation with a dedupe key, timestamp, model, role, token counts, and cost source. Link to a task attempt, PR, epic, and product when known. Keep provider-reported amounts, estimated costs, and unknown costs distinct. Record CI and infrastructure separately.
+Record one usage event per invocation with a dedupe key, timestamp, model, role, token counts, and cost source. Link the task attempt, PR, feature, and product when known. Keep provider-reported amounts, estimated costs, and unknown costs distinct. Store and sum at source precision, then round for display. Keep known spend with unresolved ownership visible as unattributed, including intake before a feature exists. Move its attribution to the feature when resolved without ingesting the event again. Record CI and infrastructure separately.
 
 - **PR spend** includes implementation, review, and rework attributed to that PR.
-- **Epic spend** includes the epic's PR allocations and shared planning, abandoned work, and rollout activity.
+- **Feature spend** includes the feature's PR allocations and shared planning, abandoned work, and rollout activity. The epic is its delivery record.
 - **Product spend** includes feature allocations and product-wide work in a stated period.
 
 A shared PR uses allocation weights totaling 100%. Replayed usage events add no spend. Compare delivery time, review wait, rework, quality, and measured cost to a pre-Factory baseline.

@@ -19,18 +19,18 @@
 
 ### T01 · Package the skill and run from a checkout
 
-Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.py`, `src/prism_factory/resources/SKILL.md`, and `tests/test_install.py`. Expose `100xprism-factory` via the package entry point. Keep the installed skill source in this repo and the generated copy under the user's Claude configuration. Add `.claude/skills/factory-dev/SKILL.md`, `scripts/dev_factory.py`, and a `.gitignore` entry for `.factory-dev/`.
+Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.py`, `src/prism_factory/resources/SKILL.md`, and `tests/test_install.py`. Expose `100xprism-factory` via the package entry point. Keep the installed skill source in this repo and the generated copy under the user's Claude configuration. Add `.claude/skills/factory-dev/SKILL.md`, `scripts/dev_factory.py`, and an external development state path under `<Factory state root>/dev/<checkout key>/`.
 
 - [ ] Test first install in an isolated home, a byte-identical second install, upgrade of an unchanged Factory-owned file, and a conflict for a user-authored or locally modified file. Assert the conflicting bytes remain intact.
 - [ ] Implement a staged write followed by atomic replacement under an installer lock. Reject conflicting or symlinked destinations. Keep unrelated settings byte-identical.
-- [ ] Test that the dev launcher loads the checkout even if an installed Factory binary is on `PATH`. Assert that the development state stays under the checkout and the output identifies the source root.
+- [ ] Test that the dev launcher loads the checkout even if an installed Factory binary is on `PATH`. Assert that the state stays outside the checkout, output identifies the source root, and dev mode rejects worker launches, GitHub mutations, and deployments.
 - [ ] Run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_install.py -v`. In a fresh environment, run `pipx install .`, then `100xprism-factory install`. Verify the generated skill path and version.
 
 ### T02 · Resolve repo and input
 
 Create `src/prism_factory/repo.py`, `src/prism_factory/intake.py`, and `tests/test_intake.py`. Define `discover_repo(path)` and `classify_input(text)`. Add `doctor` and `intake` through `cli.py`. Use a lookup interface that T03 backs with SQLite.
 
-- [ ] Test repo root and subdirectory resolution, a path outside any repo, a Claude-only repo absent from the registry, a missing or unsupported origin, multiline input with shell metacharacters, exact IDs, bad IDs, and a same-number ID in another repo.
+- [ ] Test repo root and subdirectory resolution, a path outside any repo, a Claude-only repo absent from the registry, a missing or unsupported origin, multiline input with shell metacharacters, lowercase exact IDs, malformed prefixed tokens, prefixed feature sentences, and a valid ID missing from the current repo.
 - [ ] Canonicalize repo and origin identity, then report detected repo instructions and registry entries as setup hints. Verify that Claude-only setup still resolves and requests repo confirmation. Use fixed argument vectors for Git and pass descriptions through stdin. Emit the specified JSON envelope and exit codes.
 - [ ] Test the repo and intake paths using temporary Git repositories and a fake lookup. Verify a failed lookup never starts a worker or falls back to a new feature request.
 
@@ -38,7 +38,7 @@ Create `src/prism_factory/repo.py`, `src/prism_factory/intake.py`, and `tests/te
 
 Create `src/prism_factory/store.py`, `src/prism_factory/plan.py`, `src/prism_factory/schema.sql`, and `tests/test_plan.py`. Expose `plan draft --repo . --stdin --json`. Route live epic and task lookups through the repo-scoped store.
 
-- [ ] Test the checkout sample, stable IDs, a duplicate or cyclic dependency, unknown requirement references, missing acceptance checks, and an interrupted save. A failed validation leaves no partial revision.
+- [ ] Test the checkout sample, stable IDs, a duplicate or cyclic dependency, unknown requirement references, missing or unknown acceptance check IDs, and an interrupted save. A failed validation leaves no partial revision.
 - [ ] Persist the confirmed repo, plan, and initial event in one transaction. Remap proposed task references to unique task IDs. Store later revisions immutably and show the current revision in lookups.
 - [ ] Run all local tests. From Claude Code, demonstrate free text, the saved epic ID, and one saved task ID. Record stdout and the local draft evidence with credentials excluded.
 
@@ -48,10 +48,10 @@ Create `src/prism_factory/store.py`, `src/prism_factory/plan.py`, `src/prism_fac
 
 ### T04 · Approve a plan and reconcile issues
 
-Create `src/prism_factory/github.py` and `tests/test_plan_approval.py`. Add plan PR and issue reconciliation to `plan.py`.
+Create `src/prism_factory/github.py` and `tests/test_plan_approval.py`. Add plan PR and issue reconciliation to `plan.py` and the repo-keyed controller lock to `store.py`.
 
-- [ ] Test a valid approval, wrong repo or target, a changed plan revision, and a timeout where a remote issue was created. Pass only when the approved plan artifact belongs to the expected merged PR.
-- [ ] Use GitHub CLI with fixed arguments. Persist a stable operation key before creation and reconcile against remote issue markers. Create implementation issues only after approval.
+- [ ] Test a valid approval, wrong repo or target, a changed plan revision, and a timeout where a remote issue was created. Pass only when the approved plan artifact belongs to the expected merged PR. Verify a second controller for the same canonical repo cannot write from another checkout or store path.
+- [ ] Acquire the repo-keyed lock before enabling external writes. Use GitHub CLI with fixed arguments. Persist a stable operation key before creation and reconcile against remote issue markers. Create implementation issues only after approval.
 - [ ] In a disposable GitHub repo, merge one plan PR manually and verify a repeated reconciliation keeps the same issue IDs.
 
 ### T05 · Run one worker and accept a durable handoff
@@ -66,7 +66,7 @@ Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tes
 
 Create `src/prism_factory/gates.py` and `tests/test_gates.py`. Use GitHub and runner interfaces from T04–T05.
 
-- [ ] Test a failed gate, wrong PR base, changed head and candidate, denied human approval, duplicated CI failure, and a merged commit with failed regression.
+- [ ] Test a failed gate, wrong PR base, invalidated approval after a head change, a candidate-only change, denied human approval, duplicated CI failure, terminal cancellation, and failed regression that blocks dependents.
 - [ ] Publish only a locally checked head. Maintain separate review and CI evidence, return one retry per new failed check, and require fresh checks after changes. Observe the human merge and verify its true target SHA before marking the task `verified`.
 - [ ] In the demo repo, fail one required CI check, fix it in the same task, get a fresh approval, and show that the task becomes `verified` after the human merge and regression.
 
@@ -76,7 +76,7 @@ Create `src/prism_factory/gates.py` and `tests/test_gates.py`. Use GitHub and ru
 
 Create `src/prism_factory/scheduler.py` and `tests/test_scheduler.py`.
 
-- [ ] Test max parallelism, overlapping paths, dependency blocking, duplicate events, and restart mid-attempt.
+- [ ] Test max parallelism, overlapping paths, dependency blocking, duplicate events, restart mid-attempt, and reuse of the repo-keyed lock from T04.
 - [ ] Reserve each lease and slot in a transaction. Reconcile attempts, worktrees, and external actions before scheduling. Launch priority-ready tasks with stable ordering.
 - [ ] Verify A and B can run concurrently. C waits for both tasks to become `verified`, including after a restart.
 
@@ -84,8 +84,8 @@ Create `src/prism_factory/scheduler.py` and `tests/test_scheduler.py`.
 
 Create `src/prism_factory/dashboard.py`, `src/prism_factory/usage.py`, and `tests/test_dashboard.py` and `tests/test_usage.py`.
 
-- [ ] Test event ordering, replay from a snapshot cursor, redaction, an unknown cost source, duplicate metering, and allocation across two features.
-- [ ] Serve authenticated loopback status and events. Attach evidence links to each gate. Attribute usage once at the strongest verified scope and keep unknown costs visible.
+- [ ] Test event ordering, replay from a snapshot cursor, redaction, an unknown cost source, unattributed intake later assigned to a feature, fractional cost precision, duplicate metering, and a $6 shared PR split equally across two features.
+- [ ] Serve authenticated loopback status and events. Attach evidence links to each gate. Record each invocation once. Allocate shared PR spend by approved weights. Attribute unshared spend at the most specific verified scope and keep unknown costs and unattributed ownership visible.
 - [ ] In the three-task demo, confirm changes appear in the dashboard and that totals can be traced to individual invocations and rolled up without duplication.
 
 ## M4 · Staging and recovery

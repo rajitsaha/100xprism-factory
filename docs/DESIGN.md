@@ -15,12 +15,12 @@ claude
 
 - `install` writes a versioned Factory-owned `~/.claude/skills/factory/SKILL.md` and prints its location. A second run against the same version produces the same file. An update may replace an unchanged Factory-owned version. A user-authored file or modified generated file produces a conflict with its path.
 - The Factory skill is available by name when Claude Code loads personal skills. The skill is explicitly invoked. Setup preserves existing 100xPrism skills and Claude settings. [Claude Code skill locations](https://code.claude.com/docs/en/skills#skills-locations)
-- `100xprism init` remains the existing project setup command. Factory resolves the Git root and GitHub `origin`. `doctor` reports any repo-level Claude guidance and tracked-projects entry it finds. Claude-only setup can leave that registry empty and can preserve existing repo instructions. On first use, the skill shows the resolved repo and asks the operator to confirm it before saving a plan.
+- `100xprism init` remains the existing project setup command. Factory blocks intake and draft saves when it cannot find a Git root or resolve a supported GitHub `origin`. `doctor` reports repo instructions and tracked-projects entries as hints. Claude-only setup can leave the registry empty or preserve existing instructions. With a valid repo identity, the operator's first-use confirmation allows local drafting. Publishing a plan PR requires explicit operator authorization, a validated repo target, and permission to publish. Creating implementation issues or PRs, launching workers, and deploying require the policy pinned in an approved plan and the capabilities for that action.
 - `100xprism-factory doctor --repo . --json` reports the repo, CLI and skill versions, GitHub identity, and any detectable 100xPrism project setup. Missing prerequisites produce an actionable status. Authentication for GitHub writes is checked when that capability is introduced.
 
 ### SETUP-02 · Run from a checkout
 
-A contributor clones this repo, runs `100xprism init` with Claude Code selected, and starts Claude Code at the repo root. The checked-in `.claude/skills/factory-dev/SKILL.md` invokes `python3 scripts/dev_factory.py`. That launcher loads `src/` from the same checkout and points the shared CLI at the checkout's ignored `.factory-dev/` state directory. The checkout remains the code source when a Factory binary is already on `PATH`. The skill reports development mode and the source root.
+A contributor clones this repo, runs `100xprism init` with Claude Code selected, and starts Claude Code at the repo root. The checked-in `.claude/skills/factory-dev/SKILL.md` invokes `python3 scripts/dev_factory.py`. That launcher loads `src/` from the same checkout and stores drafts under `<Factory state root>/dev/<checkout key>/`, outside worker-writable paths. The key comes from the canonical checkout path. The checkout remains the code source when a Factory binary is on `PATH`. The skill shows development mode and its source root. Development mode accepts local intake and draft actions and rejects worker launches, GitHub mutations, and deployments.
 
 Use `/factory-dev` because an installed personal `/factory` can take precedence over a same-named project skill. Both skills share the same CLI and input contracts. Test the released installer separately in a temporary home. [Claude Code skill precedence](https://code.claude.com/docs/en/skills#resolve-skills-that-share-a-name)
 
@@ -34,11 +34,11 @@ Use `/factory-dev` because an installed personal `/factory` can take precedence 
 
 | Input | First milestone behavior | Later execution behavior |
 |---|---|---|
-| Feature description | Ask about outcome, owner, boundaries, and ambiguous acceptance criteria. Save a draft when the user supplies the required fields. | An approved plan may be published and executed through the controller. |
+| Feature description | Ask about outcome, owner, boundaries, and ambiguous acceptance criteria. Save a draft when the user supplies the required fields. | A draft can be published for review with operator authorization. Execution follows approval. |
 | `EPIC-<positive integer>` | Load the repo-scoped epic, current revision, approval state, and next decision. | Resume its controller after reconciling existing attempts. |
 | `TASK-<positive integer>` | Load the task, parent epic, prerequisites, and next decision. | Run only when its plan is approved and prerequisites are verified. |
 
-A bare ID prefix with a malformed value produces `invalid_input`. An exact valid ID absent from the current repo produces `not_found`. Preserve multiline feature text as entered. Pass user text on standard input to a fixed command. Keep repo and issue identities scoped to the selected Git root.
+Trim outer whitespace only for classification. An ID occupies the entire input and matches ASCII case-insensitive `^(EPIC|TASK)-[1-9][0-9]*$`. Normalize a matched ID to uppercase. A single token beginning with either reserved prefix that fails this pattern returns `invalid_input` with exit 2. A valid ID absent from the current repo returns `not_found` with exit 4. Multiword descriptions such as `Task-based retry for checkout` are feature text. Preserve the original multiline description and pass it on stdin. For either error, the skill asks for a corrected ID or repo instead of starting work.
 
 ### CLI contract for the first milestone
 
@@ -66,7 +66,7 @@ Successful machine-readable commands emit one JSON object on stdout. Errors use 
 
 ## PLAN-01 · Save a reviewable draft
 
-A draft specifies the goal, owner, scope, non-goals, requirement IDs and acceptance checks, task IDs and dependencies, and an approved-target proposal. Include check IDs for tests and human verification. Record open questions separately so a draft can exist without approval.
+A draft specifies the goal, owner, scope, non-goals, requirements, a check catalog, task dependencies, and a target branch. A check defines a unique ID, a kind of `test` or `human_review`, and a description. A requirement lists one or more catalog IDs. Record open questions separately so a draft can exist without approval.
 
 ```json
 {
@@ -76,6 +76,10 @@ A draft specifies the goal, owner, scope, non-goals, requirement IDs and accepta
   "open_questions": [],
   "scope": ["Payment status on the checkout page"],
   "non_goals": ["Changing payment authorization"],
+  "checks": [
+    {"id": "checkout-e2e", "kind": "test", "description": "Checkout shows card availability"},
+    {"id": "checkout-a11y", "kind": "human_review", "description": "Verify screen-reader status"}
+  ],
   "requirements": [
     {
       "id": "REQ-01",
@@ -91,7 +95,7 @@ A draft specifies the goal, owner, scope, non-goals, requirement IDs and accepta
 }
 ```
 
-Task IDs are scoped by repo. The controller can assign final repository-unique IDs when saving a new epic and remap dependency references in the same transaction. Reject duplicate IDs, cyclic dependencies, unknown references, and requirements without acceptance checks. Use stable epic IDs and immutable revisions. The first milestone can create and read drafts. A draft is `draft` until a later controller verifies the human-approved plan PR and matching revision. The controller records the confirmed repo identity when saving the first local draft. GitHub delivery actions remain pending at this stage.
+Task IDs are scoped by repo. The controller can assign final repository-unique IDs when saving a new epic and remap dependency references in the same transaction. Reject duplicate IDs, cyclic dependencies, unknown task or requirement references, and missing or unknown acceptance check IDs. Use stable epic IDs and immutable revisions. The first milestone can create and read drafts. A draft is `draft` until a later controller verifies the human-approved plan PR and matching revision. The controller records the confirmed repo identity when saving the first local draft. GitHub delivery actions remain pending at this stage.
 
 ## EXEC-01 · One task through a human merge
 
@@ -102,10 +106,11 @@ Use independent Claude sessions for implementation and review. Pin the approved 
 | `queued` | Approved revision and verified dependencies allow one active attempt. |
 | `running` | A valid checkpoint or handoff identifies the current attempt and SHA. |
 | `reviewing` / `waiting_ci` | Track independent review and CI separately. Blocking findings or failed required CI return a bounded fix attempt. |
-| `awaiting_human_merge` | Current review and candidate checks pass for the intended target. A changed SHA invalidates affected evidence. |
-| `merged_waiting_regression` | Observe the exact approved PR merged to the target, then run or observe regression on its resulting SHA. |
+| `awaiting_human_merge` | Current review and candidate checks pass for the intended target. A changed PR head returns to `reviewing` with CI pending for the new candidate. A candidate-only change returns to `waiting_ci` and keeps review of the unchanged head. |
+| `merged_waiting_regression` | Observe the exact approved PR merged to the target, then run or observe regression on its resulting SHA. Failed regression moves the task to `blocked` and holds dependents and release. |
 | `verified` | Required regression passes. Dependents and epic release can evaluate readiness. |
-| `blocked` | Record the failed decision, reason, expected action, and owner. |
+| `blocked` | Record the failed decision, reason, expected action, and owner. An authorized retry resumes the check appropriate to the current verified SHA. |
+| `cancelled` | An owner can cancel an unfinished task. Persist a terminal outcome, release the owned lease and process, and retain work and evidence. Reopening requires a new attempt. |
 
 ## OBS-01 and REL-01 · Show evidence and release
 
