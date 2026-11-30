@@ -60,7 +60,8 @@ Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tes
 
 - [ ] Test that a worker can edit its worktree and cannot write protected controller state. Exercise timeouts, expired leases, dirty worktrees, and replayed handoffs.
 - [ ] Test that a successful handoff is durable before notifications and shutdown. Exercise headless exit, closure of a Factory-created terminal, and termination after a graceful shutdown timeout. Verify the controller leaves unrelated sessions and terminals untouched and shows pending cleanup until exit is confirmed.
-- [ ] Test two worktree-named handoff files. Removing one worktree removes only its matching files and preserves its durable record. Retain the files after a dirty-worktree refusal. If cleanup stops after worktree removal, retry it on restart.
+- [ ] Test two concurrent tasks publishing handoffs. Assert that each session can write only to its assigned inbox, including when it tries a sibling path directly. Retry one task on the same worktree and verify it gets a new inbox. An identical replay is accepted once and conflicting content preserves the first submission.
+- [ ] Test worktree cleanup against both tasks. Removing one worktree removes only its matching handoff files and preserves its durable record. Retain the files after a dirty-worktree refusal. If cleanup stops after worktree removal, retry it on restart.
 - [ ] Save the next action and current SHA, notify the supervisor, then exit the attempt's Claude process and close its owned terminal. Delete only the matching handoff files after confirmed worktree removal. Reconcile cleanup on restart. Separate review from implementation and give the reviewer the exact diff and requirements.
 - [ ] Verify one real Claude worker can finish a small task under the selected permissions. A stale result must leave the current attempt unchanged.
 
