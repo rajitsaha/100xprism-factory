@@ -272,11 +272,11 @@ class ProvisioningTests(IsolatedTestCase):
         conn = store_mod.connect(db)
         store_mod.migrate(conn, v1)
         conn.close()
-        fake = v1 + [Migration(2, "add_note", "CREATE TABLE notes (id INTEGER PRIMARY KEY);")]
-        with mock.patch.object(store_mod, "bundled_migrations", return_value=fake):
-            report = provision_sqlite(db)
-        self.assertEqual((report["previous_schema_version"], report["schema_version"]), (1, 2))
-        self.assertEqual(report["applied_migrations"], [2])
+        report = provision_sqlite(db)
+        latest = store_mod.latest_version()
+        self.assertGreater(latest, 1)
+        self.assertEqual((report["previous_schema_version"], report["schema_version"]), (1, latest))
+        self.assertEqual(report["applied_migrations"], list(range(2, latest + 1)))
 
     def test_newer_schema_is_incompatible(self):
         db = self.tmp / "new.sqlite3"

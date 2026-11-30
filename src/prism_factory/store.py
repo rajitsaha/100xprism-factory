@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -18,12 +20,13 @@ from importlib import resources
 from pathlib import Path
 from typing import Iterator
 
+from . import paths
 from .errors import Conflict
 
 MIGRATION_PACKAGE = "prism_factory"
 MIGRATION_DIR = "migrations/sqlite"
 _MIGRATION_NAME = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
-REQUIRED_TABLES = ("schema_migrations", "repos", "epics", "plan_revisions", "tasks", "events")
+REQUIRED_TABLES = ("schema_migrations", "repos", "epics", "plan_revisions", "tasks", "events", "external_actions")
 
 
 def utcnow() -> str:
@@ -237,6 +240,65 @@ def readiness(path: Path) -> dict:
         conn.close()
 
 
+class ControllerLock:
+    """Per-user, per-repo controller lock keyed by canonical GitHub identity.
+
+    The lock file lives under the fixed ``~/.local/state/100xprism-factory/locks``
+    directory, so a second controller for the same repo is refused even when
+    it runs from another checkout or uses another store path or
+    ``$XDG_STATE_HOME``.
+    """
+
+    def __init__(self, canonical: str):
+        self.canonical = canonical
+        key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+        self.path = paths.lock_dir() / f"controller-{key}.lock"
+        self._fd: int | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def acquire(self) -> "ControllerLock":
+        if self._fd is not None:
+            return self
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = ""
+            with contextlib.suppress(OSError):
+                holder = os.pread(fd, 512, 0).decode("utf-8", "replace").strip()
+            os.close(fd)
+            raise Conflict(
+                "controller_locked",
+                f"Another Factory controller holds {self.canonical}{f' ({holder})' if holder else ''}. "
+                "Stop it before running a second controller for this repo.",
+                repo=self.canonical,
+            ) from None
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"pid={os.getpid()} repo={self.canonical} since={utcnow()}".encode(), 0)
+        self._fd = fd
+        return self
+
+    def release(self) -> None:
+        if self._fd is not None:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            os.close(self._fd)
+            self._fd = None
+
+    def require(self) -> None:
+        if self._fd is None:
+            raise Conflict("controller_lock_required", f"Acquire the controller lock for {self.canonical} first.")
+
+    def __enter__(self) -> "ControllerLock":
+        return self.acquire()
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
 class Store:
     """Repo-scoped access to an already provisioned database."""
 
@@ -311,6 +373,31 @@ class Store:
         assert table in {"epics", "tasks"}
         row = conn.execute(f"SELECT COALESCE(MAX(number), 0) + 1 FROM {table} WHERE repo_id = ?", (repo_id,)).fetchone()  # nosec B608
         return int(row[0])
+
+
+def begin_action(store: "Store", *, repo_id: int, op_key: str, kind: str, target: str,
+                 detail: dict | None = None) -> dict:
+    """Persist (or load) an external action before performing it."""
+    with store.transaction() as conn:
+        row = conn.execute("SELECT * FROM external_actions WHERE op_key = ?", (op_key,)).fetchone()
+        if row is None:
+            now = utcnow()
+            conn.execute(
+                "INSERT INTO external_actions (repo_id, op_key, kind, target, status, detail, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+                (repo_id, op_key, kind, target, json.dumps(detail or {}, sort_keys=True), now, now),
+            )
+            Store.append_event(conn, "external_action.intent", repo_id=repo_id, entity_type=kind, entity_id=target,
+                               payload={"op_key": op_key})
+            row = conn.execute("SELECT * FROM external_actions WHERE op_key = ?", (op_key,)).fetchone()
+    return dict(row)
+
+
+def finish_action(conn: sqlite3.Connection, op_key: str, *, status: str, remote_id: str | None = None,
+                  remote_url: str | None = None) -> None:
+    conn.execute("UPDATE external_actions SET status = ?, remote_id = COALESCE(?, remote_id),"
+                 " remote_url = COALESCE(?, remote_url), updated_at = ? WHERE op_key = ?",
+                 (status, remote_id, remote_url, utcnow(), op_key))
 
 
 class SqliteLookup:

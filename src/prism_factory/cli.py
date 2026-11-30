@@ -216,9 +216,57 @@ def _task_run(ctx: Context, args) -> dict:
     return _not_yet(ctx, "Worker launch")
 
 
+def _github(ctx: Context, repo):
+    if ctx.github is not None:
+        return ctx.github
+    from .github import GhCli
+
+    return GhCli(repo.slug)
+
+
+def _controller(ctx: Context, args):
+    """Resolve the repo, open the store, and take the repo-keyed controller lock."""
+    from .repo import discover_repo
+    from .store import ControllerLock
+
+    repo = discover_repo(args.repo)
+    store = _open_store(ctx)
+    lock = ControllerLock(repo.canonical)
+    try:
+        lock.acquire()
+    except BaseException:
+        store.close()
+        raise
+    return repo, store, lock
+
+
 @command("plan.publish", capability=GITHUB_WRITE)
 def _plan_publish(ctx: Context, args) -> dict:
-    return _not_yet(ctx, "Plan publication")
+    from .plan import publish_plan
+
+    repo, store, lock = _controller(ctx, args)
+    try:
+        result = publish_plan(store, _github(ctx, repo), lock, repo=repo.canonical, root=repo.root,
+                              epic_id=args.epic_id)
+    finally:
+        lock.release()
+        store.close()
+    diag(f"Plan PR #{result['plan_pr']} for {result['epic_id']} r{result['revision']}: {result['url']}")
+    return envelope(ctx, "ok", "plan_published", repo=repo.canonical, **result)
+
+
+@command("plan.sync", capability=GITHUB_WRITE)
+def _plan_sync(ctx: Context, args) -> dict:
+    from .plan import sync_plan
+
+    repo, store, lock = _controller(ctx, args)
+    try:
+        result = sync_plan(store, _github(ctx, repo), lock, repo=repo.canonical, epic_id=args.epic_id,
+                           pr_number=args.pr)
+    finally:
+        lock.release()
+        store.close()
+    return envelope(ctx, "ok", "plan_approved", repo=repo.canonical, **result)
 
 
 @command("release.stage", capability=DEPLOY)
@@ -273,9 +321,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--confirm-repo", help="Confirm the canonical repo on first use")
     p.set_defaults(handler="plan.draft")
     p = plan.add_parser("publish", help="Publish a draft as a plan PR")
-    p.add_argument("epic_id")
+    p.add_argument("epic_id", type=_epic_arg)
     p.add_argument("--repo", default=".")
+    p.add_argument("--json", action="store_true", help="JSON output (always on)")
     p.set_defaults(handler="plan.publish")
+
+    p = plan.add_parser("sync", help="Verify the merged plan PR and reconcile implementation issues")
+    p.add_argument("epic_id", type=_epic_arg)
+    p.add_argument("--repo", default=".")
+    p.add_argument("--pr", type=int, help="Plan PR number when it was opened outside Factory")
+    p.add_argument("--json", action="store_true", help="JSON output (always on)")
+    p.set_defaults(handler="plan.sync")
 
     release = sub.add_parser("release", help="Release").add_subparsers(dest="release_cmd", required=True, parser_class=_Parser)
     p = release.add_parser("stage", help="Deploy a verified epic to staging")

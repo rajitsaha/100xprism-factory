@@ -17,6 +17,14 @@ from .errors import Conflict, InvalidInput, NotFound
 from .store import Store, utcnow
 
 CHECK_KINDS = ("test", "human_review")
+PLAN_ARTIFACT_DIR = ".factory/plans"
+DEFAULT_POLICY = {
+    "max_parallel": 2,          # worker slots for this epic
+    "fix_budget": 2,            # automatic fix attempts per task before `blocked`
+    "required_checks": [],      # CI check names required on the merge candidate (empty: every reported check)
+    "regression_checks": [],    # CI check names required on the merged SHA (empty: every reported check)
+    "merge": "human",           # Factory never merges; a human does
+}
 _BRANCH = re.compile(r"^(?!/)(?!.*//)(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/-]+(?<![/.])$")
 _ITEM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EXISTING_TASK = re.compile(r"^TASK-([1-9][0-9]*)$")
@@ -179,6 +187,8 @@ def validate_draft(doc: Any) -> dict:
         if cycle:
             errors.add("tasks", "cyclic_dependency", "Dependency cycle: " + " -> ".join(cycle))
 
+    policy = normalize_policy(doc.get("policy"), errors)
+
     covered = {r for t in norm_tasks for r in t["requirement_ids"]}
     for rid in req_ids:
         if rid not in covered:
@@ -190,8 +200,33 @@ def validate_draft(doc: Any) -> dict:
     return {
         "goal": goal, "owner": owner, "target_branch": target, "open_questions": open_questions,
         "scope": scope, "non_goals": non_goals, "checks": norm_checks,
-        "requirements": norm_reqs, "tasks": norm_tasks,
+        "requirements": norm_reqs, "tasks": norm_tasks, "policy": policy,
     }
+
+
+def normalize_policy(value: Any, errors: _Errors) -> dict:
+    policy = dict(DEFAULT_POLICY)
+    if value is None:
+        return policy
+    if not isinstance(value, dict):
+        errors.add("policy", "invalid_type", "policy must be an object.")
+        return policy
+    for key in value:
+        if key not in DEFAULT_POLICY:
+            errors.add(f"policy.{key}", "unknown_field", f"Unknown policy field {key!r}.")
+    for key, low, high in (("max_parallel", 1, 16), ("fix_budget", 0, 10)):
+        if key in value:
+            v = value[key]
+            if not isinstance(v, int) or isinstance(v, bool) or not low <= v <= high:
+                errors.add(f"policy.{key}", "out_of_range", f"policy.{key} must be an integer in [{low}, {high}].")
+            else:
+                policy[key] = v
+    for key in ("required_checks", "regression_checks"):
+        if key in value:
+            policy[key] = _str_list(value, key, errors, "policy.")
+    if value.get("merge", "human") != "human":
+        errors.add("policy.merge", "unsupported", "Only human merges are supported.")
+    return policy
 
 
 def find_cycle(graph: dict[str, list[str]]) -> list[str] | None:
@@ -384,3 +419,182 @@ def describe_task(store: Store, repo: str, task_id: str) -> dict | None:
         "requirement_ids": spec["requirement_ids"] if spec else [],
         "next_action": next_action,
     }
+
+
+# ------------------------------------------------------------------ approval
+
+
+def plan_artifact_path(epic_id: str) -> str:
+    return f"{PLAN_ARTIFACT_DIR}/{epic_id}.json"
+
+
+def _plan_body(doc: dict) -> dict:
+    return {k: v for k, v in doc.items() if k != "digest"}
+
+
+def plan_artifact(doc: dict) -> str:
+    """The reviewable plan file committed in the plan PR."""
+    plan = _plan_body(doc)
+    body = {"factory_plan": 1, "epic_id": plan["epic_id"], "revision": plan["revision"],
+            "digest": digest(plan), "plan": plan}
+    return json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _epic_row(store: Store, repo: str, epic_id: str):
+    row = store.conn.execute(
+        "SELECT e.*, r.canonical FROM epics e JOIN repos r ON r.id = e.repo_id WHERE r.canonical = ? AND e.epic_id = ?",
+        (repo, epic_id)).fetchone()
+    if row is None:
+        raise NotFound("not_found", f"{epic_id} does not exist in {repo}.", item_id=epic_id)
+    return row
+
+
+def publish_plan(store: Store, gh, lock, *, repo: str, root, epic_id: str) -> dict:
+    """Open (or adopt) the plan PR for the epic's current revision."""
+    from .github import marker
+    from .store import begin_action, finish_action
+
+    lock.require()
+    epic = _epic_row(store, repo, epic_id)
+    if epic["status"] == "approved":
+        raise Conflict("plan_already_approved", f"{epic_id} is already approved at revision "
+                       f"{epic['approved_revision']}. Save a new revision to change it.")
+    doc = load_revision(store, repo, epic_id)
+    if doc["open_questions"]:
+        raise Conflict("open_questions", f"{epic_id} has open questions; resolve them before publishing.",
+                       open_questions=doc["open_questions"])
+    revision = doc["revision"]
+    op_key = f"{repo}#{epic_id}:r{revision}:plan_pr"
+    action = begin_action(store, repo_id=epic["repo_id"], op_key=op_key, kind="plan_pr", target=epic_id,
+                          detail={"revision": revision})
+    branch = f"factory/plan/{epic_id.lower()}-r{revision}"
+    pr = None
+    if action["status"] == "done" and action["remote_id"]:
+        pr = gh.get_pr(int(action["remote_id"]))
+    if pr is None:
+        pr = gh.find_pr_by_head(branch)  # reconcile an ambiguous earlier attempt
+    if pr is None:
+        artifact = plan_artifact(doc)
+        gh.publish_file(root=root, base=doc["target_branch"], branch=branch, path=plan_artifact_path(epic_id),
+                        content=artifact, message=f"plan: {epic_id} revision {revision}")
+        body = (f"Factory plan for **{epic_id}** revision {revision}: {doc['goal']}\n\n"
+                f"Owner: {doc['owner']} · Target: `{doc['target_branch']}` · Digest: `{digest(_plan_body(doc))}`\n\n"
+                "Merging this PR approves the plan. Factory creates implementation issues only after it verifies "
+                "the merged plan artifact.\n\n" + marker(op_key))
+        pr = gh.create_pr(base=doc["target_branch"], head=branch, title=f"plan: {epic_id} · {doc['goal']}"[:250],
+                          body=body)
+    with store.transaction() as conn:
+        finish_action(conn, op_key, status="done", remote_id=str(pr.number), remote_url=pr.url)
+        conn.execute("UPDATE epics SET status = 'awaiting_approval', plan_pr = ?, updated_at = ? WHERE id = ?",
+                     (pr.number, utcnow(), epic["id"]))
+        Store.append_event(conn, "plan.published", repo_id=epic["repo_id"], entity_type="epic", entity_id=epic_id,
+                           payload={"revision": revision, "pr": pr.number, "url": pr.url})
+    return {"epic_id": epic_id, "revision": revision, "plan_pr": pr.number, "url": pr.url,
+            "plan_status": "awaiting_approval"}
+
+
+def verify_approval(store: Store, gh, *, repo: str, epic_id: str, pr_number: int | None = None) -> dict:
+    """Check that the expected merged PR carries this epic's current revision. No writes."""
+    epic = _epic_row(store, repo, epic_id)
+    number = pr_number or epic["plan_pr"]
+    if not number:
+        raise Conflict("plan_not_published", f"{epic_id} has no plan PR. Run `plan publish {epic_id}` first.")
+    if epic["plan_pr"] and pr_number and int(pr_number) != int(epic["plan_pr"]):
+        raise Conflict("wrong_plan_pr", f"PR #{pr_number} is not the plan PR #{epic['plan_pr']} for {epic_id}.")
+    doc = load_revision(store, repo, epic_id)
+    pr = gh.get_pr(int(number))
+    if pr.repo != repo:
+        raise Conflict("wrong_repo", f"PR #{number} belongs to {pr.repo}, not {repo}.", pr_repo=pr.repo)
+    if pr.base != doc["target_branch"]:
+        raise Conflict("wrong_target", f"PR #{number} targets {pr.base}, but the plan targets {doc['target_branch']}.")
+    if not pr.merged:
+        raise Conflict("plan_not_merged", f"Plan PR #{number} is {pr.state.lower()}; a human must merge it to approve.",
+                       pr_state=pr.state)
+    raw = gh.read_file(plan_artifact_path(epic_id), pr.merge_commit)
+    if raw is None:
+        raise Conflict("artifact_missing", f"The merged commit {pr.merge_commit[:12]} has no {plan_artifact_path(epic_id)}.")
+    try:
+        artifact = json.loads(raw)
+        plan = artifact["plan"]
+        if not isinstance(plan, dict):
+            raise TypeError("plan must be an object")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Conflict("artifact_mismatch", f"The merged plan artifact is not valid: {exc}") from exc
+    if artifact.get("epic_id") != epic_id or plan.get("epic_id") != epic_id:
+        raise Conflict("artifact_mismatch", f"The merged plan artifact is not for {epic_id}.")
+    if artifact.get("revision") != doc["revision"]:
+        raise Conflict("revision_changed", f"The merged plan is revision {artifact.get('revision')}, but {epic_id} "
+                       f"is at revision {doc['revision']}. Publish the current revision for approval.",
+                       merged_revision=artifact.get("revision"), current_revision=doc["revision"])
+    expected = digest(_plan_body(doc))
+    if digest(plan) != expected or artifact.get("digest") != expected:
+        raise Conflict("artifact_mismatch", "The merged plan artifact differs from the saved revision.")
+    return {"pr": pr, "doc": doc, "epic": epic}
+
+
+def sync_plan(store: Store, gh, lock, *, repo: str, epic_id: str, pr_number: int | None = None) -> dict:
+    """Verify approval (once) and reconcile one implementation issue per task."""
+    lock.require()
+    epic = _epic_row(store, repo, epic_id)
+    if epic["status"] != "approved":
+        verified = verify_approval(store, gh, repo=repo, epic_id=epic_id, pr_number=pr_number)
+        pr, doc = verified["pr"], verified["doc"]
+        policy_digest = digest(doc["policy"])
+        task_ids = [t["id"] for t in doc["tasks"]]
+        with store.transaction() as conn:
+            conn.execute(
+                "UPDATE epics SET status = 'approved', plan_pr = ?, approved_revision = ?, approved_commit = ?,"
+                " approved_digest = ?, policy_digest = ?, updated_at = ? WHERE id = ?",
+                (pr.number, doc["revision"], pr.merge_commit, doc["digest"], policy_digest, utcnow(), epic["id"]))
+            conn.execute("UPDATE tasks SET state = 'queued' WHERE epic_pk = ? AND state = 'draft' AND task_id IN (%s)"
+                         % ",".join("?" * len(task_ids)), (epic["id"], *task_ids))  # nosec B608
+            Store.append_event(conn, "plan.approved", repo_id=epic["repo_id"], entity_type="epic", entity_id=epic_id,
+                               payload={"revision": doc["revision"], "pr": pr.number, "merge_commit": pr.merge_commit,
+                                        "digest": doc["digest"], "policy_digest": policy_digest})
+        epic = _epic_row(store, repo, epic_id)
+    issues = reconcile_issues(store, gh, lock, repo=repo, epic_id=epic_id)
+    return {"epic_id": epic_id, "plan_status": "approved", "approved_revision": epic["approved_revision"],
+            "approved_commit": epic["approved_commit"], "plan_pr": epic["plan_pr"], "issues": issues}
+
+
+def reconcile_issues(store: Store, gh, lock, *, repo: str, epic_id: str) -> dict:
+    """Create or adopt one implementation issue per approved task, idempotently."""
+    from .github import marker
+    from .store import begin_action, finish_action
+
+    lock.require()
+    epic = _epic_row(store, repo, epic_id)
+    if epic["status"] != "approved":
+        raise Conflict("plan_not_approved", f"{epic_id} is not approved; implementation issues wait for approval.")
+    doc = load_revision(store, repo, epic_id, int(epic["approved_revision"]))
+    reqs = {r["id"]: r for r in doc["requirements"]}
+    result: dict[str, int] = {}
+    for task in doc["tasks"]:
+        row = store.conn.execute("SELECT * FROM tasks WHERE repo_id = ? AND task_id = ?",
+                                 (epic["repo_id"], task["id"])).fetchone()
+        if row["issue_number"]:
+            result[task["id"]] = int(row["issue_number"])
+            continue
+        op_key = f"{repo}#{task['id']}:issue"
+        action = begin_action(store, repo_id=epic["repo_id"], op_key=op_key, kind="issue", target=task["id"])
+        issue = None
+        if action["status"] == "done" and action["remote_id"]:
+            number = int(action["remote_id"])
+        else:
+            issue = gh.find_issue_by_marker(op_key)  # an earlier attempt may have created it
+            if issue is None:
+                checks = sorted({c for rid in task["requirement_ids"] for c in reqs[rid]["acceptance_check_ids"]})
+                deps = ", ".join(task["depends_on"]) or "none"
+                body = (f"Factory task **{task['id']}** in {epic_id} (plan revision {doc['revision']}, "
+                        f"PR #{epic['plan_pr']}).\n\n"
+                        f"**Requirements:** {', '.join(task['requirement_ids'])}\n\n"
+                        f"**Depends on:** {deps}\n\n**Acceptance checks:** {', '.join(checks)}\n\n" + marker(op_key))
+                issue = gh.create_issue(f"{task['id']} · {task['title']}"[:250], body)
+            number = issue.number
+        with store.transaction() as conn:
+            finish_action(conn, op_key, status="done", remote_id=str(number), remote_url=issue.url if issue else None)
+            conn.execute("UPDATE tasks SET issue_number = ? WHERE id = ?", (number, row["id"]))
+            Store.append_event(conn, "task.issue_linked", repo_id=epic["repo_id"], entity_type="task",
+                               entity_id=task["id"], payload={"issue": number})
+        result[task["id"]] = number
+    return result
