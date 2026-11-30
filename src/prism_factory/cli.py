@@ -284,10 +284,13 @@ def _task_retry(ctx: Context, args) -> dict:
 
 @command("task.accept", capability=WORKER_LAUNCH)
 def _task_accept(ctx: Context, args) -> dict:
+    # An attestation is the only evidence for human_review checks: it names its owner explicitly,
+    # never falls back to the OS user.
+    owner = (args.owner or "").strip()
+    if not owner:
+        raise InvalidInput("invalid_arguments", "task accept records an owner attestation; pass --owner <name>.")
     with _open_controller(ctx, args) as c:
-        import getpass
-
-        out = c.gates.record_acceptance(args.task_id, args.check, owner=args.owner or getpass.getuser(),
+        out = c.gates.record_acceptance(args.task_id, args.check, owner=owner,
                                         result="fail" if args.fail else "pass", sha=args.sha, url=args.url,
                                         note=args.note)
         return envelope(ctx, "ok", "acceptance_recorded", repo=c.repo.canonical, **out)
@@ -469,14 +472,18 @@ def _plan_publish(ctx: Context, args) -> dict:
 def _plan_sync(ctx: Context, args) -> dict:
     from .plan import sync_plan
 
-    repo, store, lock = _controller(ctx, args)
-    try:
-        result = sync_plan(store, _github(ctx, repo), lock, repo=repo.canonical, epic_id=args.epic_id,
-                           pr_number=args.pr)
-    finally:
-        lock.release()
-        store.close()
-    return envelope(ctx, "ok", "plan_approved", repo=repo.canonical, **result)
+    # The runner stops sessions of attempts a revision supersedes. The iTerm2 launcher also
+    # closes a viewer window, and is a no-op for headless sessions.
+    with _sync_controller(ctx, args) as c:
+        result = sync_plan(c.store, c.gh, c.lock, repo=c.repo.canonical, epic_id=args.epic_id,
+                           pr_number=args.pr, runner=c.runner)
+        return envelope(ctx, "ok", "plan_approved", repo=c.repo.canonical, **result)
+
+
+def _sync_controller(ctx: Context, args):
+    from .controller import open_controller
+
+    return open_controller(ctx, args.repo, launcher="iterm", open_store=_open_store)
 
 
 def _release(ctx: Context, args, action: str) -> dict:

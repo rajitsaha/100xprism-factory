@@ -452,7 +452,7 @@ def _invalidate_changed(conn, epic, old: dict, new: dict, now: str) -> dict[str,
             continue  # a fresh attempt is briefed with the new revision anyway
         decision = (f"Plan revision {new['revision']} changed {', '.join(reqs) or 'the acceptance contract'} for "
                     f"{task_id}; verification under revision {old['revision']} no longer counts.")
-        action = (f"Record passing acceptance evidence for the new contract (`task accept {task_id} --check <id>`) "
+        action = (f"Record passing acceptance evidence for the new contract (`task accept {task_id} --check <id> --owner <you>`) "
                   f"and authorize a retry (`task retry {task_id}`), or cancel {task_id} with a successor.")
         for attempt in conn.execute("SELECT id FROM attempts WHERE task_pk = ? AND status = 'active'",
                                     (row["id"],)).fetchall():
@@ -679,11 +679,17 @@ def verify_approval(store: Store, gh, *, repo: str, epic_id: str, pr_number: int
     return {"pr": pr, "doc": doc, "epic": epic}
 
 
-def sync_plan(store: Store, gh, lock, *, repo: str, epic_id: str, pr_number: int | None = None) -> dict:
-    """Verify approval (once) and reconcile one implementation issue per task."""
+def sync_plan(store: Store, gh, lock, *, repo: str, epic_id: str, pr_number: int | None = None,
+              runner=None) -> dict:
+    """Verify approval (once) and reconcile one implementation issue per task.
+
+    With a ``runner``, sessions of attempts the revision superseded are stopped right
+    after the approval commits; without one, the next controller tick stops them.
+    """
     lock.require()
     epic = _epic_row(store, repo, epic_id)
     invalidated: dict = {}
+    stopped: list[str] = []
     if epic["status"] != "approved":
         verified = verify_approval(store, gh, repo=repo, epic_id=epic_id, pr_number=pr_number)
         pr, doc = verified["pr"], verified["doc"]
@@ -707,10 +713,12 @@ def sync_plan(store: Store, gh, lock, *, repo: str, epic_id: str, pr_number: int
                                         "digest": doc["digest"], "policy_digest": policy_digest,
                                         "previous_revision": prior, "invalidated": invalidated})
         epic = _epic_row(store, repo, epic_id)
+    if runner is not None:
+        stopped = runner.shutdown_stale_sessions()
     issues = reconcile_issues(store, gh, lock, repo=repo, epic_id=epic_id)
     return {"epic_id": epic_id, "plan_status": "approved", "approved_revision": epic["approved_revision"],
             "approved_commit": epic["approved_commit"], "plan_pr": epic["plan_pr"], "issues": issues,
-            "invalidated": invalidated}
+            "invalidated": invalidated, "sessions_stopped": stopped}
 
 
 def reconcile_issues(store: Store, gh, lock, *, repo: str, epic_id: str) -> dict:

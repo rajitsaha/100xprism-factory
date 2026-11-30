@@ -736,9 +736,12 @@ class Runner:
                 " OR cleanup_status = 'pending')", (attempt_id,)).fetchall():
             self.shutdown_invocation(inv["id"])
         with self.store.transaction() as conn:
-            conn.execute("UPDATE attempts SET status = ?, outcome = ?, ended_at = ? WHERE id = ? AND status = 'active'",
-                         (status, outcome, self.clock(), attempt_id))
-            if task_state:
+            ended = conn.execute(
+                "UPDATE attempts SET status = ?, outcome = ?, ended_at = ? WHERE id = ? AND status = 'active'",
+                (status, outcome, self.clock(), attempt_id)).rowcount
+            # Only the attempt that holds the task's lease may move the task. An attempt that was
+            # already ended (e.g. superseded by a plan revision hold) must not requeue a held task.
+            if task_state and ended:
                 conn.execute("UPDATE tasks SET state = ? WHERE id = ?", (task_state, attempt["task_pk"]))
             self._event(conn, f"attempt.{status}", "task", attempt["task_id"],
                         {"attempt_id": attempt_id, "outcome": outcome, "task_state": task_state})
@@ -794,6 +797,7 @@ class Runner:
     def enforce_timeouts(self) -> list[str]:
         cutoff = _iso(self._now() - _dt.timedelta(seconds=self.session_timeout))
         timed_out = []
+        self.shutdown_stale_sessions()  # an ended attempt's session is stopped, never timed out into a requeue
         for inv in self.store.conn.execute(
                 "SELECT id, attempt_id FROM invocations WHERE status IN ('starting', 'running') AND started_at < ?",
                 (cutoff,)).fetchall():
@@ -815,9 +819,30 @@ class Runner:
             expired.append(int(row["id"]))
         return expired
 
+    def shutdown_stale_sessions(self) -> list[str]:
+        """Stop every session whose attempt has already ended, without touching task state.
+
+        An attempt can end outside the runner (a plan revision supersedes it in the
+        approval transaction). Its sessions are no longer counted as busy and their
+        handoffs are stale, so they are stopped here rather than left to time out.
+        """
+        stopped = []
+        for row in self.store.conn.execute(
+                "SELECT i.id FROM invocations i JOIN attempts a ON a.id = i.attempt_id JOIN tasks t ON t.id = a.task_pk"
+                " WHERE t.repo_id = ? AND a.status != 'active' AND i.status IN ('starting', 'running')"
+                " ORDER BY i.started_at",
+                (self.repo_id,)).fetchall():
+            outcome = self.shutdown_invocation(row["id"])
+            with self.store.transaction() as conn:
+                self._event(conn, "session.superseded", "invocation", row["id"],
+                            {"confirmed": outcome["confirmed"], "steps": outcome["steps"]})
+            stopped.append(row["id"])
+        return stopped
+
     def reconcile(self) -> dict:
         """Restart recovery: accept saved handoffs, settle sessions, expire leases, finish cleanup."""
-        report = {"accepted": [], "exited": [], "still_running": [], "expired": [], "cleanup": []}
+        report = {"accepted": [], "exited": [], "still_running": [], "expired": [], "cleanup": [],
+                  "superseded": self.shutdown_stale_sessions()}
         for inv in self.store.conn.execute(
                 "SELECT id FROM invocations WHERE status IN ('starting', 'running') OR cleanup_status = 'pending'"
                 " ORDER BY started_at").fetchall():

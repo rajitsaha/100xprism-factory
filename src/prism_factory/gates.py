@@ -524,7 +524,7 @@ class Gates:
             out = self.block(task, "acceptance_incomplete",
                              decision="No passing evidence under the approved contract for: "
                                       + ", ".join(acceptance["missing"]),
-                             action=f"Record each result (`task accept {task['task_id']} --check <id>`), then "
+                             action=f"Record each result (`task accept {task['task_id']} --check <id> --owner <you>`), then "
                                     f"authorize a retry (`task retry {task['task_id']}`). Dependents and release "
                                     "stay held.")
             return {**out, "acceptance": acceptance}

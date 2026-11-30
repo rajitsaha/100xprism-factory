@@ -227,7 +227,7 @@ class TickReportTests(SchedulerTestCase):
 class RevisionHoldTests(SchedulerTestCase):
     """revision-invalidation: a re-approved revision that changes a requirement holds dependents and staging."""
 
-    def revise(self, text):
+    def revise(self, text, **kw):
         doc = sample(policy=self.policy)
         doc["requirements"][0]["text"] = text
         doc["tasks"] = [{**t, "id": tid, "depends_on": [self.A, self.B] if t["depends_on"] else []}
@@ -235,9 +235,62 @@ class RevisionHoldTests(SchedulerTestCase):
         save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=doc, epic_id="EPIC-2")
         pr = publish_plan(self.store, self.gh, self.lock, repo=REPO, root=self.main, epic_id="EPIC-2")["plan_pr"]
         self.gh.merge(pr)
-        out = sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-2")
+        out = sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-2", **kw)
         self.sched = Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-2", lock=self.lock)
         return out
+
+    def running_invocations(self):
+        return [r["id"] for r in self.store.conn.execute(
+            "SELECT id FROM invocations WHERE status IN ('starting', 'running')")]
+
+    def launch_hanging(self):
+        """A and B each have a live worker session when the revision is approved."""
+        self.mode = "hang"
+        self.assertEqual(self.sched.tick()["launched"], [self.A, self.B])
+        deadline = time.monotonic() + 10
+        while self.running_sessions() != {self.A, self.B} and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.running_sessions(), {self.A, self.B})
+
+    def assert_held(self, *task_ids):
+        for task_id in task_ids:
+            row = self.state(task_id)
+            self.assertEqual((row["state"], row["blocked_reason"]), ("blocked", "plan_revision_changed"), task_id)
+
+    def test_revision_stops_running_sessions_and_a_timeout_tick_keeps_the_hold(self):
+        self.launch_hanging()
+        out = self.revise("Show card availability and why it is unavailable", runner=self.runner)
+        self.assertEqual(len(out["sessions_stopped"]), 2)
+        self.assertEqual(self.running_invocations(), [], "the superseded sessions were shut down")
+        self.assertEqual((self.live_sessions(self.A), self.live_sessions(self.B)), (0, 0))
+        self.assert_held(self.A, self.B)
+        self.runner.session_timeout = 0  # every session started before now would time out
+        self.assertEqual(self.runner.enforce_timeouts(), [])
+        tick = self.sched.tick()
+        self.assertEqual(tick["launched"], [])
+        self.assert_held(self.A, self.B)
+        self.assertEqual(self.sched.blockers()[self.C], f"waiting for {self.A}, {self.B}")
+
+    def test_without_a_runner_the_next_tick_stops_sessions_without_requeueing(self):
+        self.launch_hanging()
+        self.revise("Show card availability and why it is unavailable")  # e.g. synced by another process
+        self.assertEqual(len(self.running_invocations()), 2, "nothing stopped them yet")
+        self.runner.session_timeout = 0  # the old sessions are past their timeout
+        self.assertEqual(self.runner.enforce_timeouts(), [], "an ended attempt is stopped, not timed out")
+        self.assertEqual(self.running_invocations(), [])
+        self.assert_held(self.A, self.B)
+        superseded = [e for e in self.store.events() if e["type"] == "session.superseded"]
+        self.assertEqual(len(superseded), 2)
+        self.sched.tick()
+        self.assert_held(self.A, self.B)
+
+    def test_ending_an_already_superseded_attempt_never_moves_the_task(self):
+        self.launch_hanging()
+        self.revise("Show card availability and why it is unavailable", runner=self.runner)
+        attempt = self.gates.current_attempt(self.gates.task(self.A))
+        self.assertEqual(attempt["status"], "superseded")
+        self.runner.end_attempt(attempt["id"], status="failed", outcome="session_timeout", task_state="queued")
+        self.assert_held(self.A)
 
     def test_revision_holds_dependents_and_staging_until_reverified(self):
         from prism_factory.release import ReleaseController
@@ -374,14 +427,40 @@ class CliTests(SchedulerTestCase):
         self.assertEqual(code, 0)
         code, out, _ = self.cli(["task", "retry", self.A, "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (3, "not_blocked"))
-        code, out, _ = self.cli(["task", "accept", self.A, "--check", "checkout-a11y", "--repo", str(self.main)],
-                                ctx=self.ctx())
+        accept = ["task", "accept", self.A, "--check", "checkout-a11y", "--repo", str(self.main)]
+        code, out, _ = self.cli(accept, ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (2, "invalid_arguments"), "an attestation names its owner")
+        code, out, _ = self.cli([*accept, "--owner", "  "], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (2, "invalid_arguments"))
+        code, out, _ = self.cli([*accept, "--owner", "checkout-team"], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (3, "nothing_to_accept"))
         code, out, _ = self.cli(["task", "start", "TASK-x", "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (2, "invalid_input"))
         code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--launcher", "bogus"], ctx=self.ctx())
         self.assertEqual(code, 2)
         self.lock.acquire()
+
+    def test_plan_sync_stops_sessions_of_superseded_attempts(self):
+        from support import git
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        self.mode = "hang"
+        self.assertEqual(self.sched.tick()["launched"], [self.A, self.B])
+        doc = sample(policy=self.policy)
+        doc["requirements"][0]["text"] = "Show card availability and why it is unavailable"
+        doc["tasks"] = [{**t, "id": tid, "depends_on": [self.A, self.B] if t["depends_on"] else []}
+                        for t, tid in zip(doc["tasks"], (self.A, self.B, self.C))]
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=doc, epic_id="EPIC-2")
+        self.gh.merge(publish_plan(self.store, self.gh, self.lock, repo=REPO, root=self.main,
+                                   epic_id="EPIC-2")["plan_pr"])
+        self.lock.release()  # the CLI takes the lock itself
+        code, out, err = self.cli(["plan", "sync", "EPIC-2", "--repo", str(self.main)], ctx=self.ctx())
+        self.lock.acquire()
+        self.assertEqual((code, out["code"]), (0, "plan_approved"), err)
+        self.assertEqual(len(out["sessions_stopped"]), 2)
+        self.assertEqual(self.store.conn.execute(
+            "SELECT COUNT(*) FROM invocations WHERE status IN ('starting', 'running')").fetchone()[0], 0)
+        self.assertEqual({self.state(t)["state"] for t in (self.A, self.B)}, {"blocked"})
 
 
 if __name__ == "__main__":
