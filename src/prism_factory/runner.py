@@ -156,6 +156,10 @@ class Runner:
         return {"seq": seq, "type": type_, "entity_type": entity_type, "entity_id": entity_id, "payload": payload}
 
     def _base_sha(self, target: str) -> str:
+        # Start from the target as it is now, not a stale remote-tracking ref:
+        # a dependent task must see the merges that released it.
+        worktrees.git(self.root, "fetch", "--quiet", "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}",
+                      check=False)
         for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
             proc = worktrees.git(self.root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
             if proc.returncode == 0:
