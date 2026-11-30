@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from . import paths
 from .errors import Conflict
@@ -27,6 +28,7 @@ class Context:
     mode: str = INSTALLED
     source_root: Path | None = None
     state_dir: Path = field(default_factory=paths.state_root)
+    lookup: Any = None  # tests may inject an intake Lookup
 
     @property
     def database_path(self) -> Path:
