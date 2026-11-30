@@ -493,6 +493,13 @@ class Gates:
         attempt = self.current_attempt(task)
         if task["state"] == "reviewing" and attempt is not None and attempt["status"] == "active":
             head = attempt["head_sha"]
+            task_base = self.store.conn.execute("SELECT base_sha FROM worktrees WHERE id = ?",
+                                                (attempt["worktree_id"],)).fetchone()
+            if not head or (task_base is not None and head == task_base["base_sha"]):
+                # Nothing to publish or review; without this the task would sit in reviewing forever.
+                return self.block(task, "worker_made_no_change", decision="The worker reported success without "
+                                  "changing the task's base; retry with notes or cancel the task.",
+                                  action="retry_or_cancel")
             if head and head != attempt["base_sha"] and head != task["pr_head_sha"]:
                 try:
                     self.publish(task_id)

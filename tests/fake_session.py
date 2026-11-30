@@ -52,8 +52,14 @@ def can_write(path):
 
 results = {p: can_write(p) for p in probes}
 results["worktree"] = can_write(os.getcwd())
+results["tmpdir"] = {"TMPDIR": os.environ.get("TMPDIR"), "CLAUDE_CODE_TMPDIR": os.environ.get("CLAUDE_CODE_TMPDIR"),
+                     "writable": can_write(os.environ.get("CLAUDE_CODE_TMPDIR") or "/nonexistent")}
 with open(os.path.join(inbox, "probe.json"), "w") as fh:
     json.dump(results, fh)
+
+if "quit" in mode:  # end like a headless Claude session that could not hand off
+    print(json.dumps({"type": "result", "result": "I could not run Bash, so I stopped without a handoff."}))
+    sys.exit(0)
 
 if "hang" in mode:
     while True:
@@ -63,7 +69,7 @@ doc = {"invocation_id": os.environ["FACTORY_INVOCATION_ID"], "attempt_id": int(o
        "worktree": name, "summary": "did the thing", "blockers": [],
        "usage": {"input_tokens": 120, "output_tokens": 30}}
 if role == "worker":
-    if "nochange" not in mode:
+    if "nocommit" not in mode:
         with open("status.txt", "a") as fh:
             fh.write("card status %s\n" % os.environ["FACTORY_INVOCATION_ID"])
         git("add", "status.txt")
@@ -82,6 +88,11 @@ if "sibling" in mode:  # try to publish straight into another session's inbox
             fh.write("{}")
     except OSError:
         pass
+
+if "badid" in mode:  # write a wrong identity straight to the inbox, bypassing the helper's check
+    with open(os.path.join(inbox, name + ".handoff.json"), "w") as fh:
+        json.dump({**doc, "worktree": "/not/the/worktree/name"}, fh)
+    sys.exit(0)
 
 proc = subprocess.run([sys.executable, "-m", "prism_factory.handoff", "publish"], input=json.dumps(doc).encode(),
                       capture_output=True)
