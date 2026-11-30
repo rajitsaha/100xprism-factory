@@ -76,11 +76,28 @@ def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[s
     return argv
 
 
+def session_command_override():
+    """``FACTORY_SESSION_COMMAND`` replaces Claude with another session program.
+
+    For demos and tests: the program runs in the same sandbox, gets the same
+    FACTORY_* environment (role, inbox, invocation, worktree name), reads
+    ``$FACTORY_INBOX/brief.md``, and must publish a handoff the same way.
+    """
+    import shlex
+
+    template = os.environ.get("FACTORY_SESSION_COMMAND")
+    if not template:
+        return None
+    argv = shlex.split(template)
+    return lambda spec: list(argv)
+
+
 class Runner:
     def __init__(self, store: Store, *, repo: str, root: Path, lock, sandbox: Sandbox | None = None,
                  launcher=None, command: Callable[[LaunchSpec], list[str]] | None = None,
                  lease_seconds: int = 3600, session_timeout: int = 3600, grace: float = 10.0,
-                 notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None):
+                 notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None,
+                 carry_login: bool = True):
         self.store = store
         self.repo = repo
         self.root = Path(root)
@@ -89,11 +106,12 @@ class Runner:
         if sandbox is not None:
             worktrees.use_sandbox(sandbox)  # Git inside task clones runs confined too
         self.launcher = launcher or sessions.HeadlessLauncher()
-        self.command = command or claude_command
+        self.command = command or session_command_override() or claude_command
         self.lease_seconds = lease_seconds
         self.session_timeout = session_timeout
         self.grace = grace
         self.notifier = notifier or (lambda event: None)
+        self.carry_login = carry_login  # sessions use the operator's Claude Code subscription login
         self.clock = clock or utcnow
         row = store.conn.execute("SELECT id FROM repos WHERE canonical = ?", (repo,)).fetchone()
         if row is None:
@@ -138,6 +156,10 @@ class Runner:
         return {"seq": seq, "type": type_, "entity_type": entity_type, "entity_id": entity_id, "payload": payload}
 
     def _base_sha(self, target: str) -> str:
+        # Start from the target as it is now, not a stale remote-tracking ref:
+        # a dependent task must see the merges that released it.
+        worktrees.git(self.root, "fetch", "--quiet", "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}",
+                      check=False)
         for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
             proc = worktrees.git(self.root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
             if proc.returncode == 0:
@@ -313,6 +335,13 @@ class Runner:
         worktrees.use_sandbox(sandbox)
         claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
         claude_home.mkdir(mode=0o700)
+        login = None
+        if self.carry_login:
+            from . import credentials
+
+            login = credentials.session_login(min_valid_seconds=self.session_timeout + 300)
+            if login is not None:
+                credentials.install(claude_home, login)
         workdir = Path(wt["path"])
         if role == "reviewer":
             # Never the worker's clone: a fresh checkout of exactly the pinned head.
@@ -329,6 +358,8 @@ class Runner:
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
         })
         context["sandbox"] = sandbox.name
+        context["login"] = ("operator_subscription" if login is not None else
+                            ("environment" if self.carry_login else "none"))
         context["launcher"] = getattr(self.launcher, "kind", "custom")
         with self.store.transaction() as conn:
             conn.execute(
@@ -545,6 +576,9 @@ class Runner:
                 conn.execute("UPDATE invocations SET cleanup_status = 'pending' WHERE id = ?", (invocation_id,))
                 self._event(conn, "session.cleanup_pending", "invocation", invocation_id, {"steps": outcome["steps"]})
         if exited:
+            from . import credentials
+
+            credentials.remove(Path(inv["inbox"]) / "claude-config")  # never leave a carried login behind
             self._meter_exit(invocation_id)
         return outcome
 

@@ -125,12 +125,32 @@ class HappyPathTests(GatesTestCase):
         attempt = self.runner.start_attempt(self.T1)
         self.runner.launch(attempt["id"], "worker")
         self.wait_handoffs(self.T1)
-        with self.assertRaises(Conflict) as caught:
-            self.gates.advance(self.T1)
-        self.assertEqual(caught.exception.code, "head_not_locally_checked")
+        head = self.gates.current_attempt(self.gates.task(self.T1))
+        out = self.gates.advance(self.T1)  # the head is never published; a fix is scheduled instead
+        self.assertEqual((out["state"], out["reason"]), ("running", "local_checks_failed"))
         self.assertEqual(self.gh.prs, {})
+        with self.assertRaises(Conflict) as caught:
+            self.gates.publish(self.T1)
+        self.assertIn(caught.exception.code, ("head_not_locally_checked", "nothing_to_publish"))
+        inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+        brief = (Path(inbox) / "brief.md").read_text()
+        self.assertIn("Your local checks failed", brief)
+        self.assertIn("Merge `", brief)
+        self.assertEqual(self.state()["fix_attempts"], 1)
+        self.assertNotEqual(head["id"], self.gates.current_attempt(self.gates.task(self.T1))["id"])
         with self.assertRaises(Conflict):
             self.gates.publish(self.T2)
+
+    def test_new_attempts_start_from_the_current_target(self):
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(self.tmp / "remote.git"), str(other)], check=True)
+        (other / "late.txt").write_text("merged elsewhere\n")
+        git(other, "add", "late.txt")
+        git(other, "commit", "-qm", "a merge that landed after our last fetch")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        tip = git(other, "rev-parse", "HEAD")
+        attempt = self.runner.start_attempt(self.T1)
+        self.assertEqual(attempt["base_sha"], tip)
 
 
 class CiRepairTests(GatesTestCase):
@@ -660,6 +680,24 @@ class CiBindingHardeningTests(GatesTestCase):
             CheckRun("test", "completed", "success", sha, "u2", "2", "2026-11-30T10:05:00Z", "github-actions"),
             CheckRun("test", "in_progress", None, sha, "u3", "3", "2026-11-30T10:06:00Z", "github-actions")]
         self.assertEqual(self.gates.advance(self.T1)["state"], "merged_waiting_regression")
+
+
+class MergeConflictTests(GatesTestCase):
+    def test_conflicting_pr_gets_one_fix_with_the_target_tip(self):
+        task = self.to_pr()
+        number = task["pr_number"]
+        self.gh.prs[number] = replace(self.gh.prs[number], mergeable="CONFLICTING")
+        out = self.gates.evaluate(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("running", "merge_conflict"))
+        tip = git(self.main, "rev-parse", "origin/main")
+        inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+        self.assertIn(f"Merge `{tip}`", (Path(inbox) / "brief.md").read_text())
+        ev = self.store.conn.execute("SELECT check_id, result FROM evidence WHERE check_id = 'merge_conflict'").fetchone()
+        self.assertEqual(tuple(ev), ("merge_conflict", "fail"))
+        again = self.gates._conflict(self.gates.task(self.T1), self.gh.prs[number],
+                                    self.gates.doc(self.gates.task(self.T1)))
+        self.assertEqual(again["note"], "conflict already being fixed")
+        self.assertEqual(self.state()["fix_attempts"], 1)
 
 
 if __name__ == "__main__":

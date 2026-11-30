@@ -70,9 +70,17 @@ class IsolatedTestCase(unittest.TestCase):
             FACTORY_DATABASE_URL=None,
             FACTORY_DOCKER_BIN=None,
             DOCKER_CONFIG=REAL_DOCKER_CONFIG,
+            FACTORY_CLAUDE_CREDENTIALS_FILE=None,
+            ANTHROPIC_API_KEY=None,
+            CLAUDE_CODE_OAUTH_TOKEN=None,
         )
         self._env.__enter__()
         self.set_docker(self.docker)
+        # Never read the operator's real Claude login in tests.
+        fake_login = self.tmp / "fake-claude-login.json"
+        fake_login.write_text('{"claudeAiOauth": {"accessToken": "fake-access", "refreshToken": "fake-refresh",'
+                              ' "expiresAt": 32503680000000, "subscriptionType": "max"}}')
+        os.environ["FACTORY_CLAUDE_CREDENTIALS_FILE"] = str(fake_login)
 
     def tearDown(self) -> None:
         self._env.__exit__(None, None, None)

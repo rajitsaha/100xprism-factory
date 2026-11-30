@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -349,6 +350,129 @@ class ReleaseCliTests(IsolatedTestCase):
         code, out, _ = self.cli(["release", "stage", "EPIC-1", "--repo", str(repo), "--policy",
                                  str(self.tmp / "missing.json")], ctx=ctx)
         self.assertEqual((code, out["code"]), (2, "invalid_release_policy"))
+
+
+class GitHubReleaseTests(ReleaseTestCase):
+    def setUp(self):
+        super().setUp()
+        from fakes import FakeGitHub
+
+        self.gh = FakeGitHub(REPO)
+        self.gh.target_commits["main"] = {"0" * 40, "3" * 40}
+        self.ctl = ReleaseController(self.store, self.provider, repo=REPO, lock=self.lock, gh=self.gh,
+                                     sleep=lambda s: None)
+        self.policy = ReleasePolicy.parse(policy_doc(self.tmp, alert_destination="github-issue"))
+
+    def test_deployments_are_registered_with_protected_ci_and_alert_issue_is_verified(self):
+        self.baseline()
+        rel = self.ctl.stage("EPIC-1", self.policy, drill=True)
+        self.assertEqual(rel["status"], "rolled_back")
+        ev = json.loads(rel["evidence"])
+        self.assertEqual(ev["github_deployment"]["statuses"], ["in_progress", "failure", "inactive"])
+        self.assertEqual([d["environment"] for d in self.gh.deployments], ["staging", "staging"])
+        self.assertEqual(self.gh.deployments[0]["statuses"], ["in_progress", "success"])
+        number = int(ev["alerted"]["receipt"].split("#")[1])
+        self.assertIn("breach", self.gh.issues[number].body)
+        self.assertTrue(ev["receipt_verified"])
+
+    def test_refused_by_protected_ci(self):
+        self.gh.refuse_deployments = True
+        rel = self.ctl.establish_baseline("EPIC-1", self.policy, sha="0" * 40)
+        self.assertEqual((rel["status"], json.loads(rel["evidence"])["protected_ci"]), ("failed", "refused"))
+        self.assertEqual(self.provider.deploys, [], "nothing deploys when protected CI refuses")
+
+    def test_alert_issue_by_someone_else_is_not_a_receipt(self):
+        from dataclasses import replace
+
+        self.baseline()
+        original = self.gh.create_issue
+
+        def tampered(title, body, labels=None):
+            issue = original(title, body, labels)
+            self.gh.issues[issue.number] = replace(issue, author="attacker")
+            return issue
+
+        self.gh.create_issue = tampered
+        rel = self.ctl.stage("EPIC-1", self.policy, drill=True)
+        self.assertEqual(rel["status"], "failed")
+        self.assertFalse(json.loads(rel["evidence"])["receipt_verified"])
+
+    def test_status_reporting_errors_never_change_the_decision(self):
+        self.baseline()
+        self.gh.fail_next["set_deployment_status"] = RuntimeError("api down")
+        original = self.gh.set_deployment_status
+
+        def flaky(deployment_id, *, state, description):
+            self.gh._maybe_fail("set_deployment_status")
+            return original(deployment_id, state=state, description=description)
+
+        self.gh.set_deployment_status = flaky
+        rel = self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(rel["status"], "verified")
+        self.assertIn("deployment_status_error", json.loads(rel["evidence"]))
+
+    def test_github_issue_alerts_need_github(self):
+        ctl = ReleaseController(self.store, self.provider, repo=REPO, lock=self.lock, sleep=lambda s: None)
+        self.baseline()
+        with self.assertRaises(Conflict):
+            ctl.stage("EPIC-1", self.policy, drill=True)
+
+
+class GhCliDeploymentTests(IsolatedTestCase):
+    def test_gh_cli_deployment_and_issue_calls(self):
+        from prism_factory.github import GhCli
+
+        log = self.tmp / "calls.jsonl"
+        script = (
+            "#!/usr/bin/env python3\nimport json, sys\na = sys.argv[1:]\n"
+            f"open({str(log)!r}, 'a').write(json.dumps(a) + '\\n')\n"
+            "if a[:2] == ['api', 'user']: print('factory-bot')\n"
+            "elif a[0] == 'api' and a[1].endswith('/deployments') and 'ref=bad' in a: sys.stderr.write('HTTP 409: Conflict'); sys.exit(1)\n"
+            "elif a[0] == 'api' and a[1].endswith('/deployments'): print(json.dumps({'id': 77}))\n"
+            "elif a[0] == 'api' and a[1].endswith('/statuses'): print('{}')\n"
+            "elif a[:2] == ['issue', 'view'] and a[2] == '404': sys.stderr.write('Could not resolve to an issue'); sys.exit(1)\n"
+            "elif a[:2] == ['issue', 'view']: print(json.dumps({'number': 5, 'title': 't', 'body': 'b', 'url': 'u', 'author': {'login': 'factory-bot'}}))\n"
+            "else: sys.stderr.write('boom'); sys.exit(1)\n")
+        from support import write_exe
+
+        os.environ["FACTORY_GH_BIN"] = str(write_exe(self.bin / "gh", script))
+        gh = GhCli("example/checkout")
+        self.assertEqual(gh.create_deployment(ref="a" * 40, environment="staging", description="d",
+                                              required_contexts=["test"])["id"], 77)
+        with self.assertRaises(Conflict) as caught:
+            gh.create_deployment(ref="bad", environment="staging", description="d")
+        self.assertEqual(caught.exception.code, "protected_ci_refused")
+        gh.set_deployment_status(77, state="success", description="ok")
+        self.assertEqual(gh.get_issue(5).author, "factory-bot")
+        self.assertIsNone(gh.get_issue(404))
+        calls = [json.loads(l) for l in log.read_text().splitlines()]
+        dep = next(c for c in calls if c[1].endswith("/deployments"))
+        self.assertIn("environment=staging", dep)
+        self.assertIn("auto_merge=false", dep)
+        self.assertIn("required_contexts[]=test", dep)
+
+
+class ArtifactSourceTests(IsolatedTestCase):
+    def test_build_fetches_a_pinned_commit_that_only_exists_on_the_remote(self):
+        remote = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        local = make_repo(self.tmp / "local", origin=str(remote))
+        git(local, "push", "-q", "origin", "HEAD:refs/heads/main")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(remote), str(other)], check=True)
+        (other / "merged.txt").write_text("merged on the server\n")
+        git(other, "add", "merged.txt")
+        git(other, "commit", "-qm", "server-side merge")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        pinned = git(other, "rev-parse", "HEAD")
+        calls = []
+        provider = DockerProvider(repo_root=local, docker=str(self.bin / "docker"))
+        provider._run = lambda *a, **k: calls.append(a) or "sha256:" + "f" * 64
+        self.assertEqual(provider.build(pinned), "sha256:" + "f" * 64)
+        self.assertEqual(calls[0][0], "build")
+        with self.assertRaises(Conflict) as caught:
+            provider.build("e" * 40)
+        self.assertEqual(caught.exception.code, "artifact_source_missing")
 
 
 @unittest.skipUnless(_docker_ready(), "needs Docker and the local postgres:16-alpine image")

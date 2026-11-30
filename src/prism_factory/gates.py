@@ -263,6 +263,9 @@ class Gates:
                              " approved_head_sha = NULL WHERE id = ?", (pr.head_sha, task["id"]))
                 self._transition(conn, task, "reviewing", "pr_head_changed")
             task = self.task(task_id)
+        if pr.mergeable == "CONFLICTING":
+            # GitHub builds no merge candidate (and runs no CI) for a conflicted PR.
+            return self._conflict(task, pr, doc)
         candidate, runs = self.gh.candidate_checks(pr.number)
         if candidate != task["candidate_sha"]:
             with self.store.transaction() as conn:
@@ -351,6 +354,41 @@ class Gates:
                                    sha_kind="candidate", source="github_checks", url=run.url,
                                    detail={"app": run.app, "started_at": run.started_at})
         return {"status": "pass", "new_failures": []}
+
+    def _local_checks_failed(self, task, attempt) -> dict:
+        """A worker handed off a head whose own checks fail: fix it (within budget), never park it."""
+        doc = self.doc(task)
+        target = doc["target_branch"]
+        worktrees.git(self.root, "fetch", "--quiet", "origin", f"refs/heads/{target}")
+        tip = worktrees.git(self.root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
+        failing = [r["check_id"] for r in self.store.conn.execute(
+            "SELECT check_id FROM evidence WHERE task_pk = ? AND kind = 'local_check' AND sha = ? AND result != 'pass'",
+            (task["id"], attempt["head_sha"]))]
+        notes = (f"Your local checks failed on {attempt['head_sha'][:12]} ({', '.join(failing) or 'no passing checks'}). "
+                 f"Merge `{tip}` (the current `{target}` tip; it is already in your clone's object store) so your work "
+                 "builds on the latest target, fix the failures, run the tests again, and commit.")
+        return self.schedule_fix(task, reason="local_checks_failed", notes=notes)
+
+    def _conflict(self, task, pr, doc) -> dict:
+        """Schedule one fix per (PR head, target tip) for a PR that conflicts with its target."""
+        target = doc["target_branch"]
+        worktrees.git(self.root, "fetch", "--quiet", "origin", f"refs/heads/{target}")
+        tip = worktrees.git(self.root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
+        with self.store.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO ci_failures (task_pk, check_name, sha, run_id, kind, action, created_at)"
+                " VALUES (?, 'merge_conflict', ?, ?, 'candidate', 'seen', ?) ON CONFLICT DO NOTHING",
+                (task["id"], pr.head_sha, tip, self.clock()))
+            new = bool(cur.rowcount)
+            if new:
+                self._evidence(conn, task, kind="ci", check_id="merge_conflict", result="fail", sha=pr.head_sha,
+                               sha_kind="head", source="github", url=pr.url, detail={"target_tip": tip})
+        if not new:
+            return {"task_id": task["task_id"], "state": task["state"], "note": "conflict already being fixed"}
+        notes = (f"Your PR conflicts with `{target}`. Merge `{tip}` (the current `{target}` tip; it is already in "
+                 "your clone's object store) into your branch, resolve every conflict, run the tests, and commit "
+                 "the merge.")
+        return self.schedule_fix(task, reason="merge_conflict", notes=notes)
 
     def _ci_notes(self, failures) -> str:
         lines = ["Required CI failed on the merge candidate. Fix the cause, run the checks locally, commit, and "
@@ -456,7 +494,12 @@ class Gates:
         if task["state"] == "reviewing" and attempt is not None and attempt["status"] == "active":
             head = attempt["head_sha"]
             if head and head != attempt["base_sha"] and head != task["pr_head_sha"]:
-                self.publish(task_id)
+                try:
+                    self.publish(task_id)
+                except Conflict as exc:
+                    if exc.code != "head_not_locally_checked":
+                        raise
+                    return self._local_checks_failed(task, attempt)
                 task = self.task(task_id)
             if task["pr_head_sha"] == head and self._review_result(task, head) is None:
                 reviewing = self.store.conn.execute(

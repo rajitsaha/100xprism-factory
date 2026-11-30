@@ -136,6 +136,25 @@ class FakeGitHub:
         self.prs[number] = replace(pr, head_sha=sha)
         self.candidates.pop(number, None)
 
+    def get_issue(self, number: int):
+        self._maybe_fail("get_issue")
+        return self.issues.get(int(number))
+
+    def create_deployment(self, *, ref: str, environment: str, description: str,
+                          required_contexts: list[str] | None = None) -> dict:
+        self._maybe_fail("create_deployment")
+        if getattr(self, "refuse_deployments", False):
+            from prism_factory.errors import Conflict
+
+            raise Conflict("protected_ci_refused", "required checks have not passed")
+        self.deployments = getattr(self, "deployments", [])
+        self.deployments.append({"id": len(self.deployments) + 1, "ref": ref, "environment": environment,
+                                 "statuses": []})
+        return {"id": len(self.deployments), "environment": environment}
+
+    def set_deployment_status(self, deployment_id: int, *, state: str, description: str) -> None:
+        self.deployments[deployment_id - 1]["statuses"].append(state)
+
     def latest_review(self, number: int, head_sha: str) -> str | None:
         self._maybe_fail("latest_review")
         return self.reviews.get((int(number), head_sha))

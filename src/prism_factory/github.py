@@ -99,6 +99,13 @@ class GitHub(Protocol):
 
     def check_runs(self, sha: str) -> list[CheckRun]: ...
 
+    def get_issue(self, number: int) -> Issue | None: ...
+
+    def create_deployment(self, *, ref: str, environment: str, description: str,
+                          required_contexts: list[str] | None = None) -> dict: ...
+
+    def set_deployment_status(self, deployment_id: int, *, state: str, description: str) -> None: ...
+
     def candidate_checks(self, number: int) -> tuple[str | None, list[CheckRun]]: ...
 
     def commit_in_branch(self, sha: str, branch: str) -> bool: ...
@@ -261,6 +268,41 @@ class GhCli:
     def commit_in_branch(self, sha: str, branch: str) -> bool:
         data = self._json(["api", f"repos/{self.slug}/compare/{branch}...{sha}"]) or {}
         return data.get("status") in ("behind", "identical")
+
+    def get_issue(self, number: int) -> Issue | None:
+        try:
+            row = self._json(["issue", "view", str(int(number)), "--repo", self.slug, "--json",
+                              "number,title,body,url,state,author"])
+        except FactoryError as exc:
+            if "Could not resolve" in exc.message or "not found" in exc.message.lower():
+                return None
+            raise
+        return Issue(row["number"], row["title"], row["body"], row["url"], row.get("state", "OPEN"),
+                     (row.get("author") or {}).get("login"))
+
+    def create_deployment(self, *, ref: str, environment: str, description: str,
+                          required_contexts: list[str] | None = None) -> dict:
+        """Register a deployment. GitHub refuses it (409) unless the required checks passed on ``ref``.
+
+        With ``required_contexts`` the checks are named explicitly (this works without branch
+        protection); otherwise GitHub uses the branch's required status checks.
+        """
+        args = ["api", f"repos/{self.slug}/deployments", "--method", "POST", "-f", f"ref={ref}",
+                "-f", f"environment={environment}", "-f", f"description={description[:140]}",
+                "-F", "auto_merge=false", "-F", "production_environment=false", "-F", "transient_environment=false"]
+        for context in required_contexts or []:
+            args += ["-f", f"required_contexts[]={context}"]
+        try:
+            return self._json(args) or {}
+        except FactoryError as exc:
+            if "409" in exc.message or "Conflict" in exc.message:
+                raise Conflict("protected_ci_refused", f"GitHub refused the {environment} deployment of {ref[:12]}: "
+                               "its required status checks have not passed.") from exc
+            raise
+
+    def set_deployment_status(self, deployment_id: int, *, state: str, description: str) -> None:
+        self._json(["api", f"repos/{self.slug}/deployments/{int(deployment_id)}/statuses", "--method", "POST",
+                    "-f", f"state={state}", "-f", f"description={description[:140]}"])
 
     # ------------------------------------------------------------- git writes
 
