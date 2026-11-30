@@ -100,6 +100,12 @@ def _read_manifest(skill_dir: Path) -> dict:
     return data if isinstance(data, dict) and data.get("owner") == OWNER else {}
 
 
+def pg_configured() -> bool:
+    from . import pg
+
+    return pg.configured_backend(paths.state_root()).get("backend") == "postgres"
+
+
 def installed_skill_version() -> str | None:
     """Version recorded for the installed Factory skill, if any."""
     manifest = _read_manifest(paths.installed_skill_dir())
@@ -155,12 +161,20 @@ def install_skill(version: str = __version__) -> tuple[Path, str]:
 
 
 def install(*, database: str = "sqlite", version: str = __version__) -> InstallResult:
-    if database != "sqlite":
+    if database not in ("sqlite", "postgres"):
         raise Conflict("unsupported_database", f"Unsupported database backend: {database}")
     docker = require_docker()  # before any write
     with file_lock(paths.lock_dir() / "install.lock"):
         target, outcome = install_skill(version)
         from . import store
 
-        db_report = store.provision_sqlite(paths.default_database_path())
+        if database == "postgres":
+            from . import pg
+
+            db_report = pg.provision(state_root=paths.state_root())
+        else:
+            if pg_configured():
+                raise Conflict("backend_switch", "This Factory uses PostgreSQL; switching backends is an explicit "
+                               "migration. Re-run with --database postgres.")
+            db_report = store.provision_sqlite(paths.default_database_path())
     return InstallResult(target, outcome, version, db_report, docker.as_dict())

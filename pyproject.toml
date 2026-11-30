@@ -11,6 +11,9 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1"]
+
 [project.scripts]
 100xprism-factory = "prism_factory.cli:main"
 

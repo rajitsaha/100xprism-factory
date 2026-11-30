@@ -103,7 +103,7 @@ def _open_store(ctx: Context):
     if not status.get("ready"):
         raise Conflict(status.get("code", "database_not_ready"), status.get("message", "Database is not ready."),
                        database=status)
-    return Store(ctx.database_path)
+    return Store(_database_target(ctx))
 
 
 def _github_identity() -> dict:
@@ -160,10 +160,19 @@ def _doctor(ctx: Context, args) -> dict:
     )
 
 
+def _database_target(ctx: Context):
+    """The configured backend for this state root: a PostgreSQL URL or the SQLite path."""
+    from . import pg
+
+    return pg.database_url(ctx.state_dir) or ctx.database_path
+
+
 def _database_status(ctx: Context) -> dict:
+    from . import pg
     from .store import readiness
 
-    status = readiness(ctx.database_path)
+    target = _database_target(ctx)
+    status = pg.readiness(target) if pg.is_url(target) else readiness(target)
     if not status["ready"] and status.get("code") == "database_missing" and ctx.mode == DEV:
         status["message"] = "No development database yet; rerun through scripts/dev_factory.py to create it."
     return status
@@ -319,6 +328,8 @@ def _dashboard(ctx: Context, args) -> dict:
             raise InvalidInput("invalid_arguments", "Pass an EPIC-<n> ID (or --fixture for the demo graph).")
         repo_name, epic_id, database = discover_repo(args.repo).canonical, args.epic_id, ctx.database_path
         _open_store(ctx).close()  # readiness check
+    if not args.fixture:
+        database = _database_target(ctx)
     server = DashboardServer(database, repo=repo_name, epic_id=epic_id, port=args.port)
     diag(f"Factory dashboard for {epic_id}: {server.url}")
     diag("The token in the URL fragment authorizes this browser; keep it private. Ctrl-C stops the server.")

@@ -33,6 +33,22 @@ jobs:
       - name: Unit tests
         run: PYTHONPATH=src python -m unittest discover -s tests -p 'test_*.py' -v
 
+  postgres:
+    name: postgres backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the optional driver and the pinned image
+        run: |
+          python -m pip install 'psycopg[binary]>=3.1'
+          docker pull postgres:16-alpine
+          docker compose version
+      - name: PostgreSQL provisioning and the shared draft tests
+        run: PYTHONPATH=src:tests python -m unittest test_postgres test_plan -v
+
   package:
     name: package smoke
     runs-on: ubuntu-latest

@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# Tests swap $HOME; keep the Docker CLI pointed at the operator's real context.
+REAL_DOCKER_CONFIG = os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker")
 SRC = ROOT / "src"
 
 FAKE_DOCKER_READY = "#!/bin/sh\necho 27.0.1\n"
@@ -67,6 +69,7 @@ class IsolatedTestCase(unittest.TestCase):
             CLAUDE_CONFIG_DIR=None,
             FACTORY_DATABASE_URL=None,
             FACTORY_DOCKER_BIN=None,
+            DOCKER_CONFIG=REAL_DOCKER_CONFIG,
         )
         self._env.__enter__()
         self.set_docker(self.docker)
