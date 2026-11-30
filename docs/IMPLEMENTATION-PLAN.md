@@ -30,7 +30,7 @@ Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.
 
 Create `src/prism_factory/repo.py`, `src/prism_factory/intake.py`, and `tests/test_intake.py`. Define `discover_repo(path)` and `classify_input(text)`. Add `doctor` and `intake` through `cli.py`. Use a lookup interface that T03 backs with SQLite.
 
-- [ ] Test repo root and subdirectory resolution, a path outside any repo, a Claude-only repo absent from the registry, a missing or unsupported origin, multiline input with shell metacharacters, lowercase exact IDs, malformed prefixed tokens, prefixed feature sentences, and a valid ID missing from the current repo.
+- [ ] Test repo root and subdirectory resolution, a path outside any repo, a Claude-only repo absent from the registry, a missing or unsupported origin, multiline input with shell metacharacters, lowercase exact IDs, malformed prefixed tokens, a valid ID followed by extra text, prefixed feature sentences, and a valid ID missing from the current repo.
 - [ ] Canonicalize repo and origin identity, then report detected repo instructions and registry entries as setup hints. Verify that Claude-only setup still resolves and requests repo confirmation. Use fixed argument vectors for Git and pass descriptions through stdin. Emit the specified JSON envelope and exit codes.
 - [ ] Test the repo and intake paths using temporary Git repositories and a fake lookup. Verify a failed lookup never starts a worker or falls back to a new feature request.
 
@@ -66,7 +66,7 @@ Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tes
 
 Create `src/prism_factory/gates.py` and `tests/test_gates.py`. Use GitHub and runner interfaces from T04–T05.
 
-- [ ] Test a failed gate, wrong PR base, invalidated approval after a head change, a candidate-only change, denied human approval, duplicated CI failure, terminal cancellation, and failed regression that blocks dependents.
+- [ ] Test a failed gate, wrong PR base, invalidated approval after a head change, a candidate-only change, denied human approval, duplicated CI failure, retry against the current PR head before merge, terminal cancellation with a new task ID for successor work, and failed post-merge regression that blocks dependents.
 - [ ] Publish only a locally checked head. Maintain separate review and CI evidence, return one retry per new failed check, and require fresh checks after changes. Observe the human merge and verify its true target SHA before marking the task `verified`.
 - [ ] In the demo repo, fail one required CI check, fix it in the same task, get a fresh approval, and show that the task becomes `verified` after the human merge and regression.
 

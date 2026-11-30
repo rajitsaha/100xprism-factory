@@ -104,7 +104,7 @@ Inside Claude Code, use any of these forms:
 /factory TASK-107
 ```
 
-A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. Enter an ID by itself. A malformed ID or one missing from the current repo produces a specific error. The skill asks which ID or repo you intended before proceeding.
+A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. Enter an ID by itself. The skill asks for clarification if an ID is malformed, missing from the current repo, or followed by more text, such as `TASK-107 continue`.
 
 The first demo will use one feature and three tasks in one repository.
 

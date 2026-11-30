@@ -38,7 +38,7 @@ Use `/factory-dev` because an installed personal `/factory` can take precedence 
 | `EPIC-<positive integer>` | Load the repo-scoped epic, current revision, approval state, and next decision. | Resume its controller after reconciling existing attempts. |
 | `TASK-<positive integer>` | Load the task, parent epic, prerequisites, and next decision. | Run only when its plan is approved and prerequisites are verified. |
 
-Trim outer whitespace only for classification. An ID occupies the entire input and matches ASCII case-insensitive `^(EPIC|TASK)-[1-9][0-9]*$`. Normalize a matched ID to uppercase. A single token beginning with either reserved prefix that fails this pattern returns `invalid_input` with exit 2. A valid ID absent from the current repo returns `not_found` with exit 4. Multiword descriptions such as `Task-based retry for checkout` are feature text. Preserve the original multiline description and pass it on stdin. For either error, the skill asks for a corrected ID or repo instead of starting work.
+Trim outer whitespace only for classification. An ID occupies the entire input and matches ASCII case-insensitive `^(EPIC|TASK)-[1-9][0-9]*$`. Normalize a matched ID to uppercase. A single token beginning with either reserved prefix that fails this pattern returns `invalid_input` with exit 2. A valid ID absent from the current repo returns `not_found` with exit 4. If the first token is a valid ID followed by more text, as in `TASK-107 continue`, return `ambiguous_input` with exit 2. The skill asks the user to enter the ID alone or restate the feature request. Other multiword descriptions, such as `Task-based retry for checkout`, are feature text. Preserve the original multiline description and pass it on stdin. Malformed or missing IDs prompt for a corrected ID or repo. None of these errors creates a draft or launches a worker.
 
 ### CLI contract for the first milestone
 
@@ -109,8 +109,8 @@ Use independent Claude sessions for implementation and review. Pin the approved 
 | `awaiting_human_merge` | Current review and candidate checks pass for the intended target. A changed PR head returns to `reviewing` with CI pending for the new candidate. A candidate-only change returns to `waiting_ci` and keeps review of the unchanged head. |
 | `merged_waiting_regression` | Observe the exact approved PR merged to the target, then run or observe regression on its resulting SHA. Failed regression moves the task to `blocked` and holds dependents and release. |
 | `verified` | Required regression passes. Dependents and epic release can evaluate readiness. |
-| `blocked` | Record the failed decision, reason, expected action, and owner. An authorized retry resumes the check appropriate to the current verified SHA. |
-| `cancelled` | An owner can cancel an unfinished task. Persist a terminal outcome, release the owned lease and process, and retain work and evidence. Reopening requires a new attempt. |
+| `blocked` | Record the failed decision, reason, expected action, and owner. An authorized retry before merge starts from the current PR head and uses its current merge candidate for CI. A post-merge regression retry uses the observed merged SHA. |
+| `cancelled` | An owner can cancel an unfinished task. Persist a terminal outcome, release the owned lease and process, and retain work and evidence. The task stays cancelled. Continuing the work requires a successor task with a new ID in an approved plan revision. |
 
 ## OBS-01 and REL-01 · Show evidence and release
 
