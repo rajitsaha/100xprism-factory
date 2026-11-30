@@ -147,9 +147,14 @@ class Runner:
     # ----------------------------------------------------------- attempts
 
     def start_attempt(self, task_id: str, *, reuse_worktree: bool = False, base_sha: str | None = None,
-                      allow_states: tuple[str, ...] = ("queued",)) -> dict:
+                      allow_states: tuple[str, ...] = ("queued",),
+                      reserve: Callable[[object, object], None] | None = None) -> dict:
+        """Reserve a new attempt (lease + worktree). ``reserve(conn, task)`` runs inside
+        the same transaction so a scheduler can claim the worker slot atomically."""
         self.lock.require()
         task = self._task(task_id)
+        if task["pause_requested_at"]:
+            raise Conflict("task_paused", f"{task_id} has a pause request; it is not scheduled.")
         if task["epic_status"] != "approved":
             raise Conflict("plan_not_approved", f"{task['epic_id']} is not approved; {task_id} cannot run.")
         if task["state"] not in allow_states:
@@ -177,13 +182,28 @@ class Runner:
             base = base_sha or wt["head_sha"] or wt["base_sha"]  # continue from the last accepted head
         else:
             base = base_sha or self._base_sha(doc["target_branch"])
-            wt = worktrees.create_worktree(self.store, repo=self.repo, repo_id=self.repo_id, task_pk=task["id"],
-                                           task_id=task_id, main_root=self.root, base_sha=base)
+            existing = self.store.conn.execute(
+                "SELECT * FROM worktrees WHERE task_pk = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
+                (task["id"],)).fetchone()
+            if existing is not None:  # a requeued task (or a lost reservation) continues in its clone
+                wt = dict(existing)
+                used = self.store.conn.execute("SELECT 1 FROM attempts WHERE worktree_id = ?", (wt["id"],)).fetchone()
+                if used:
+                    base = base_sha or wt["head_sha"] or wt["base_sha"]
+                if reserve is not None:
+                    reserve(self.store.conn, task)
+            else:
+                if reserve is not None:  # cheap pre-check before creating a clone
+                    reserve(self.store.conn, task)
+                wt = worktrees.create_worktree(self.store, repo=self.repo, repo_id=self.repo_id, task_pk=task["id"],
+                                               task_id=task_id, main_root=self.root, base_sha=base)
         lease = secrets.token_hex(16)
         expires = _iso(self._now() + _dt.timedelta(seconds=self.lease_seconds))
         with self.store.transaction() as conn:
             if conn.execute("SELECT 1 FROM attempts WHERE task_pk = ? AND status = 'active'", (task["id"],)).fetchone():
                 raise Conflict("attempt_active", f"{task_id} already has an active attempt.")
+            if reserve is not None:
+                reserve(conn, task)  # slot + overlap check, atomic with the lease
             number = int(conn.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE task_pk = ?",
                                       (task["id"],)).fetchone()[0])
             cur = conn.execute(

@@ -1,0 +1,165 @@
+"""Dependency-aware, restart-safe scheduling for an approved epic.
+
+Every tick:
+
+1. **Reconcile** before scheduling anything: accept handoffs saved while the
+   controller was down, settle owned sessions, expire stale leases, finish
+   interrupted cleanups, and re-read GitHub for every task with a PR.
+2. **Advance** each task that has work in flight (handoff → PR → review →
+   CI → merge → regression).
+3. **Schedule** ready tasks: approved, ``queued``, not paused, every
+   prerequisite ``verified``. Order is priority (high first) then task
+   number. Each reservation claims a worker slot and the attempt lease in the
+   same transaction, respecting ``policy.max_parallel`` and serializing tasks
+   whose declared ``paths`` overlap.
+
+The repo-keyed controller lock (T04) must be held for the whole run.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from .errors import Conflict
+from .plan import load_revision
+from .store import Store
+
+BUSY_STATES = ("running", "reviewing")
+
+
+def _overlap(a: list[str], b: list[str]) -> bool:
+    def norm(p: str) -> str:
+        return p.strip("/").rstrip("/") + "/"
+
+    return any(norm(x).startswith(norm(y)) or norm(y).startswith(norm(x)) for x in a for y in b)
+
+
+class Scheduler:
+    def __init__(self, store: Store, gates, *, repo: str, epic_id: str, lock):
+        self.store = store
+        self.gates = gates
+        self.runner = gates.runner
+        self.repo = repo
+        self.epic_id = epic_id
+        self.lock = lock
+        epic = store.conn.execute(
+            "SELECT e.* FROM epics e JOIN repos r ON r.id = e.repo_id WHERE r.canonical = ? AND e.epic_id = ?",
+            (repo, epic_id)).fetchone()
+        if epic is None:
+            raise Conflict("not_found", f"{epic_id} does not exist in {repo}.")
+        if epic["status"] != "approved":
+            raise Conflict("plan_not_approved", f"{epic_id} is not approved; nothing can be scheduled.")
+        self.epic_pk = int(epic["id"])
+        self.doc = load_revision(store, repo, epic_id, int(epic["approved_revision"]))
+        self.policy = self.doc["policy"]
+        self.specs = {t["id"]: t for t in self.doc["tasks"]}
+
+    # ------------------------------------------------------------ queries
+
+    def tasks(self):
+        return self.store.conn.execute(
+            "SELECT * FROM tasks WHERE epic_pk = ? AND removed_rev IS NULL ORDER BY number", (self.epic_pk,)).fetchall()
+
+    def busy(self, conn) -> list:
+        return conn.execute(
+            "SELECT t.task_id FROM tasks t JOIN attempts a ON a.task_pk = t.id AND a.status = 'active'"
+            " WHERE t.epic_pk = ? AND t.state IN ('running', 'reviewing')", (self.epic_pk,)).fetchall()
+
+    def ready(self) -> list[str]:
+        states = {r["task_id"]: r["state"] for r in self.tasks()}
+        ready = []
+        for row in self.tasks():
+            spec = self.specs.get(row["task_id"])
+            if spec is None or row["state"] != "queued" or row["pause_requested_at"]:
+                continue
+            if all(states.get(dep) == "verified" for dep in spec["depends_on"]):
+                ready.append(row)
+        ready.sort(key=lambda r: (-int(r["priority"]), int(r["number"])))
+        return [r["task_id"] for r in ready]
+
+    def blockers(self) -> dict[str, str]:
+        """Why each waiting task is not running (for the dashboard and CLI)."""
+        states = {r["task_id"]: r for r in self.tasks()}
+        out = {}
+        for task_id, row in states.items():
+            spec = self.specs.get(task_id)
+            if row["state"] != "queued" or spec is None:
+                continue
+            unmet = [d for d in spec["depends_on"] if states.get(d) is None or states[d]["state"] != "verified"]
+            if unmet:
+                out[task_id] = "waiting for " + ", ".join(unmet)
+            elif row["pause_requested_at"]:
+                out[task_id] = "pause requested"
+            else:
+                out[task_id] = "waiting for a worker slot"
+        return out
+
+    # ------------------------------------------------------------ reservation
+
+    def _reserve(self, conn, task) -> None:
+        busy = [r["task_id"] for r in self.busy(conn) if r["task_id"] != task["task_id"]]
+        if len(busy) >= int(self.policy["max_parallel"]):
+            raise Conflict("no_worker_slot", f"All {self.policy['max_parallel']} worker slots are busy.", busy=busy)
+        mine = self.specs[task["task_id"]].get("paths") or []
+        for other in busy:
+            theirs = self.specs.get(other, {}).get("paths") or []
+            if mine and theirs and _overlap(mine, theirs):
+                raise Conflict("paths_overlap", f"{task['task_id']} overlaps {other}; it waits for that task.",
+                               other=other)
+
+    # ------------------------------------------------------------ loop
+
+    def reconcile(self) -> dict:
+        self.lock.require()
+        report = self.runner.reconcile()
+        for row in self.store.conn.execute(
+                "SELECT target FROM external_actions WHERE status = 'pending' AND kind = 'issue'").fetchall():
+            report.setdefault("pending_actions", []).append(row["target"])
+        if report.get("pending_actions"):
+            from .plan import reconcile_issues
+
+            reconcile_issues(self.store, self.gates.gh, self.lock, repo=self.repo, epic_id=self.epic_id)
+        return report
+
+    def tick(self) -> dict:
+        self.lock.require()
+        summary: dict = {"reconcile": self.reconcile(), "advanced": {}, "launched": [], "skipped": {}}
+        self.runner.enforce_timeouts()
+        for row in self.tasks():
+            if row["state"] in ("running", "reviewing", "waiting_ci", "awaiting_human_merge",
+                                "merged_waiting_regression") or row["pause_requested_at"]:
+                try:
+                    summary["advanced"][row["task_id"]] = self.gates.advance(row["task_id"])["state"]
+                except Conflict as exc:
+                    summary["skipped"][row["task_id"]] = exc.code
+        for task_id in self.ready():
+            try:
+                attempt = self.runner.start_attempt(task_id, reserve=self._reserve)
+            except Conflict as exc:
+                summary["skipped"][task_id] = exc.code
+                if exc.code == "no_worker_slot":
+                    break
+                continue
+            self.runner.launch(attempt["id"], "worker")
+            summary["launched"].append(task_id)
+        summary["states"] = {r["task_id"]: r["state"] for r in self.tasks()}
+        summary["blockers"] = self.blockers()
+        return summary
+
+    def done(self) -> bool:
+        return all(r["state"] in ("verified", "cancelled") for r in self.tasks())
+
+    def run(self, *, interval: float = 30.0, max_ticks: int | None = None, sleep=time.sleep) -> dict:
+        """Tick until every task is verified or cancelled (or ``max_ticks``)."""
+        ticks = 0
+        last: dict = {}
+        while True:
+            last = self.tick()
+            ticks += 1
+            if self.done() or (max_ticks is not None and ticks >= max_ticks):
+                break
+            sleep(interval)
+        last["ticks"] = ticks
+        last["done"] = self.done()
+        return last

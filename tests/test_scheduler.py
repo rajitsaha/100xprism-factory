@@ -1,0 +1,237 @@
+"""T07 · schedule dependencies and reconcile on restart."""
+
+from __future__ import annotations
+
+import json
+import time
+import unittest
+
+from fakes import FakeGitHub
+from support import make_repo
+from test_gates import GatesTestCase
+from test_plan import ORIGIN, REPO, sample
+
+from prism_factory.context import Context
+from prism_factory.errors import Conflict
+from prism_factory.gates import Gates
+from prism_factory.plan import publish_plan, save_draft, sync_plan
+from prism_factory.runner import Runner
+from prism_factory.scheduler import Scheduler, _overlap
+from prism_factory.store import ControllerLock
+
+
+class SchedulerTestCase(GatesTestCase):
+    policy = {"required_checks": ["test"], "regression_checks": ["test"], "fix_budget": 2, "max_parallel": 2}
+
+    def setUp(self):
+        super().setUp()
+        self.sched = Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-2", lock=self.lock)
+        self.A, self.B, self.C = self.T1, self.T2, self.T3
+
+    def running_sessions(self):
+        return {r["task_id"] for r in self.store.conn.execute(
+            "SELECT DISTINCT t.task_id FROM invocations i JOIN attempts a ON a.id = i.attempt_id"
+            " JOIN tasks t ON t.id = a.task_pk WHERE i.status = 'running'")}
+
+    def settle(self, task_id):
+        """Drive one task from launched worker to awaiting human merge."""
+        self.wait_handoffs(task_id)
+        self.gates.advance(task_id)  # accept worker, publish, launch reviewer
+        self.wait_handoffs(task_id)
+        self.gates.advance(task_id)  # accept review, CI pending
+        return self.pass_ci(task_id)
+
+    def verify(self, task_id):
+        self.assertEqual(self.settle(task_id)["state"], "awaiting_human_merge")
+        out, _ = self.merge_and_regress(task_id)
+        self.assertEqual(out["state"], "verified")
+
+    def attempts(self, task_id):
+        return self.store.conn.execute(
+            "SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.id = a.task_pk WHERE t.task_id = ?",
+            (task_id,)).fetchone()[0]
+
+
+class ParallelEpicTests(SchedulerTestCase):
+    def test_a_and_b_run_concurrently_and_c_waits_for_both_verified(self):
+        self.mode = "hang"  # keep both sessions alive to observe concurrency
+        out = self.sched.tick()
+        self.assertEqual(out["launched"], [self.A, self.B])
+        deadline = time.monotonic() + 10
+        while self.running_sessions() != {self.A, self.B} and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.running_sessions(), {self.A, self.B})
+        self.assertIn("waiting for", out["blockers"][self.C])
+        for tid in (self.A, self.B):
+            self.runner.end_attempt(self.gates.current_attempt(self.gates.task(tid))["id"], status="failed",
+                                    outcome="test", task_state="queued")
+        self.mode = "success"
+        self.sched.tick()
+        self.verify(self.A)
+        self.assertNotIn(self.C, self.sched.tick()["launched"], "C still waits for B")
+        self.assertEqual(self.sched.blockers()[self.C], f"waiting for {self.B}")
+        self.verify(self.B)
+        out = self.sched.tick()
+        self.assertEqual(out["launched"], [self.C])
+
+    def test_c_still_waits_after_restart(self):
+        self.sched.tick()
+        self.verify(self.A)
+        # Restart: drop every in-memory object and rebuild from SQLite.
+        self.runner = self.make_runner()
+        self.gates = Gates(self.store, self.gh, self.runner, repo=REPO, root=self.main, lock=self.lock)
+        self.sched = Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-2", lock=self.lock)
+        out = self.sched.tick()
+        self.assertNotIn(self.C, out["launched"])
+        self.assertEqual(out["states"][self.A], "verified")
+        self.verify(self.B)
+        self.assertEqual(self.sched.tick()["launched"], [self.C])
+
+    def test_duplicate_ticks_and_events_do_not_duplicate_work(self):
+        self.mode = "hang"
+        self.sched.tick()
+        before = (self.attempts(self.A), self.attempts(self.B), len(self.store.events()))
+        for _ in range(3):
+            out = self.sched.tick()
+            self.assertEqual(out["launched"], [])
+        self.assertEqual((self.attempts(self.A), self.attempts(self.B)), before[:2])
+        launches = [e for e in self.store.events() if e["type"] == "attempt.started"]
+        self.assertEqual(len(launches), 2)
+
+    def test_restart_mid_attempt_keeps_live_session_and_accepts_saved_handoff(self):
+        self.mode = "hang"
+        self.sched.tick()
+        # The controller restarts while A's session is still working.
+        restarted = Scheduler(self.store, Gates(self.store, self.gh, self.make_runner(), repo=REPO, root=self.main,
+                                                lock=self.lock), repo=REPO, epic_id="EPIC-2", lock=self.lock)
+        out = restarted.tick()
+        self.assertEqual(sorted(out["reconcile"]["still_running"]), sorted(
+            r["id"] for r in self.store.conn.execute("SELECT id FROM invocations WHERE status = 'running'")))
+        self.assertEqual(out["launched"], [])
+        self.assertEqual(self.attempts(self.A), 1)
+
+    def test_done_and_run_loop(self):
+        self.store.conn.execute("UPDATE tasks SET state = 'verified' WHERE epic_pk = ?", (self.sched.epic_pk,))
+        out = self.sched.run(interval=0, max_ticks=5, sleep=lambda s: None)
+        self.assertTrue(out["done"])
+        self.assertEqual(out["ticks"], 1)
+
+
+class SlotTests(SchedulerTestCase):
+    policy = {"required_checks": ["test"], "regression_checks": ["test"], "fix_budget": 2, "max_parallel": 1}
+
+    def test_max_parallelism(self):
+        self.mode = "hang"
+        out = self.sched.tick()
+        self.assertEqual(out["launched"], [self.A])
+        self.assertEqual(out["skipped"][self.B], "no_worker_slot")
+        self.assertEqual(self.sched.blockers()[self.B], "waiting for a worker slot")
+        self.assertEqual(self.attempts(self.B), 0)
+        # The refused reservation left no orphan clone behind it.
+        self.assertEqual(self.store.conn.execute(
+            "SELECT COUNT(*) FROM worktrees w JOIN tasks t ON t.id = w.task_pk WHERE t.task_id = ?",
+            (self.B,)).fetchone()[0], 0)
+
+    def test_paused_task_is_not_scheduled(self):
+        self.gates.pause(self.A)
+        out = self.sched.tick()
+        self.assertEqual(out["launched"], [self.B])
+        with self.assertRaises(Conflict):
+            self.runner.start_attempt(self.A)
+
+
+class OverlapTests(GatesTestCase):
+    policy = {"required_checks": ["test"], "regression_checks": ["test"], "max_parallel": 3}
+
+    def setUp(self):
+        super().setUp()
+        doc = sample(policy=self.policy)
+        doc["tasks"][0]["paths"] = ["src/checkout/api"]
+        doc["tasks"][1]["paths"] = ["src/checkout/api/status.py"]
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=doc, confirm_repo=REPO)
+        publish_plan(self.store, self.gh, self.lock, repo=REPO, root=self.main, epic_id="EPIC-3")
+        self.gh.merge(max(self.gh.prs))
+        sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-3")
+        self.sched = Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-3", lock=self.lock)
+
+    def test_overlapping_paths_serialize_without_a_dependency(self):
+        self.mode = "hang"
+        a, b = self.sched.ready()[:2]
+        out = self.sched.tick()
+        self.assertEqual(out["launched"], [a])
+        self.assertEqual(out["skipped"][b], "paths_overlap")
+
+    def test_overlap_helper(self):
+        self.assertTrue(_overlap(["src/a"], ["src/a/b.py"]))
+        self.assertTrue(_overlap(["/src/a/"], ["src/a"]))
+        self.assertFalse(_overlap(["src/a"], ["src/ab"]))
+        self.assertFalse(_overlap([], ["src"]))
+
+
+class LockAndPlanTests(SchedulerTestCase):
+    def test_requires_the_repo_keyed_lock(self):
+        unheld = ControllerLock("github.com/example/other")
+        sched = Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-2", lock=unheld)
+        with self.assertRaises(Conflict) as caught:
+            sched.tick()
+        self.assertEqual(caught.exception.code, "controller_lock_required")
+        with self.assertRaises(Conflict) as caught:
+            ControllerLock(REPO).acquire()
+        self.assertEqual(caught.exception.code, "controller_locked")
+
+    def test_unknown_or_unapproved_epic(self):
+        with self.assertRaises(Conflict):
+            Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-99", lock=self.lock)
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(), confirm_repo=REPO)
+        with self.assertRaises(Conflict) as caught:
+            Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-3", lock=self.lock)
+        self.assertEqual(caught.exception.code, "plan_not_approved")
+
+    def test_priority_then_stable_order(self):
+        self.store.conn.execute("UPDATE tasks SET priority = 5 WHERE task_id = ?", (self.B,))
+        self.assertEqual(self.sched.ready(), [self.B, self.A])
+
+    def test_pending_issue_actions_are_reconciled(self):
+        self.store.conn.execute("UPDATE tasks SET issue_number = NULL WHERE task_id = ?", (self.C,))
+        self.store.conn.execute("UPDATE external_actions SET status = 'pending', remote_id = NULL"
+                                " WHERE target = ? AND kind = 'issue'", (self.C,))
+        out = self.sched.reconcile()
+        self.assertEqual(out["pending_actions"], [self.C])
+        self.assertIsNotNone(self.store.conn.execute("SELECT issue_number FROM tasks WHERE task_id = ?",
+                                                     (self.C,)).fetchone()[0])
+
+
+class CliTests(SchedulerTestCase):
+    def ctx(self):
+        return Context(state_dir=self.state_root, github=self.gh, sandbox=self.runner.sandbox, command=self.command)
+
+    def test_run_and_task_commands(self):
+        from support import git
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)  # a GitHub origin, as discover_repo requires
+        self.lock.release()  # the CLI takes the lock itself
+        self.mode = "hang"
+        code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--max-ticks", "1", "--interval", "0"],
+                                ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (0, "epic_in_progress"), _)
+        self.assertEqual(sorted(out["launched"]), [self.A, self.B])
+        for argv, expected in ((["task", "pause", self.A], "task_paused"),
+                               (["task", "resume", self.A], "task_resumed"),
+                               (["task", "cancel", self.B, "--reason", "not needed"], "task_cancelled")):
+            code, out, err = self.cli([*argv, "--repo", str(self.main)], ctx=self.ctx())
+            self.assertEqual((code, out["code"]), (0, expected), err)
+        code, out, _ = self.cli(["task", "start", self.A, "--repo", str(self.main)], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (0, "worker_launched"))
+        code, out, _ = self.cli(["task", "advance", self.A, "--repo", str(self.main)], ctx=self.ctx())
+        self.assertEqual(code, 0)
+        code, out, _ = self.cli(["task", "retry", self.A, "--repo", str(self.main)], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (3, "not_blocked"))
+        code, out, _ = self.cli(["task", "start", "TASK-x", "--repo", str(self.main)], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (2, "invalid_input"))
+        code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--launcher", "bogus"], ctx=self.ctx())
+        self.assertEqual(code, 2)
+        self.lock.acquire()
+
+
+if __name__ == "__main__":
+    unittest.main()
