@@ -237,16 +237,19 @@ class Gates:
             with self.store.transaction() as conn:
                 self._stale(conn, task, kind="review", sha=task["pr_head_sha"])
                 self._stale(conn, task, kind="ci", sha=task["candidate_sha"])
-                conn.execute("UPDATE tasks SET pr_head_sha = ?, candidate_sha = NULL, approved_head_sha = NULL"
-                             " WHERE id = ?", (pr.head_sha, task["id"]))
+                conn.execute("UPDATE tasks SET pr_head_sha = ?, candidate_sha = NULL, candidate_since = NULL,"
+                             " approved_head_sha = NULL WHERE id = ?", (pr.head_sha, task["id"]))
                 self._transition(conn, task, "reviewing", "pr_head_changed")
             task = self.task(task_id)
         candidate, runs = self.gh.candidate_checks(pr.number)
         if candidate != task["candidate_sha"]:
             with self.store.transaction() as conn:
                 self._stale(conn, task, kind="ci", sha=task["candidate_sha"])
-                conn.execute("UPDATE tasks SET candidate_sha = ?, approved_head_sha = NULL WHERE id = ?",
-                             (candidate, task["id"]))
+                # Same head, new candidate (the base moved): only runs that start
+                # after Factory saw the new candidate are evidence for it.
+                since = self.clock() if task["candidate_sha"] else None
+                conn.execute("UPDATE tasks SET candidate_sha = ?, candidate_since = ?, approved_head_sha = NULL"
+                             " WHERE id = ?", (candidate, since, task["id"]))
                 if task["candidate_sha"]:
                     Store.append_event(conn, "task.candidate_changed", repo_id=self.repo_id, entity_type="task",
                                        entity_id=task_id, payload={"from": task["candidate_sha"], "to": candidate})
@@ -255,7 +258,7 @@ class Gates:
         if review == "fail":
             return self.schedule_fix(task, reason="review_changes_requested",
                                      notes=self._review_notes(task, pr.head_sha))
-        ci = self._ci(task, candidate, runs, doc["policy"]["required_checks"])
+        ci = self._ci(task, candidate, runs, doc["policy"]["required_checks"], app=doc["policy"].get("check_app"))
         if ci["status"] == "fail":
             new = ci["new_failures"]
             if not new:
@@ -276,20 +279,28 @@ class Gates:
                                  approved_head_sha=pr.head_sha)
         return {"task_id": task_id, "state": "awaiting_human_merge", "head": pr.head_sha, "candidate": candidate}
 
-    def _ci(self, task, candidate: str | None, runs, required: list[str]) -> dict:
-        by_name: dict[str, object] = {}
+    def _ci(self, task, candidate: str | None, runs, required: list[str], *, app: str | None = None) -> dict:
+        since = task["candidate_since"] if "candidate_since" in task.keys() else None
+        by_name: dict[str, list] = {}
         for run in runs:
-            by_name[run.name] = run  # latest wins
+            if app and run.app != app:
+                continue  # only the pinned producer counts
+            if since and (not run.started_at or run.started_at < since):
+                continue  # ran against an earlier candidate
+            by_name.setdefault(run.name, []).append(run)
         names = required or sorted(by_name)
         if not names or not candidate:
             return {"status": "pending", "new_failures": []}
-        failed, pending = [], []
+        failed, pending, passed = [], [], {}
         for name in names:
-            run = by_name.get(name)
-            if run is None or run.status != "completed":
+            group = by_name.get(name, [])
+            bad = [r for r in group if r.status == "completed" and r.conclusion not in PASSING]
+            if bad:
+                failed.extend(bad)  # any failed run of a required check fails the gate
+            elif not group or any(r.status != "completed" for r in group):
                 pending.append(name)
-            elif run.conclusion not in PASSING:
-                failed.append(run)
+            else:
+                passed[name] = max(group, key=lambda r: r.started_at or "")
         if failed:
             new = []
             with self.store.transaction() as conn:
@@ -309,9 +320,10 @@ class Gates:
         if not self._has_evidence(task, kind="ci", sha=candidate):
             with self.store.transaction() as conn:
                 for name in names:
-                    run = by_name[name]
+                    run = passed[name]
                     self._evidence(conn, task, kind="ci", check_id=name, result="pass", sha=candidate,
-                                   sha_kind="candidate", source="github_checks", url=run.url)
+                                   sha_kind="candidate", source="github_checks", url=run.url,
+                                   detail={"app": run.app, "started_at": run.started_at})
         return {"status": "pass", "new_failures": []}
 
     def _ci_notes(self, failures) -> str:
@@ -359,8 +371,17 @@ class Gates:
 
     def check_regression(self, task) -> dict:
         merge_sha = task["merge_sha"]
-        required = self.policy(task)["regression_checks"]
-        runs = {r.name: r for r in self.gh.check_runs(merge_sha)}
+        policy = self.policy(task)
+        required = policy["regression_checks"]
+        app = policy.get("check_app")
+        runs = {}
+        for r in self.gh.check_runs(merge_sha):
+            if app and r.app != app:
+                continue
+            prior = runs.get(r.name)
+            failed_prior = prior is not None and prior.status == "completed" and prior.conclusion not in PASSING
+            if prior is None or (not failed_prior and (r.started_at or "") >= (prior.started_at or "")):
+                runs[r.name] = r  # a failed regression run is never masked by another run
         names = required or sorted(runs)
         if not names or any(n not in runs or runs[n].status != "completed" for n in names):
             return {"task_id": task["task_id"], "state": "merged_waiting_regression", "merge_sha": merge_sha}

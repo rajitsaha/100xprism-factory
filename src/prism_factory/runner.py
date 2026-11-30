@@ -242,8 +242,11 @@ class Runner:
                       "`summary`, `checks` ([{id, result}]), `blockers` ([]), `next_action`, and `usage` if known. "
                       "Then stop."]
         else:
-            diff = worktrees.git(self.root, "diff", f"{attempt['base_sha']}..{review_sha}").stdout
-            lines += ["", f"## Review the exact diff `{attempt['base_sha'][:12]}..{review_sha[:12]}`",
+            # Always the whole change since the task's original target base, so a
+            # fix attempt's reviewer also sees earlier and outside-pushed commits.
+            review_base = wt["base_sha"]
+            diff = worktrees.git(self.root, "diff", f"{review_base}..{review_sha}").stdout
+            lines += ["", f"## Review the exact diff `{review_base[:12]}..{review_sha[:12]}`",
                       "You are an independent reviewer. The worktree is read-only to you.", "",
                       "```diff", redact_text(diff)[:200_000], "```", "",
                       "## Hand off",
@@ -257,6 +260,7 @@ class Runner:
                    "checks": sorted({c for r in reqs for c in r["acceptance_check_ids"]}),
                    "tools": WORKER_TOOLS if role == "worker" else REVIEWER_TOOLS,
                    "base_sha": attempt["base_sha"], "review_sha": review_sha,
+                   "review_base": wt["base_sha"] if role == "reviewer" else None,
                    "factory_version": prism_factory.__version__, "brief_chars": sum(len(l) for l in lines)}
         return "\n".join(lines) + "\n", context
 

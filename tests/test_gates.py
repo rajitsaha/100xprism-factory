@@ -170,7 +170,7 @@ class CiRepairTests(GatesTestCase):
         self.gates.advance(self.T1)
         self.wait_handoffs(self.T1)
         # Same failing run observed again on the old candidate: no second fix.
-        self.gates._ci(self.state(), cand, self.gh.checks[cand], ["test"])
+        self.gates._ci(self.gates.task(self.T1), cand, self.gh.checks[cand], ["test"])
         self.assertEqual(self.state()["fix_attempts"], 1)
         rows = self.store.conn.execute("SELECT COUNT(*) FROM ci_failures").fetchone()[0]
         self.assertEqual(rows, 1)
@@ -547,6 +547,69 @@ class EdgePathTests(GatesTestCase):
         self.to_pr()
         with mock.patch.object(self.gh, "candidate_checks", return_value=(None, [])):
             self.assertEqual(self.gates.evaluate(self.T1)["state"], "waiting_ci")
+
+
+class CiBindingTests(GatesTestCase):
+    def runs(self, *specs):
+        from prism_factory.github import CheckRun
+
+        return [CheckRun(name, "completed" if concl else "in_progress", concl, "h" * 40, f"u/{i}", run_id=str(i),
+                         started_at=started, app=app) for i, (name, concl, started, app) in enumerate(specs)]
+
+    def test_any_failed_run_of_a_required_check_fails(self):
+        task = self.to_pr()
+        cand = self.gh.candidate(task["pr_number"])
+        runs = self.runs(("test", "failure", "2026-11-30T10:00:00Z", "github-actions"),
+                         ("test", "success", "2026-11-30T10:05:00Z", "github-actions"))
+        self.assertEqual(self.gates._ci(self.gates.task(self.T1), cand, runs, ["test"])["status"], "fail")
+
+    def test_only_runs_after_a_base_move_count(self):
+        task = self.to_pr()
+        cand = self.gh.candidate(task["pr_number"])
+        self.store.conn.execute("UPDATE tasks SET candidate_since = '2026-11-30T10:03:00Z' WHERE id = ?", (task["id"],))
+        early = self.runs(("test", "success", "2026-11-30T10:00:00Z", "github-actions"))
+        self.assertEqual(self.gates._ci(self.gates.task(self.T1), cand, early, ["test"])["status"], "pending")
+        late = self.runs(("test", "success", "2026-11-30T10:04:00Z", "github-actions"))
+        self.assertEqual(self.gates._ci(self.gates.task(self.T1), cand, late, ["test"])["status"], "pass")
+
+    def test_base_move_sets_candidate_since(self):
+        task = self.to_awaiting_merge()
+        self.gh.move_base(task["pr_number"])
+        self.gates.evaluate(self.T1)
+        self.assertIsNotNone(self.state()["candidate_since"])
+        self.gh.push_head(task["pr_number"], "e" * 40)
+        self.gates.evaluate(self.T1)
+        self.assertIsNone(self.state()["candidate_since"])
+
+    def test_pinned_check_app(self):
+        task = self.to_pr()
+        cand = self.gh.candidate(task["pr_number"])
+        other = self.runs(("test", "success", "2026-11-30T10:00:00Z", "some-other-app"))
+        self.assertEqual(self.gates._ci(self.gates.task(self.T1), cand, other, ["test"], app="github-actions")["status"], "pending")
+        ours = self.runs(("test", "success", "2026-11-30T10:00:00Z", "github-actions"))
+        self.assertEqual(self.gates._ci(self.gates.task(self.T1), cand, ours, ["test"], app="github-actions")["status"], "pass")
+
+    def test_failed_regression_is_not_masked_by_a_later_run(self):
+        task = self.to_awaiting_merge()
+        sha = self.gh.merge(task["pr_number"])
+        self.gates.advance(self.T1)
+        from prism_factory.github import CheckRun
+
+        self.gh.checks[sha] = [
+            CheckRun("test", "completed", "failure", sha, "u1", "1", "2026-11-30T10:00:00Z", "github-actions"),
+            CheckRun("test", "completed", "success", sha, "u2", "2", "2026-11-30T10:05:00Z", "github-actions")]
+        self.assertEqual(self.gates.advance(self.T1)["reason"], "regression_failed")
+
+    def test_fix_review_covers_the_whole_change_since_the_task_base(self):
+        task = self.to_pr()
+        wt_base = self.store.conn.execute("SELECT base_sha FROM worktrees WHERE task_pk = ?", (task["id"],)).fetchone()[0]
+        self.gh.set_checks(self.gh.candidate(task["pr_number"]), test="failure")
+        self.gates.advance(self.T1)
+        out = self.step()
+        rev = self.store.conn.execute("SELECT inbox FROM invocations WHERE id = ?", (out["reviewer"],)).fetchone()[0]
+        brief = (Path(rev) / "brief.md").read_text()
+        self.assertIn(f"`{wt_base[:12]}..", brief)
+        self.assertEqual(brief.count("+card status"), 2, "both the original and the fix commits are reviewed")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ ALTER TABLE tasks ADD COLUMN pr_number INTEGER;
 ALTER TABLE tasks ADD COLUMN pr_url TEXT;
 ALTER TABLE tasks ADD COLUMN pr_head_sha TEXT;         -- head Factory last observed/published
 ALTER TABLE tasks ADD COLUMN candidate_sha TEXT;       -- merge candidate CI must pass on
+ALTER TABLE tasks ADD COLUMN candidate_since TEXT;     -- base moved under the same head: only later runs count
 ALTER TABLE tasks ADD COLUMN approved_head_sha TEXT;   -- head with passing review + candidate CI
 ALTER TABLE tasks ADD COLUMN merge_sha TEXT;           -- observed merged commit on the target
 ALTER TABLE tasks ADD COLUMN fix_attempts INTEGER NOT NULL DEFAULT 0;

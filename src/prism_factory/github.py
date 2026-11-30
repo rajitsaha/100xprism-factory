@@ -74,6 +74,8 @@ class CheckRun:
     head_sha: str
     url: str = ""
     run_id: str | None = None
+    started_at: str | None = None  # ISO-8601 UTC
+    app: str | None = None         # producing GitHub App slug, e.g. github-actions
 
 
 class GitHub(Protocol):
@@ -240,7 +242,8 @@ class GhCli:
     def check_runs(self, sha: str) -> list[CheckRun]:
         data = self._json(["api", f"repos/{self.slug}/commits/{sha}/check-runs?per_page=100"]) or {}
         return [CheckRun(r["name"], r["status"], r.get("conclusion"), r["head_sha"], r.get("html_url", ""),
-                         str(r.get("id"))) for r in data.get("check_runs", [])]
+                         str(r.get("id")), r.get("started_at"), (r.get("app") or {}).get("slug"))
+                for r in data.get("check_runs", [])]
 
     def candidate_checks(self, number: int) -> tuple[str | None, list[CheckRun]]:
         """The PR's current merge candidate and the checks reported for it.

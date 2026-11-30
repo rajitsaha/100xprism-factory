@@ -156,14 +156,20 @@ class FakeGitHub:
     def close(self, number: int) -> None:
         self.prs[number] = replace(self.prs[number], state="CLOSED")
 
-    def set_checks(self, sha: str, **results: str) -> None:
+    def set_checks(self, sha: str, *, app: str = "github-actions", started_at: str | None = None,
+                   **results: str) -> None:
+        import datetime as _dt
+
+        started = started_at or _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="microseconds").replace(
+            "+00:00", "Z")
         runs = []
         for name, result in results.items():
             if result in ("queued", "in_progress"):
-                runs.append(CheckRun(name, result, None, sha, f"https://ci.example/{name}/{sha[:7]}"))
+                runs.append(CheckRun(name, result, None, sha, f"https://ci.example/{name}/{sha[:7]}",
+                                     started_at=started, app=app))
             else:
                 runs.append(CheckRun(name, "completed", result, sha, f"https://ci.example/{name}/{sha[:7]}",
-                                     run_id=fake_sha(name, sha, result)[:8]))
+                                     run_id=fake_sha(name, sha, result, started)[:8], started_at=started, app=app))
         self.checks[sha] = runs
 
     def set_review(self, number: int, head_sha: str, state: str) -> None:
