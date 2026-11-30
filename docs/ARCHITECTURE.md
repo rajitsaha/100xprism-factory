@@ -89,7 +89,14 @@ Separate active session time from elapsed wall time and time spent waiting for r
 
 ## Dashboard
 
-A local authenticated dashboard reads the same state as the CLI. A snapshot carries its last event sequence so reconnects can replay later redacted events. Show the current decision, its blocker and owner, exact evidence links, attempts, elapsed time, and model spend. Filter by repo and epic, then drill into a worktree by ID or name, including removed worktrees. Enforce repo-scoped access before hosting for multiple users.
+![Claude and GitHub send task and check updates to the Factory controller. The controller commits state, usage, and ordered events to SQLite. The dashboard API reads snapshots and later events to update task status, worktree telemetry, and spend.](diagrams/07-dashboard-metrics-flow.png)
+
+1. Claude sessions report checkpoints, timing, and available token usage. The controller polls GitHub for PR, CI, and deployment evidence.
+2. The controller validates and redacts each update. It commits the state change, any usage record, and an ordered event in one SQLite transaction. Event and invocation IDs prevent a repeated delivery from adding spend twice.
+3. The authenticated dashboard API reads the snapshot and its event cursor from the same database view. It groups usage by worktree, PR, feature, and product and derives wait times from state changes. The browser polls for committed events after that cursor. On reconnect, it resumes from the last sequence it applied.
+4. The dashboard shows current tasks, blockers, review and CI evidence, and elapsed time. It reads per-worktree context and usage from SQLite and shows spend per PR, feature, and product. Removed worktrees stay queryable.
+
+The CLI and dashboard use the same committed state. Enforce repo-scoped access before hosting for multiple users.
 
 ## Cost accounting
 
