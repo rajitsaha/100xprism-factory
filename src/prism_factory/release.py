@@ -180,9 +180,17 @@ class DockerProvider:
     def build(self, sha: str) -> str:
         work = Path(tempfile.mkdtemp(prefix="factory-artifact-"))
         try:
+            from . import worktrees
+
+            if worktrees.git(self.repo_root, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode != 0:
+                # The pinned merge commit was created on GitHub; fetch exactly that commit.
+                worktrees.git(self.repo_root, "fetch", "--quiet", "origin", sha, check=False)
             archive = subprocess.run(["git", "-C", str(self.repo_root), "archive", "--format=tar", sha],
-                                     capture_output=True, timeout=300, check=True).stdout
-            (work / "src.tar").write_bytes(archive)
+                                     capture_output=True, timeout=300, check=False)
+            if archive.returncode != 0:
+                raise Conflict("artifact_source_missing", f"Cannot read pinned commit {sha[:12]} to build the "
+                               f"artifact: {archive.stderr.decode(errors='replace').strip()[:200]}")
+            (work / "src.tar").write_bytes(archive.stdout)
             (work / "service.sh").write_text(self.SERVICE)
             (work / "Dockerfile").write_text(
                 f"FROM {self.base_image}\n"

@@ -452,6 +452,29 @@ class GhCliDeploymentTests(IsolatedTestCase):
         self.assertIn("required_contexts[]=test", dep)
 
 
+class ArtifactSourceTests(IsolatedTestCase):
+    def test_build_fetches_a_pinned_commit_that_only_exists_on_the_remote(self):
+        remote = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        local = make_repo(self.tmp / "local", origin=str(remote))
+        git(local, "push", "-q", "origin", "HEAD:refs/heads/main")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(remote), str(other)], check=True)
+        (other / "merged.txt").write_text("merged on the server\n")
+        git(other, "add", "merged.txt")
+        git(other, "commit", "-qm", "server-side merge")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        pinned = git(other, "rev-parse", "HEAD")
+        calls = []
+        provider = DockerProvider(repo_root=local, docker=str(self.bin / "docker"))
+        provider._run = lambda *a, **k: calls.append(a) or "sha256:" + "f" * 64
+        self.assertEqual(provider.build(pinned), "sha256:" + "f" * 64)
+        self.assertEqual(calls[0][0], "build")
+        with self.assertRaises(Conflict) as caught:
+            provider.build("e" * 40)
+        self.assertEqual(caught.exception.code, "artifact_source_missing")
+
+
 @unittest.skipUnless(_docker_ready(), "needs Docker and the local postgres:16-alpine image")
 class DockerDrillTests(ReleaseTestCase):
     def setUp(self):
