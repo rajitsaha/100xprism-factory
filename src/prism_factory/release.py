@@ -122,6 +122,8 @@ def _parse(value: str | None):
 class Provider(Protocol):
     def current_digest(self, target: str) -> str | None: ...
 
+    def contains(self, sha: str, ancestor: str) -> bool: ...  # is ``ancestor`` in the history of ``sha``?
+
     def build(self, sha: str) -> str: ...
 
     def deploy(self, target: str, digest: str) -> str: ...
@@ -176,6 +178,27 @@ class DockerProvider:
         if out.returncode != 0:
             return None
         return out.stdout.strip() or None
+
+    def _have_commit(self, sha: str) -> bool:
+        from . import worktrees
+
+        if worktrees.git(self.repo_root, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0:
+            return True
+        # Merge commits are created on GitHub; fetch exactly that commit.
+        worktrees.git(self.repo_root, "fetch", "--quiet", "origin", sha, check=False)
+        return worktrees.git(self.repo_root, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0
+
+    def contains(self, sha: str, ancestor: str) -> bool:
+        """Prove ancestry with Git; anything short of a clear answer is a refusal, never a pass."""
+        from . import worktrees
+
+        for commit in (sha, ancestor):
+            if not self._have_commit(commit):
+                raise Conflict("ancestry_unverifiable", f"Cannot read commit {commit[:12]} to check release ancestry.")
+        proc = worktrees.git(self.repo_root, "merge-base", "--is-ancestor", ancestor, sha, check=False)
+        if proc.returncode in (0, 1):
+            return proc.returncode == 0
+        raise Conflict("ancestry_unverifiable", f"git merge-base failed: {proc.stderr.strip()[:200]}")
 
     def build(self, sha: str) -> str:
         work = Path(tempfile.mkdtemp(prefix="factory-artifact-"))
@@ -317,28 +340,70 @@ class ReleaseController:
 
     def pin(self, epic_id: str, sha: str | None = None) -> str:
         """Pick the single merged SHA that contains every required task's merge."""
+        return self._pin(epic_id, sha)[0]
+
+    def _contains(self, candidate: str, merge: str) -> bool:
+        """Is ``merge`` an ancestor of (or equal to) ``candidate``? Fails closed when it cannot be proven."""
+        if candidate == merge:
+            return True
+        contains = getattr(self.provider, "contains", None)
+        if contains is None:
+            raise Conflict("ancestry_unverifiable", "The release provider cannot check commit ancestry, so the "
+                           "release cannot prove it contains every required task merge.")
+        return bool(contains(candidate, merge))
+
+    def _pin(self, epic_id: str, sha: str | None = None) -> tuple[str, dict[str, str]]:
+        """Return the pinned SHA and the required task merges (task_id -> merge SHA) it was proven to contain.
+
+        Ancestry is mandatory: every required task must have a recorded merge
+        commit and the pinned SHA must descend from all of them. When no SHA is
+        given, the pin is the task merge that already contains every other one;
+        the order tasks merged in (or rows happen to be stored in) never matters.
+        """
         epic = self._epic(epic_id)
         rows = self.store.conn.execute("SELECT task_id, state, merge_sha FROM tasks WHERE epic_pk = ?"
-                                       " AND removed_rev IS NULL AND state != 'cancelled'", (epic["id"],)).fetchall()
+                                       " AND removed_rev IS NULL AND state != 'cancelled' ORDER BY task_id",
+                                       (epic["id"],)).fetchall()
+        if not rows:
+            raise Conflict("nothing_to_release", f"{epic_id} has no required tasks to release.")
         unverified = [r["task_id"] for r in rows if r["state"] != "verified"]
         if unverified:
             raise Conflict("tasks_not_verified", f"{epic_id} has unverified tasks: {', '.join(unverified)}.",
                            tasks=unverified)
-        merges = [r["merge_sha"] for r in rows if r["merge_sha"]]
-        candidate = sha or (merges[-1] if merges else None)
-        if candidate is None:
-            raise Conflict("nothing_to_release", f"{epic_id} has no merged commits.")
+        unmerged = [r["task_id"] for r in rows if not r["merge_sha"]]
+        if unmerged:
+            raise Conflict("task_merge_unknown", f"{epic_id} has required tasks with no recorded merge commit: "
+                           f"{', '.join(unmerged)}; the release cannot prove it contains them.", tasks=unmerged)
+        required = {r["task_id"]: r["merge_sha"] for r in rows}
+        merges = list(dict.fromkeys(required.values()))
+
+        def missing(candidate: str) -> list[str]:
+            return [tid for tid, merge in required.items() if not self._contains(candidate, merge)]
+
+        if sha:
+            candidate = sha
+            absent = missing(candidate)
+        else:
+            candidate, absent = None, list(required)
+            for merge in merges:  # the descendant of every other merge, whatever order they landed in
+                absent = missing(merge)
+                if not absent:
+                    candidate = merge
+                    break
+            if candidate is None:
+                raise Conflict("pin_missing_merge", f"No single task merge of {epic_id} contains every other "
+                               "required task merge; pin a later commit on the target branch with --sha.",
+                               tasks=sorted(required))
+        if absent:
+            raise Conflict("pin_missing_merge", f"{candidate[:12]} does not contain the merge of "
+                           f"{', '.join(absent)} ({', '.join(required[t][:12] for t in absent)}).", tasks=absent)
         if self.gh is not None:
             target = json.loads(self.store.conn.execute(
                 "SELECT document FROM plan_revisions WHERE epic_pk = ? AND revision = ?",
                 (epic["id"], epic["approved_revision"])).fetchone()[0])["target_branch"]
             if not self.gh.commit_in_branch(candidate, target):
                 raise Conflict("pin_not_on_target", f"{candidate[:12]} is not on {target}.")
-        contains = getattr(self.provider, "contains", None)
-        for merge in merges:
-            if contains is not None and not contains(candidate, merge):
-                raise Conflict("pin_missing_merge", f"{candidate[:12]} does not contain task merge {merge[:12]}.")
-        return candidate
+        return candidate, required
 
     # -- release -------------------------------------------------------------
 
@@ -355,7 +420,7 @@ class ReleaseController:
                 raise Conflict("stale_release_approval", "An in-progress release was approved under a different "
                                "policy; resume it with that policy or close it first.")
             return dict(open_row)
-        pinned = sha if baseline else self.pin(epic_id, sha)
+        pinned, contains = (sha, {}) if baseline else self._pin(epic_id, sha)
         prior = self.provider.current_digest(policy.target)
         eligible = self.store.conn.execute(
             "SELECT r.artifact_digest FROM releases r JOIN epics e ON e.id = r.epic_pk WHERE e.repo_id = ?"
@@ -370,7 +435,8 @@ class ReleaseController:
                 "INSERT INTO releases (epic_pk, target, sha, baseline_digest, status, policy, evidence, started_at)"
                 " VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?)",
                 (epic["id"], policy.target, pinned, prior, json.dumps({**policy.as_dict(), "digest": policy.digest()}),
-                 json.dumps({"pinned": pinned, "baseline": prior, "kind": "baseline" if baseline else "release"}),
+                 json.dumps({"pinned": pinned, "baseline": prior, "kind": "baseline" if baseline else "release",
+                             **({"contains": contains} if contains else {})}),
                  self.clock()))
             release_id = int(cur.lastrowid)
             Store.append_event(conn, "release.started", repo_id=self.repo_id, entity_type="epic", entity_id=epic_id,
