@@ -40,6 +40,24 @@ The proposed dashboard trace follows three loops.
 
 For checkout, a requirement ID can link the status-mapping unit test, the end-to-end checkout test, and the UI and accessibility review. The repo policy also specifies coverage and security checks, plus a performance test when the change warrants one. The dashboard should show which evidence cleared each gate and why a missing, failing, or stale check stopped progress.
 
+## How the pieces fit together
+
+AI-DLC describes how the team develops and delivers software. The Factory coordinates that work across sessions and GitHub. Inside each session, a coding agent uses a model, a harness, context, and tools to complete its assignment.
+
+| Concept | What it does in the Factory |
+|---|---|
+| **Model** | Claude interprets the brief, proposes changes, and decides which available tools to call. Factory can configure different models for planning, implementation, and review. |
+| **Harness** | Claude Code runs the session around the model. It supplies context, executes tool calls, applies permissions and hooks, and returns results to the model. |
+| **Coding agent** | A running session with an assignment, a model, and access to specified tools. A worker implements a task in its worktree. A separate reviewer evaluates the resulting change against the same requirements. |
+| **Tools and MCP** | Git, file search, test runners, and GitHub provide actions and evidence. The Model Context Protocol (MCP) can connect a session to an approved source such as an issue tracker or design system. |
+| **Context engineering** | Decide what each role sees and when. A worker gets the approved requirement, relevant files, repo rules, and acceptance checks. A reviewer gets the requirement, diff, and test evidence. A resumed session gets the last checkpoint and next action. |
+| **Retrieval-augmented generation (RAG)** | Find relevant information and include it in the model's context. A worker can look up an API contract or design decision before editing. For this demo, start with pinned files and repo search. An indexed retriever can help later if the relevant material spans many repos or systems. |
+| **Loop engineering** | Define what repeats, what counts as success, and when to stop. Here that means implementing a change, checking it, reviewing the exact commit, fixing blocking findings, and repeating within a limit before handing the decision to a human. |
+
+Context engineering prepares the information a session needs. Retrieval is one way to supply that information. The harness runs the session, and the Factory applies the rules that span sessions, such as verifying a handoff, releasing a dependent task, or waiting for CI on a new commit. [Context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents) · [Agent harnesses](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents) · [RAG paper](https://arxiv.org/abs/2005.11401)
+
+**Checkout example.** The worker receives the approved card-payment requirement and its test IDs. Claude Code lets it find the checkout contract, edit the worktree, and run tests. An independent review sends a missing keyboard interaction back to the worker. After a fix, the Factory records the new commit and waits for a fresh review and CI results. When the task hands off, the dashboard can show the requirement, commits, review rounds, and evidence that cleared the gate. [Agent feedback loops](https://www.anthropic.com/research/building-effective-agents)
+
 ## What you can try today
 
 The preview has task scheduling, Git worktrees, separate worker and reviewer sessions, and a local dashboard. The [architecture](docs/ARCHITECTURE.md) describes the proposed intake skill, durable handoffs, and release gates.
