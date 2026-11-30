@@ -86,11 +86,13 @@ class SessionCarryTests(RunnerTestCase):
     def test_expiring_login_blocks_launch_without_a_session(self):
         Path(os.environ["FACTORY_CLAUDE_CREDENTIALS_FILE"]).write_text(json.dumps(
             {"claudeAiOauth": {"accessToken": "a", "expiresAt": (time.time() + 30) * 1000}}))
-        attempt = self.runner.start_attempt("TASK-1")
         with self.assertRaises(Conflict) as caught:
-            self.runner.launch(attempt["id"], "worker")
+            self.runner.start_attempt("TASK-1")
         self.assertEqual(caught.exception.code, "claude_login_expiring")
+        # Refused before anything changed: no attempt, no session, no inbox.
+        self.assertIsNone(self.store.conn.execute("SELECT 1 FROM attempts").fetchone())
         self.assertIsNone(self.store.conn.execute("SELECT 1 FROM invocations").fetchone())
+        self.assertEqual(self.task_state(), "queued")
 
     def test_session_command_override(self):
         import sys

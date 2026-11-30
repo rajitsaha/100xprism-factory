@@ -197,6 +197,8 @@ class Gates:
         if authorized_by is None and task["fix_attempts"] >= policy["fix_budget"]:
             return self.block(task, "fix_budget_exhausted", decision=reason,
                               action=f"Owner authorizes a retry (`task retry {task['task_id']}`) or cancels the task.")
+        # Before anything changes: a refused login must not spend the budget or drop these notes.
+        self.runner.preflight()
         attempt = self.current_attempt(task)
         if attempt is not None and attempt["status"] == "active":
             self.runner.end_attempt(attempt["id"], status="superseded", outcome=reason)

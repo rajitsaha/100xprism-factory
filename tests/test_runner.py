@@ -294,6 +294,13 @@ class SandboxEnforcementTests(RunnerTestCase):
             runner.launch(attempt["id"], "worker")
         self.assertEqual(caught.exception.code, "sandbox_self_test_failed")
         self.assertIsNone(self.store.conn.execute("SELECT 1 FROM invocations").fetchone())
+        # The login was carried before the self-test ran; the refusal removed it.
+        self.assertEqual(list(paths.state_root().rglob(".credentials.json")), [])
+        # A broken sandbox does not fix itself: the task is blocked with that reason.
+        self.assertEqual(self.store.conn.execute("SELECT status, outcome FROM attempts").fetchone()[:],
+                         ("failed", "failed_to_start"))
+        task = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((task["state"], task["blocked_reason"]), ("blocked", "sandbox_self_test_failed"))
 
 
 class HandoffLifecycleTests(RunnerTestCase):
@@ -561,13 +568,152 @@ class HandoffLifecycleTests(RunnerTestCase):
         self.assertEqual(report["still_running"], [inv["id"]])
         self.runner.shutdown_invocation(inv["id"])
 
-    def test_launch_failure_is_recorded(self):
+    def test_launch_failure_is_recorded_and_cleaned_up(self):
         attempt = self.runner.start_attempt("TASK-1")
         runner = self.make_runner(command=lambda spec: [str(self.tmp / "no-such-binary")])
-        with self.assertRaises(OSError):
+        with self.assertRaises(Conflict) as caught:
             runner.launch(attempt["id"], "worker")
-        row = self.store.conn.execute("SELECT status, cleanup_status FROM invocations").fetchone()
-        self.assertEqual(tuple(row), ("failed", "confirmed"))
+        self.assertEqual(caught.exception.code, "session_failed_to_start")
+        row = self.store.conn.execute("SELECT id, status, cleanup_status, inbox FROM invocations").fetchone()
+        self.assertEqual((row["status"], row["cleanup_status"]), ("failed", "confirmed"))
+        self.assertFalse((Path(row["inbox"]) / "claude-config" / ".credentials.json").exists(),
+                         "a launcher failure must not leave the carried login behind")
+        from prism_factory.runner import session_tmpdir
+
+        self.assertFalse(session_tmpdir(row["id"]).exists())
+        # The launch settled itself: the attempt ended and the owner decides what happens next.
+        self.assertEqual(self.store.conn.execute("SELECT status, outcome FROM attempts").fetchone()[:],
+                         ("failed", "failed_to_start"))
+        task = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((task["state"], task["blocked_reason"], task["blocked_action"]),
+                         ("blocked", "session_failed_to_start", "retry_or_cancel"))
+        self.assertIn("no-such-binary", task["blocked_decision"])
+        # Restart recovery never requeues it behind the owner's back.
+        report = runner.reconcile()
+        self.assertNotIn("blocked", report)
+        self.assertEqual(self.task_state(), "blocked")
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1)
+
+    def test_setup_failure_after_login_is_carried_removes_it(self):
+        attempt = self.runner.start_attempt("TASK-1")
+        runner = self.make_runner()
+        with mock.patch.object(Runner, "_launch_session", autospec=True) as launch_session:
+            def install_then_fail(self_, task, attempt_, wt, role, inv_id, inbox, brief_path, context, claude_home,
+                                  model, review_sha, setup, login):
+                from prism_factory import credentials
+
+                credentials.install(claude_home, {"claudeAiOauth": {"accessToken": "a"}})
+                raise OSError("disk full")
+
+            launch_session.side_effect = install_then_fail
+            with self.assertRaises(Conflict) as caught:
+                runner.launch(attempt["id"], "worker")
+        self.assertEqual(caught.exception.code, "session_failed_to_start")
+        self.assertIn("disk full", caught.exception.message)
+        self.assertEqual(list(paths.state_root().rglob(".credentials.json")), [])
+        self.assertIsNone(self.store.conn.execute("SELECT 1 FROM invocations").fetchone())
+        self.assertEqual(self.task_state(), "blocked")
+
+    def test_failed_launch_left_active_by_an_older_controller_is_blocked_on_restart(self):
+        attempt = self.runner.start_attempt("TASK-1")
+        wt = self.store.conn.execute("SELECT worktree_id FROM attempts WHERE id = ?", (attempt["id"],)).fetchone()[0]
+        self.store.conn.execute(
+            "INSERT INTO invocations (id, attempt_id, worktree_id, role, inbox, context, status, started_at,"
+            " cleanup_status) VALUES ('INV-old', ?, ?, 'worker', '/nowhere', '{}', 'failed', ?, 'confirmed')",
+            (attempt["id"], wt, "2026-11-30T10:00:00.000000Z"))
+        self.store.conn.execute("UPDATE tasks SET state = 'running' WHERE task_id = 'TASK-1'")
+        report = self.runner.reconcile()
+        self.assertEqual(report["blocked"], ["TASK-1"])
+        self.assertEqual(self.store.conn.execute("SELECT status, outcome FROM attempts").fetchone()[:],
+                         ("failed", "failed_to_start"))
+        self.assertEqual(self.task_state(), "blocked")
+        self.assertNotIn("blocked", self.runner.reconcile())  # settled once
+
+    def test_session_that_starts_but_cannot_be_recorded_is_stopped(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        started = []
+        real_start = self.launcher.start
+
+        def start(*args, **kwargs):
+            handle = real_start(*args, **kwargs)
+            started.append(handle)
+            return handle
+
+        real_event = Runner._event
+
+        def event(runner_self, conn, kind, *args, **kwargs):
+            if kind == "session.started":
+                raise RuntimeError("database is locked")
+            return real_event(runner_self, conn, kind, *args, **kwargs)
+
+        with mock.patch.object(self.launcher, "start", side_effect=start), \
+                mock.patch.object(Runner, "_event", autospec=True, side_effect=event):
+            with self.assertRaises(Conflict) as caught:
+                self.runner.launch(attempt["id"], "worker")
+        self.assertEqual(caught.exception.code, "session_failed_to_start")
+        self.assertFalse(sessions.is_owned_alive(started[0]), "a started session is never left untracked")
+        self.assertEqual(self.inv_row(caught.exception.details["invocation_id"])["status"], "failed")
+        self.assertEqual(list(paths.state_root().rglob(".credentials.json")), [])
+
+    def test_reviewer_launch_failure_blocks_and_keeps_the_worker_attempt(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        self.mode = "review"
+        runner = self.make_runner(command=lambda spec: [str(self.tmp / "no-such-binary")])
+        with self.assertRaises(Conflict) as caught:
+            runner.launch(attempt["id"], "reviewer")
+        self.assertEqual(caught.exception.code, "session_failed_to_start")
+        rev = self.inv_row(caught.exception.details["invocation_id"])
+        self.assertFalse((Path(rev["inbox"]) / "review").exists(), "the reviewer checkout is removed")
+        self.assertEqual(self.runner._attempt(attempt["id"])["status"], "active")
+        self.assertEqual(self.task_state(), "blocked")
+        self.assertNotIn("blocked", runner.reconcile(), "an already blocked task is not blocked again")
+
+    def test_a_failing_view_never_fails_a_recorded_session(self):
+        self.mode = "hang"
+
+        class BrokenView(sessions.HeadlessLauncher):
+            def attach_view(self, handle, *, env, log_path):
+                import sqlite3
+
+                raise sqlite3.OperationalError("database is locked")
+
+        runner = self.make_runner(launcher=BrokenView())
+        attempt = runner.start_attempt("TASK-1")
+        with mock.patch("sys.stderr"):
+            inv = runner.launch(attempt["id"], "worker")
+        self.assertEqual((inv["status"], inv["terminal_id"]), ("running", None))
+        handle = runner._handle(inv)
+        self.assertTrue(sessions.is_owned_alive(handle))
+        self.assertTrue((Path(inv["inbox"]) / "claude-config" / ".credentials.json").exists(),
+                        "the running session keeps its login")
+        self.assertEqual(self.task_state(), "running")
+        runner.shutdown_invocation(inv["id"])
+        self.assertFalse(sessions.is_owned_alive(handle))
+
+    def test_block_task_refreshes_the_reason_of_a_blocked_task(self):
+        self.assertTrue(self.runner.block_task("TASK-1", "first", decision="d1"))
+        self.assertFalse(self.runner.block_task("TASK-1", "session_failed_to_start", decision="d2"))
+        task = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((task["state"], task["blocked_reason"], task["blocked_decision"]),
+                         ("blocked", "session_failed_to_start", "d2"))
+        self.store.conn.execute("UPDATE tasks SET state = 'cancelled' WHERE task_id = 'TASK-1'")
+        self.assertFalse(self.runner.block_task("TASK-1", "x", decision="y"))
+        self.assertEqual(self.task_state(), "cancelled")
+
+    def test_attached_view_is_recorded_as_the_terminal(self):
+        self.mode = "hang"
+
+        class Viewing(sessions.HeadlessLauncher):
+            def attach_view(self, handle, *, env, log_path):
+                return f"{log_path.parent}.viewer.pid" if env["FACTORY_ROLE"] == "worker" else None
+
+        runner = self.make_runner(launcher=Viewing())
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        self.assertEqual(inv["terminal_id"], f"{inv['inbox']}.viewer.pid")
+        runner.shutdown_invocation(inv["id"])
 
 
 class GuardTests(RunnerTestCase):
@@ -949,37 +1095,85 @@ class UnitTests(IsolatedTestCase):
             broken.self_test(Policy(writable=[self.tmp], protected=[]))
         self.assertEqual(caught.exception.code, "sandbox_self_test_failed")
 
-    def test_iterm_launcher_scripts(self):
+    def test_iterm_launcher_runs_headless_and_opens_a_viewer(self):
         calls = []
-        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"))
-
-        def fake_script(source):
-            calls.append(source)
-            if "create window" in source:
-                cmd = source.split("write text ", 1)[1].rsplit("\n  return", 1)[0]
-                self.assertIn("exec env -i", cmd)
-                pidfile = self.tmp / "log.pid"
-                proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
-                self.addCleanup(proc.kill)
-                pidfile.write_text(str(proc.pid))
-                return "4242"
-            return ""
-
-        launcher._script = fake_script
-        handle = launcher.start(["echo", "hi"], cwd=self.tmp, env={"A": "b"}, log_path=self.tmp / "log.log")
-        self.assertEqual(handle.terminal_id, "4242")
+        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"), python=sys.executable)
+        launcher._script = lambda source: calls.append(source) or ""
+        log = self.tmp / "inbox" / "session.log"
+        log.parent.mkdir()
+        env = {"FACTORY_WORKTREE_NAME": "task-1", "FACTORY_ROLE": "worker", "FACTORY_INVOCATION_ID": "INV-1",
+               "SOME_SECRET": "s3cret-value", "PATH": os.environ["PATH"]}
+        handle = launcher.start([sys.executable, "-c", "import time; print('hi', flush=True); time.sleep(30)"],
+                                cwd=self.tmp, env=env, log_path=log)
+        self.addCleanup(lambda: sessions.shutdown(handle, launcher=launcher, grace=1))
+        # The session is an ordinary headless process group; nothing opens until it is recorded.
+        self.assertEqual(handle.pgid, handle.pid)
         self.assertIsNone(launcher.poll(handle))
+        self.assertEqual(calls, [])
+        pidfile = self.tmp / "inbox.viewer.pid"  # beside the session-writable inbox, not inside it
+        handle.terminal_id = launcher.attach_view(handle, env=env, log_path=log)
+        self.assertEqual(handle.terminal_id, str(pidfile))
+        self.assertIn("--proc-start", calls[0])
+        self.assertTrue("TZ=" in calls[0] or "-u TZ" in calls[0], "start times compare in the controller's time zone")
+        self.assertIn("create window with default profile command", calls[0])
+        self.assertIn("prism_factory.sessionview", calls[0])
+        self.assertIn('set name to "task-1 worker INV-1"', calls[0])
+        self.assertNotIn("s3cret-value", calls[0], "the environment never passes through the terminal")
+        self.assertNotIn("write text", calls[0], "nothing is typed into a shell")
+        # Run the viewer the way the window would, then let shutdown close it.
+        viewer = subprocess.Popen(
+            [sys.executable, "-m", "prism_factory.sessionview", "--pid", str(handle.pid), "--pidfile", str(pidfile),
+             "--title", "task-1 worker INV-1", "--proc-start", handle.proc_start, "--linger", "0", str(log)],
+            env={**os.environ, "PYTHONPATH": str(Path(sessions.__file__).resolve().parent.parent)},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: viewer.poll() is None and viewer.kill())
+        deadline = time.monotonic() + 10
+        while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
         out = sessions.shutdown(handle, launcher=launcher, grace=1)
         self.assertTrue(out["confirmed"])
-        self.assertIn("close (first window whose id is 4242)", calls[-1])
-        self.assertFalse(launcher.close_terminal("not-a-number"))
+        self.assertIn("terminal_closed", out["steps"])
+        output, _ = viewer.communicate(timeout=15)
+        self.assertEqual(viewer.returncode, 0, output)
+        self.assertIn("Factory session · task-1 worker INV-1", output)
+        self.assertIn("hi", output)
+        self.assertFalse(pidfile.exists())
+
+    def test_iterm_close_terminal_only_signals_its_own_viewer(self):
+        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"))
+        self.assertTrue(launcher.close_terminal("758"))  # an old-style window ID: nothing to do
+        pidfile = self.tmp / "inbox.viewer.pid"
+        self.assertTrue(launcher.close_terminal(str(pidfile)))  # the viewer never started
+        pidfile.write_text("not a pid")
+        self.assertTrue(launcher.close_terminal(str(pidfile)))
+        pidfile.write_text(str(os.getpid()))  # a live pid that is not our viewer is left alone
+        self.assertTrue(launcher.close_terminal(str(pidfile)))
+
+    def test_iterm_window_failure_does_not_fail_the_session(self):
+        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"))
+
+        def broken(source):
+            raise RuntimeError("iTerm got an error")
+
+        launcher._script = broken
+        log = self.tmp / "session.log"
+        handle = launcher.start([sys.executable, "-c", "import time; time.sleep(30)"], cwd=self.tmp,
+                                env={"PATH": os.environ["PATH"]}, log_path=log)
+        self.assertIsNone(launcher.attach_view(handle, env={}, log_path=log))
+        self.assertIsNone(launcher.poll(handle))
+        self.assertTrue(sessions.shutdown(handle, launcher=launcher, grace=1)["confirmed"])
+
+    def test_iterm_osascript_errors_and_quoting(self):
         write = self.tmp / "osascript"
         write.write_text("#!/bin/sh\necho err >&2; exit 1\n")
         write.chmod(0o755)
         with self.assertRaises(RuntimeError):
             sessions.ITermLauncher(osascript=str(write))._script("x")
+        ok = self.tmp / "osascript-ok"
+        ok.write_text("#!/bin/sh\necho 42\n")
+        ok.chmod(0o755)
+        self.assertEqual(sessions.ITermLauncher(osascript=str(ok))._script("x"), "42")
         self.assertEqual(sessions._applescript_string('a"b\\c'), '"a\\"b\\\\c"')
-
 
 if __name__ == "__main__":
     unittest.main()

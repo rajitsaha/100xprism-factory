@@ -104,13 +104,27 @@ class HeadlessLauncher:
         return True
 
 
-class ITermLauncher:
-    """Open the session in a new iTerm2 window that Factory owns."""
+VIEWER_MODULE = "prism_factory.sessionview"
+
+
+class ITermLauncher(HeadlessLauncher):
+    """Run the session headless and follow it in a Factory-owned iTerm2 window.
+
+    ``start`` is the headless start: its own process group, output to
+    ``session.log``, nothing typed into a shell. Once the runner has recorded the
+    session, ``attach_view`` opens a window running the read-only viewer
+    (``prism_factory.sessionview``) on that log, so the environment never passes
+    through the terminal and closing the window cannot stop the session. The
+    terminal ID is the viewer's pid file; closing the terminal asks that viewer
+    to finish, and iTerm2 then closes its window.
+    """
 
     kind = "iterm"
 
-    def __init__(self, osascript: str = "/usr/bin/osascript") -> None:
+    def __init__(self, osascript: str = "/usr/bin/osascript", python: str = sys.executable) -> None:
+        super().__init__()
         self.osascript = osascript
+        self.python = python
 
     def _script(self, source: str) -> str:
         proc = subprocess.run([self.osascript, "-e", source], capture_output=True, text=True, timeout=30, check=False)
@@ -118,33 +132,51 @@ class ITermLauncher:
             raise RuntimeError(proc.stderr.strip())
         return proc.stdout.strip()
 
-    def start(self, argv: list[str], *, cwd: Path, env: dict, log_path: Path) -> SessionHandle:
-        pidfile = log_path.with_suffix(".pid")
-        env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env.items()))
-        inner = (f"cd {shlex.quote(str(cwd))} && echo $$ > {shlex.quote(str(pidfile))} && "
-                 f"exec env -i {env_prefix} {shlex.join(argv)} 2>&1 | tee -a {shlex.quote(str(log_path))}")
-        command = f"/bin/sh -c {shlex.quote('set -m; ' + inner)}"
-        window = self._script(
-            'tell application "iTerm"\n'
-            '  set w to (create window with default profile)\n'
-            f'  tell current session of w to write text {_applescript_string(command)}\n'
-            '  return id of w\n'
-            'end tell')
-        for _ in range(100):
-            if pidfile.exists() and pidfile.read_text().strip():
-                break
-            time.sleep(0.1)
-        pid = int(pidfile.read_text().strip())
-        return SessionHandle(pid, os.getpgid(pid), process_start_time(pid), terminal_id=window)
+    def attach_view(self, handle: SessionHandle, *, env: dict, log_path: Path) -> str | None:
+        """Open the window for an already started (and recorded) session; return its terminal ID.
 
-    def poll(self, handle: SessionHandle) -> int | None:
-        return None if is_owned_alive(handle) else -1
+        The session runs whether or not this succeeds, so a failure is reported and ignored.
+        """
+        title = " ".join(part for part in (env.get("FACTORY_WORKTREE_NAME"), env.get("FACTORY_ROLE"),
+                                           env.get("FACTORY_INVOCATION_ID")) if part) or log_path.parent.name
+        # Beside the inbox, not in it: the sandboxed session can write its inbox but not this directory.
+        pidfile = log_path.parent.with_name(f"{log_path.parent.name}.viewer.pid")
+        package_root = str(Path(__file__).resolve().parent.parent)
+        # `ps -o lstart` prints local time, so the viewer compares start times in the controller's time zone.
+        tz = [f"TZ={os.environ['TZ']}"] if "TZ" in os.environ else ["-u", "TZ"]
+        argv = ["/usr/bin/env", *tz, f"PYTHONPATH={package_root}", self.python, "-m", VIEWER_MODULE,
+                "--pid", str(handle.pid), "--pidfile", str(pidfile), "--title", title]
+        if handle.proc_start:
+            argv += ["--proc-start", handle.proc_start]
+        command = shlex.join([*argv, str(log_path)])
+        try:
+            self._script(
+                'tell application "iTerm"\n'
+                f'  set w to (create window with default profile command {_applescript_string(command)})\n'
+                f'  tell current session of w to set name to {_applescript_string(title)}\n'
+                'end tell')
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f"factory: could not open an iTerm2 window for {title}: {exc}", file=sys.stderr)
+            return None
+        return str(pidfile)
 
     def close_terminal(self, terminal_id: str) -> bool:
+        """Ask the window's viewer to finish. A window that is already gone counts as closed."""
+        pidfile = Path(terminal_id)
+        if not pidfile.name.endswith(".viewer.pid"):
+            return True  # not a window this launcher opened
         try:
-            self._script(f'tell application "iTerm" to close (first window whose id is {int(terminal_id)})')
-        except (RuntimeError, ValueError):
-            return False
+            pid = int(pidfile.read_text().strip())
+        except (OSError, ValueError):
+            return True  # the viewer never started or already exited
+        command = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                 check=False).stdout
+        if VIEWER_MODULE not in command or str(pidfile) not in command:
+            return True  # that pid is no longer our viewer
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         return True
 
 

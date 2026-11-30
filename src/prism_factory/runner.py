@@ -40,6 +40,10 @@ from .store import Store, utcnow
 
 WORKER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
 REVIEWER_TOOLS = "Read,Glob,Grep,Bash"
+# Session-wide refusals: the operator's Claude login is missing or about to expire. Every
+# launch path checks this first (Runner.preflight), before it changes anything, so a refusal
+# leaves attempts, fix budgets, and notes untouched and the next tick simply tries again.
+ENVIRONMENT_REFUSALS = frozenset({"claude_login_expiring", "claude_login_missing", "claude_login_unreadable"})
 
 
 def _parse_ts(value: str) -> _dt.datetime:
@@ -70,7 +74,10 @@ def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[s
     """Headless Claude Code invocation for a worker or reviewer."""
     binary = claude_bin or os.environ.get("FACTORY_CLAUDE_BIN", "claude")
     tools = WORKER_TOOLS if spec.role == "worker" else REVIEWER_TOOLS
-    argv = [binary, "-p", f"Read {spec.brief_path} and follow it exactly.", "--output-format", "json",
+    # stream-json writes one event per line as the session works, so session.log (and the
+    # iTerm2 view that follows it) shows progress live; the final line is the same `result`.
+    argv = [binary, "-p", f"Read {spec.brief_path} and follow it exactly.", "--output-format", "stream-json",
+            "--verbose",
             "--permission-mode", "acceptEdits", "--allowedTools", tools,
             "--disallowedTools", "WebFetch,WebSearch", "--add-dir", str(spec.inbox)]
     if spec.model:
@@ -97,21 +104,26 @@ def _remove_session_tmpdir(inv) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _session_result(log_path: Path, limit: int = 600) -> str | None:
-    """The final ``result`` text of a headless Claude session, redacted and truncated."""
+def _log_tail(log_path: Path, size: int) -> str:
+    """The last ``size`` bytes of a session log; stream-json logs can be large, so never read it all."""
     try:
         with open(log_path, "rb") as handle:
             handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, handle.tell() - 65536))
-            tail = handle.read().decode("utf-8", "replace")
+            handle.seek(max(0, handle.tell() - size))
+            return handle.read().decode("utf-8", "replace")
     except OSError:
-        return None
+        return ""
+
+
+def _session_result(log_path: Path, limit: int = 600) -> str | None:
+    """The final ``result`` text of a headless Claude session, redacted and truncated."""
+    tail = _log_tail(log_path, 65536)
     for line in reversed(tail.splitlines()):
         try:
             doc = json.loads(line)
         except ValueError:
             continue
-        if isinstance(doc, dict) and isinstance(doc.get("result"), str):
+        if isinstance(doc, dict) and doc.get("type", "result") == "result" and isinstance(doc.get("result"), str):
             return redact_text(doc["result"])[:limit]
     return None
 
@@ -222,6 +234,7 @@ class Runner:
         if task["state"] not in allow_states:
             raise Conflict("task_not_ready", f"{task_id} is {task['state']}; it must be {'/'.join(allow_states)}.",
                            state=task["state"])
+        self.preflight()  # no attempt is reserved while the login is refused
         doc = load_revision(self.store, self.repo, task["epic_id"], int(task["approved_revision"]))
         spec = next((t for t in doc["tasks"] if t["id"] == task_id), None)
         if spec is None:
@@ -290,6 +303,14 @@ class Runner:
             conn.execute("UPDATE attempts SET lease_expires_at = ? WHERE id = ? AND lease_token = ?",
                          (expires, attempt_id, token))
         return expires
+
+    def preflight(self) -> dict | None:
+        """The login a session would carry, or a Conflict in ENVIRONMENT_REFUSALS. No side effects."""
+        if not self.carry_login:
+            return None
+        from . import credentials
+
+        return credentials.session_login(min_valid_seconds=self.session_timeout + 300)
 
     # ----------------------------------------------------------- launch
 
@@ -367,6 +388,7 @@ class Runner:
             "SELECT id FROM invocations WHERE attempt_id = ? AND status IN ('starting', 'running')", (attempt_id,)).fetchone()
         if running:
             raise Conflict("session_running", f"Invocation {running['id']} is still running for this attempt.")
+        login = self.preflight()  # a refused login changes nothing; the caller retries on a later tick
         inv_id = f"INV-{secrets.token_hex(6)}"
         inbox = worktrees.inboxes_root(self.repo) / task["task_id"] / f"attempt-{attempt['number']}" / role / inv_id
         inbox.mkdir(parents=True, mode=0o700)
@@ -374,17 +396,96 @@ class Runner:
         context["notes"] = bool(notes)
         brief_path = inbox / "brief.md"
         brief_path.write_text(brief, encoding="utf-8")
-        sandbox = self.sandbox or default_sandbox()
-        worktrees.use_sandbox(sandbox)
         claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
         claude_home.mkdir(mode=0o700)
-        login = None
-        if self.carry_login:
+        setup: dict = {"tmpdir": None, "inserted": False, "handle": None}
+        try:
+            handle, env, log_path = self._launch_session(task, attempt, wt, role, inv_id, inbox, brief_path, context,
+                                                         claude_home, model, review_sha, setup, login)
+        except Exception as exc:
+            self._clean_failed_launch(role, inbox, claude_home, setup)
+            error = redact_text(getattr(exc, "message", None) or str(exc) or type(exc).__name__)[:300]
+            message = f"The {role} session for {task['task_id']} did not start: {error}"
+            reason = exc.code if isinstance(exc, Conflict) else "session_failed_to_start"
+            with self.store.transaction() as conn:
+                if setup["inserted"]:
+                    conn.execute("UPDATE invocations SET status = 'failed', ended_at = ?, cleanup_status = 'confirmed'"
+                                 " WHERE id = ?", (self.clock(), inv_id))
+                self._event(conn, "session.failed_to_start", "task", task["task_id"],
+                            {"invocation_id": inv_id if setup["inserted"] else None, "role": role, "error": error,
+                             "reason": reason})
+            if role == "worker":
+                self.end_attempt(int(attempt["id"]), status="failed", outcome="failed_to_start")
+            self.block_task(task["task_id"], reason, decision=f"{message} Fix the cause, then retry or cancel the task.")
+            if isinstance(exc, Conflict):
+                raise
+            raise Conflict("session_failed_to_start", message, invocation_id=inv_id) from exc
+        # The session is recorded and owned by reconcile/shutdown from here on. Opening its
+        # window is best effort and can never mark it failed or remove what it is using.
+        self._attach_view(inv_id, handle, env, log_path)
+        return dict(self._invocation(inv_id))
+
+    def _attach_view(self, inv_id: str, handle, env: dict, log_path: Path) -> None:
+        attach_view = getattr(self.launcher, "attach_view", None)
+        if attach_view is None:
+            return
+        try:
+            terminal = attach_view(handle, env=env, log_path=log_path)
+            if terminal:
+                with self.store.transaction() as conn:
+                    conn.execute("UPDATE invocations SET terminal_id = ? WHERE id = ?", (terminal, inv_id))
+        except Exception as exc:  # noqa: BLE001 - a view must never fail a recorded session
+            import sys
+
+            print(f"factory: could not attach a view to {inv_id}: {redact_text(str(exc))[:200]}", file=sys.stderr)
+
+    def _clean_failed_launch(self, role: str, inbox: Path, claude_home: Path, setup: dict) -> None:
+        """Undo a launch that failed: stop a session that did start, then remove the carried login and temp dirs."""
+        from . import credentials
+
+        if setup["handle"] is not None:  # started, then failed while being recorded: never leave it untracked
+            sessions.shutdown(setup["handle"], launcher=self.launcher, grace=self.grace)
+        credentials.remove(claude_home)
+        if setup["tmpdir"] is not None:
+            shutil.rmtree(setup["tmpdir"], ignore_errors=True)
+        if role == "reviewer":
+            shutil.rmtree(inbox / "review", ignore_errors=True)  # a plain clone, not a registered worktree
+
+    def block_task(self, task_id: str, reason: str, *, decision: str, action: str = "retry_or_cancel") -> bool:
+        """Block a task for its owner. Returns whether it newly became blocked.
+
+        A task that is already blocked keeps its state but shows the newest reason (for example a
+        `task retry` whose launch failed). Cancelled and verified tasks are left alone.
+        """
+        task = self._task(task_id)
+        if task["state"] in ("cancelled", "verified"):
+            return False
+        doc = load_revision(self.store, self.repo, task["epic_id"], int(task["approved_revision"]))
+        with self.store.transaction() as conn:
+            if task["state"] == "blocked":
+                conn.execute("UPDATE tasks SET blocked_reason = ?, blocked_decision = ?, blocked_action = ?"
+                             " WHERE id = ?", (reason, decision, action, task["id"]))
+                self._event(conn, "task.blocked_reason", "task", task_id,
+                            {"blocked_reason": reason, "blocked_decision": decision, "blocked_action": action})
+                return False
+            conn.execute("UPDATE tasks SET state = 'blocked', state_changed_at = ?, blocked_reason = ?,"
+                         " blocked_decision = ?, blocked_action = ?, blocked_owner = ? WHERE id = ?",
+                         (self.clock(), reason, decision, action, doc.get("owner"), task["id"]))
+            self._event(conn, "task.state", "task", task_id,
+                        {"from": task["state"], "to": "blocked", "reason": reason, "blocked_reason": reason,
+                         "blocked_decision": decision, "blocked_action": action})
+        return True
+
+    def _launch_session(self, task, attempt, wt, role: str, inv_id: str, inbox: Path, brief_path: Path, context: dict,
+                        claude_home: Path, model: str | None, review_sha: str | None, setup: dict,
+                        login: dict | None) -> tuple:
+        attempt_id = attempt["id"]
+        sandbox = self.sandbox or default_sandbox()
+        worktrees.use_sandbox(sandbox)
+        if login is not None:
             from . import credentials
 
-            login = credentials.session_login(min_valid_seconds=self.session_timeout + 300)
-            if login is not None:
-                credentials.install(claude_home, login)
+            credentials.install(claude_home, login)
         workdir = Path(wt["path"])
         if role == "reviewer":
             # Never the worker's clone: a fresh checkout of exactly the pinned head.
@@ -397,6 +498,7 @@ class Runner:
         # A short path under the (writable) system temp dir keeps socket paths valid.
         session_tmp = session_tmpdir(inv_id)
         session_tmp.mkdir(mode=0o700)
+        setup["tmpdir"] = session_tmp
         context["tmpdir"] = str(session_tmp)
         spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
                           workdir, wt["name"], inbox, brief_path, model)
@@ -423,21 +525,17 @@ class Runner:
                          ("await_worker_handoff" if role == "worker" else "await_review", attempt_id))
             self._event(conn, "session.starting", "task", task["task_id"],
                         {"invocation_id": inv_id, "role": role, "attempt_id": attempt_id, "worktree_id": wt["id"]})
-        try:
-            handle = self.launcher.start(argv, cwd=workdir, env=env, log_path=inbox / "session.log")
-        except Exception as exc:
-            with self.store.transaction() as conn:
-                conn.execute("UPDATE invocations SET status = 'failed', ended_at = ?, cleanup_status = 'confirmed'"
-                             " WHERE id = ?", (self.clock(), inv_id))
-                self._event(conn, "session.failed_to_start", "task", task["task_id"],
-                            {"invocation_id": inv_id, "error": redact_text(str(exc))[:300]})
-            raise
+        setup["inserted"] = True
+        log_path = inbox / "session.log"
+        handle = self.launcher.start(argv, cwd=workdir, env=env, log_path=log_path)
+        setup["handle"] = handle
         with self.store.transaction() as conn:
             conn.execute("UPDATE invocations SET status = 'running', pid = ?, pgid = ?, proc_start = ?, terminal_id = ?"
                          " WHERE id = ?", (handle.pid, handle.pgid, handle.proc_start, handle.terminal_id, inv_id))
             self._event(conn, "session.started", "task", task["task_id"],
                         {"invocation_id": inv_id, "role": role, "pid": handle.pid, "terminal": handle.terminal_id})
-        return dict(self._invocation(inv_id))
+        setup["handle"] = None  # recorded: from here on reconcile and shutdown own the session
+        return handle, env, log_path
 
     # ----------------------------------------------------------- handoff
 
@@ -580,11 +678,7 @@ class Runner:
         from . import usage
 
         inv = self._invocation(invocation_id)
-        log = Path(inv["inbox"]) / "session.log"
-        try:
-            text = log.read_text(encoding="utf-8", errors="replace")[-200_000:] if log.is_file() else ""
-        except OSError:
-            text = ""
+        text = _log_tail(Path(inv["inbox"]) / "session.log", 200_000)
         try:
             result = usage.parse_claude_result(text)
             if result is None:
@@ -758,6 +852,20 @@ class Runner:
                 " AND NOT EXISTS (SELECT 1 FROM events e WHERE e.type = 'session.no_handoff' AND e.entity_id = i.id)",
                 (self.repo_id,)).fetchall():
             self._settle_without_handoff(self._invocation(row["id"]))
+        # A launch that failed but left its attempt active (a reviewer, or a controller older than
+        # this check) blocks the task for its owner; it is never silently requeued.
+        for row in self.store.conn.execute(
+                "SELECT i.id, i.role, a.id AS attempt_id, t.task_id FROM attempts a JOIN tasks t ON t.id = a.task_pk"
+                " JOIN invocations i ON i.id ="
+                " (SELECT id FROM invocations WHERE attempt_id = a.id ORDER BY started_at DESC LIMIT 1)"
+                " WHERE t.repo_id = ? AND a.status = 'active' AND i.status = 'failed'"
+                " AND t.state NOT IN ('blocked', 'cancelled', 'verified')", (self.repo_id,)).fetchall():
+            if row["role"] == "worker":
+                self.end_attempt(int(row["attempt_id"]), status="failed", outcome="failed_to_start")
+            if self.block_task(row["task_id"], "session_failed_to_start",
+                               decision=f"A {row['role']} session ({row['id']}) failed to start; see its "
+                                        "session.failed_to_start event. Fix the cause, then retry or cancel the task."):
+                report.setdefault("blocked", []).append(row["task_id"])
         report["expired"] = self.expire_leases()
         report["cleanup"] = worktrees.reconcile_cleanup(self.store, main_root=self.root)
         return report

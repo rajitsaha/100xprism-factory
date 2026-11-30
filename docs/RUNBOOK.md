@@ -56,6 +56,18 @@ Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) 
 100xprism-factory status EPIC-1 --repo .                     # the same snapshot as JSON
 ```
 
+`run` prints one line per tick: task counts by state, then launches, state changes, accepted handoffs, and holds. Stop it with Ctrl-C. Running sessions keep going in their own process groups, and the next `run` picks them up. Don't stop the controller by killing its whole process tree, because that also stops the sessions it started.
+
+To watch sessions on macOS, add `--launcher iterm`. Each worker and reviewer gets its own iTerm2 window named after the task, role, and invocation. The window shows the session's messages, tool calls, results, and final cost as they happen. The session itself runs the same way as with the default `headless` launcher, and the window only reads its `session.log` (Claude Code `stream-json` events). Closing a window does not stop its session. The viewer exits 60 seconds after its session ends, and iTerm2 closes the window if the profile's "After a session ends" setting is "Close" (the default). To keep the controller in a window too, start `run` from a new iTerm2 window:
+
+```bash
+osascript -e 'tell application "iTerm" to create window with default profile command "/bin/sh -c \"cd /path/to/project && 100xprism-factory run EPIC-1 --repo . --interval 30 --launcher iterm; exec $SHELL\""'
+```
+
+A session that cannot start blocks its task with the reason, and the run continues with other tasks. The reason is `session_failed_to_start`, or `sandbox_self_test_failed` when the OS sandbox does not enforce its policy. Fix the cause, then run `task retry`. A missing or expiring Claude login is different. Factory checks it before it reserves an attempt, schedules a fix, or launches a reviewer, so nothing changes: no attempt is used, no fix budget is spent, and no fix notes are lost. Each tick reports `launches held: claude_login_…` and keeps the leases of attempts waiting for review. The run continues by itself once you run `claude` and `/login`. If a session starts but cannot be recorded, Factory stops it. On every launch failure, Factory removes the carried login, the session's temp directory, and a reviewer's checkout. Once a session is recorded, a failure to open its window never affects it.
+
+`session.log` is the session's full transcript, including the output of every command it ran and every file it read. The window shows that transcript, after redacting known token formats and stripping terminal control characters. Treat inboxes and the iTerm2 scrollback as sensitive.
+
 Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A task becomes `verified` only after a human merges the approved head into the target and regression passes on the merged SHA.
 
 Owner controls:
