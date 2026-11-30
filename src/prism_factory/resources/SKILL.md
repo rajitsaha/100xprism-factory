@@ -43,10 +43,14 @@ Route on the JSON result:
 Write the draft as one JSON document and pass it on stdin:
 
 ```bash
-100xprism-factory plan draft --repo . --stdin --json <<'FACTORY_DRAFT'
+100xprism-factory plan draft --repo . --stdin --json [--confirm-repo <repo>] [--epic EPIC-<n>] <<'FACTORY_DRAFT'
 { ...draft JSON... }
 FACTORY_DRAFT
 ```
+
+On first use in a repo (`repo_confirmation_required: true`), show the user the
+`repo` value, ask them to confirm it, and only then pass `--confirm-repo <repo>`.
+To revise a saved draft, pass `--epic EPIC-<n>`; each save is a new immutable revision.
 
 Report the assigned `epic_id`, task IDs, revision, and any validation errors.
 A draft stays `draft` until a human approves its plan PR.

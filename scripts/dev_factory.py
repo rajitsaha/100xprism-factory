@@ -36,15 +36,21 @@ def main(argv: list[str] | None = None) -> int:
     from prism_factory.context import DEV, Context, dev_context
     from prism_factory.errors import FactoryError
     from prism_factory.prereq import require_docker
+    from prism_factory.store import provision_sqlite
 
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         ctx = dev_context(CHECKOUT)
         sys.stderr.write(f"factory-dev: development mode, source root {CHECKOUT}\n")
-        if not ctx.state_dir.exists():
-            require_docker()  # first use: verify Docker before creating any state
+        if not ctx.database_path.exists():
+            # First use: verify Docker before creating any state, then create
+            # and migrate this checkout's own SQLite database.
+            require_docker()
             ctx.state_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(ctx.state_dir, 0o700)
+            report = provision_sqlite(ctx.database_path)
+            sys.stderr.write(f"factory-dev: created development database {report['path']} "
+                             f"(schema v{report['schema_version']})\n")
     except FactoryError as exc:
         fallback = Context(mode=DEV, source_root=CHECKOUT)
         sys.stderr.write(f"error [{exc.code}]: {exc.message}\n")
