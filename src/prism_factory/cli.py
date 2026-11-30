@@ -305,10 +305,22 @@ def _dashboard(ctx: Context, args) -> dict:
     from .dashboard import DashboardServer
     from .repo import discover_repo
 
-    repo = discover_repo(args.repo)
-    _open_store(ctx).close()  # readiness check
-    server = DashboardServer(ctx.database_path, repo=repo.canonical, epic_id=args.epic_id, port=args.port)
-    diag(f"Factory dashboard for {args.epic_id}: {server.url}")
+    if args.fixture:
+        import tempfile
+        from pathlib import Path
+
+        from .demo import build_graph_fixture
+
+        database = Path(tempfile.mkdtemp(prefix="factory-fixture-")) / "fixture.sqlite3"
+        fixture = build_graph_fixture(database)
+        repo_name, epic_id = fixture["repo"], fixture["epic_id"]
+    else:
+        if not args.epic_id:
+            raise InvalidInput("invalid_arguments", "Pass an EPIC-<n> ID (or --fixture for the demo graph).")
+        repo_name, epic_id, database = discover_repo(args.repo).canonical, args.epic_id, ctx.database_path
+        _open_store(ctx).close()  # readiness check
+    server = DashboardServer(database, repo=repo_name, epic_id=epic_id, port=args.port)
+    diag(f"Factory dashboard for {epic_id}: {server.url}")
     diag("The token in the URL fragment authorizes this browser; keep it private. Ctrl-C stops the server.")
     if args.max_seconds is not None:  # for tests and scripted runs
         server.start()
@@ -454,7 +466,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(handler="status")
 
     p = sub.add_parser("dashboard", help="Serve the live dashboard on 127.0.0.1")
-    p.add_argument("epic_id", type=_epic_arg)
+    p.add_argument("epic_id", type=_epic_arg, nargs="?", default=None)
+    p.add_argument("--fixture", action="store_true", help="Serve the built-in demo graph instead of a real epic")
     p.add_argument("--repo", default=".")
     p.add_argument("--port", type=int, default=0)
     p.add_argument("--max-seconds", type=float, default=None, help=argparse.SUPPRESS)

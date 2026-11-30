@@ -265,11 +265,8 @@ def worktree_view(store: Store, worktree_id: int) -> dict:
 # ---------------------------------------------------------------- HTTP server
 
 
-def _ui() -> bytes:
-    try:
-        return resources.files("prism_factory").joinpath("resources/dashboard.html").read_bytes()
-    except (FileNotFoundError, OSError):  # pragma: no cover - UI lands with T09
-        return b"<!doctype html><title>Factory</title><p>Dashboard API is running.</p>"
+def _asset(name: str) -> bytes:
+    return resources.files("prism_factory").joinpath(f"resources/{name}").read_bytes()
 
 
 class DashboardServer:
@@ -291,7 +288,8 @@ class DashboardServer:
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Security-Policy",
-                                 "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'")
+                                 "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';"
+                                 " connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -305,7 +303,9 @@ class DashboardServer:
                 url = urlparse(self.path)
                 query = parse_qs(url.query)
                 if url.path == "/":
-                    return self._send(200, _ui(), "text/html; charset=utf-8")
+                    return self._send(200, _asset("dashboard.html"), "text/html; charset=utf-8")
+                if url.path == "/dashboard.js":
+                    return self._send(200, _asset("dashboard.js"), "text/javascript; charset=utf-8")
                 supplied = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
                 if not supplied or not hmac.compare_digest(supplied, server.token):
                     return self._json(401, {"error": "unauthorized"})
