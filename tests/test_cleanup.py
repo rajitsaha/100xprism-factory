@@ -130,7 +130,8 @@ class OwnerCleanupTests(CleanupTestCase):
     def test_cancelled_task_with_abandoned_attempt_gets_closeout_then_removal(self):
         self.mode = "hang"
         attempt = self.runner.start_attempt("TASK-1")
-        self.runner.launch(attempt["id"], "worker")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(Path(inv["inbox"]) / "probe.json")  # let the session finish its probes before it is stopped
         self.runner.end_attempt(attempt["id"], status="cancelled", outcome="owner_cancel", task_state="cancelled")
         out = cleanup.owner_cleanup(self.store, repo=REPO, task_id="TASK-1", main_root=self.main, owner="checkout-team")
         self.assertEqual([r["worktree_id"] for r in out["removed"]], [attempt["worktree_id"]])
@@ -158,7 +159,8 @@ class OwnerCleanupTests(CleanupTestCase):
     def test_owner_cleanup_refusals(self):
         self.mode = "hang"
         attempt = self.runner.start_attempt("TASK-1")
-        self.runner.launch(attempt["id"], "worker")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(Path(inv["inbox"]) / "probe.json")
         out = cleanup.owner_cleanup(self.store, repo=REPO, task_id="TASK-1", main_root=self.main, owner="o")
         self.assertEqual(out["skipped"][0]["reasons"], ["live_lease"])
         self.runner.end_attempt(attempt["id"], status="abandoned", outcome="x", task_state="queued")

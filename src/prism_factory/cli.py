@@ -420,9 +420,65 @@ def _plan_sync(ctx: Context, args) -> dict:
     return envelope(ctx, "ok", "plan_approved", repo=repo.canonical, **result)
 
 
+def _release(ctx: Context, args, action: str) -> dict:
+    import json as _json
+    from pathlib import Path
+
+    from .release import DockerProvider, ReleaseController, ReleasePolicy, release_summary
+
+    with _open_controller(ctx, args) as c:
+        if action == "status":
+            epic = c.store.conn.execute("SELECT id FROM epics WHERE repo_id = ? AND epic_id = ?",
+                                        (c.runner.repo_id, args.epic_id)).fetchone()
+            if epic is None:
+                from .errors import NotFound
+
+                raise NotFound("not_found", f"{args.epic_id} does not exist.")
+            return envelope(ctx, "ok", "release_status", epic_id=args.epic_id,
+                            release=release_summary(c.store, int(epic["id"])))
+        try:
+            doc = _json.loads(Path(args.policy).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise InvalidInput("invalid_release_policy", f"Cannot read the release policy: {exc}") from exc
+        policy = ReleasePolicy.parse(doc)
+        provider = getattr(ctx, "provider", None) or DockerProvider(
+            repo_root=Path(c.repo.root), base_image=policy.extra.get("base_image", "postgres:16-alpine"),
+            port=int(policy.extra.get("port", 18080)))
+        controller = ReleaseController(c.store, provider, repo=c.repo.canonical, lock=c.lock, gh=c.gh)
+        if action == "baseline":
+            if not args.sha:
+                raise InvalidInput("invalid_arguments", "release baseline needs --sha (the prior eligible commit).")
+            rel = controller.establish_baseline(args.epic_id, policy, sha=args.sha)
+        else:
+            rel = controller.stage(args.epic_id, policy, sha=args.sha, drill=(action == "drill"))
+        out = {"release": release_summary(c.store, int(rel["epic_pk"])) if action != "baseline" else
+               {"release_id": rel["id"], "status": rel["status"], "artifact_digest": rel["artifact_digest"]}}
+        if rel["status"] == "verified" and action == "stage":
+            from . import cleanup
+
+            out["cleanup"] = cleanup.cleanup_after_release(c.store, repo=c.repo.canonical, epic_id=args.epic_id,
+                                                           main_root=Path(c.repo.root), target=policy.target)
+        return envelope(ctx, "ok", f"release_{rel['status']}", epic_id=args.epic_id, **out)
+
+
 @command("release.stage", capability=DEPLOY)
 def _release_stage(ctx: Context, args) -> dict:
-    return _not_yet(ctx, "Staging release")
+    return _release(ctx, args, "stage")
+
+
+@command("release.drill", capability=DEPLOY)
+def _release_drill(ctx: Context, args) -> dict:
+    return _release(ctx, args, "drill")
+
+
+@command("release.baseline", capability=DEPLOY)
+def _release_baseline(ctx: Context, args) -> dict:
+    return _release(ctx, args, "baseline")
+
+
+@command("release.status")
+def _release_status(ctx: Context, args) -> dict:
+    return _release(ctx, args, "status")
 
 
 # ------------------------------------------------------------------ parser
@@ -534,10 +590,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(handler="plan.sync")
 
     release = sub.add_parser("release", help="Release").add_subparsers(dest="release_cmd", required=True, parser_class=_Parser)
-    p = release.add_parser("stage", help="Deploy a verified epic to staging")
-    p.add_argument("epic_id")
-    p.add_argument("--repo", default=".")
-    p.set_defaults(handler="release.stage")
+    for name, helptext in (("stage", "Deploy the pinned artifact to staging and observe it"),
+                           ("drill", "Stage, inject a fault, and prove alerting and recovery"),
+                           ("baseline", "Deploy and verify the prior eligible baseline"),
+                           ("status", "Show the latest release for an epic")):
+        p = release.add_parser(name, help=helptext)
+        p.add_argument("epic_id", type=_epic_arg)
+        p.add_argument("--repo", default=".")
+        p.add_argument("--json", action="store_true", help="JSON output (always on)")
+        if name != "status":
+            p.add_argument("--policy", required=True, help="Approved release policy (JSON)")
+            p.add_argument("--sha", default=None, help="Pinned SHA (baseline: required)")
+        p.set_defaults(handler=f"release.{name}")
 
     return parser
 

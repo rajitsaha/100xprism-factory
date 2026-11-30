@@ -165,6 +165,16 @@ def snapshot(store: Store, repo: str, epic_id: str) -> dict:
             "SELECT type, entity_id, payload, at FROM events WHERE repo_id = ? AND type IN ('attempt.started',"
             " 'task.state', 'task.fix_scheduled') ORDER BY seq DESC LIMIT 1", (epic["repo_pk"],)).fetchone()
         spend = usage.rollup(store, repo_id=epic["repo_pk"])
+        from .release import release_summary
+
+        release = release_summary(store, int(epic["id"]))
+        staging_state = {"verified": "done", "rolled_back": "blocked", "failed": "blocked",
+                         "in_progress": "active"}.get(release["status"], "waiting") if release else "waiting"
+        staging_blocker = None
+        if release and release["status"] == "rolled_back":
+            staging_blocker = "breach recovered to baseline; epic open for remediation"
+        elif release and release["status"] == "failed":
+            staging_blocker = release["decision"] or "release failed; human owner required"
         return {
             "cursor": cursor,
             "repo": repo,
@@ -178,8 +188,9 @@ def snapshot(store: Store, repo: str, epic_id: str) -> dict:
                 {"phase": "Task delivery", "state": "done" if tasks and verified == len(tasks) else
                  ("blocked" if blocked else ("active" if approved else "waiting")),
                  "blocker": f"{', '.join(blocked)} failed" if blocked else None},
-                {"phase": "Staging", "state": "waiting"},
-                {"phase": "Release", "state": "waiting"},
+                {"phase": "Staging", "state": staging_state, "blocker": staging_blocker},
+                {"phase": "Release", "state": "waiting",
+                 "blocker": "production promotion follows a successful staging drill" if release else None},
             ],
             "orchestrator": {
                 "plan_revision": revision, "approved": approved, "active_workers": live_total,
@@ -194,6 +205,7 @@ def snapshot(store: Store, repo: str, epic_id: str) -> dict:
             "tasks": tasks,
             "edges": edges,
             "spend": spend,
+            "release": release,
         }
 
 

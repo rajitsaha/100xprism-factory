@@ -32,6 +32,7 @@ class Context:
     github: Any = None  # tests may inject a GitHub adapter
     sandbox: Any = None  # tests may inject a sandbox
     command: Any = None  # tests may inject a session command builder
+    provider: Any = None  # tests may inject a release provider
 
     @property
     def database_path(self) -> Path:
