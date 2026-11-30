@@ -24,6 +24,7 @@ where = ["src"]
 prism_factory = [
   "resources/*.md",
   "resources/*.html",
+  "resources/*.js",
   "migrations/sqlite/*.sql",
   "migrations/postgres/*.sql",
   "migrations/postgres/*.yml",
