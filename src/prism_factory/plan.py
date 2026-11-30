@@ -360,6 +360,125 @@ def load_revision(store: Store, repo: str, epic_id: str, revision: int | None = 
     return {**json.loads(doc["document"]), "digest": doc["digest"]}
 
 
+# ------------------------------------------------------------------ acceptance contract
+
+
+def task_acceptance_checks(doc: dict, task_id: str) -> list[dict]:
+    """Every acceptance check the task's requirements name in ``doc``, sorted by ID."""
+    spec = next((t for t in doc["tasks"] if t["id"] == task_id), None)
+    if spec is None:
+        return []
+    checks = {c["id"]: c for c in doc["checks"]}
+    ids = {cid for r in doc["requirements"] if r["id"] in spec["requirement_ids"] for cid in r["acceptance_check_ids"]}
+    return [dict(checks[cid]) for cid in sorted(ids)]
+
+
+def task_contract(doc: dict | None, task_id: str) -> dict | None:
+    """What a task must satisfy in a revision: its requirements and their acceptance checks.
+
+    Two revisions with an equal contract for a task leave its verification valid;
+    anything else (requirement text, check IDs, a check's kind or description,
+    requirement membership) invalidates it.
+    """
+    if doc is None:
+        return None
+    spec = next((t for t in doc["tasks"] if t["id"] == task_id), None)
+    if spec is None:
+        return None
+    reqs = sorted(({"id": r["id"], "text": r["text"], "acceptance_check_ids": sorted(r["acceptance_check_ids"])}
+                   for r in doc["requirements"] if r["id"] in spec["requirement_ids"]), key=lambda r: r["id"])
+    return {"requirements": reqs, "checks": task_acceptance_checks(doc, task_id)}
+
+
+def contract_floor(store: Store, repo: str, epic_id: str, task_id: str, revision: int) -> int:
+    """The earliest revision from which ``task_id``'s contract is unchanged up to ``revision``.
+
+    Evidence recorded under an older revision was produced against different
+    requirements and never counts toward acceptance. Derived from the immutable
+    plan revisions, so it survives controller restarts without extra state.
+    """
+    current = task_contract(load_revision(store, repo, epic_id, revision), task_id)
+    floor = revision
+    for rev in range(revision - 1, 0, -1):
+        if task_contract(load_revision(store, repo, epic_id, rev), task_id) != current:
+            break
+        floor = rev
+    return floor
+
+
+def changed_contracts(old: dict, new: dict) -> dict[str, list[str]]:
+    """Tasks of ``new`` whose contract differs from ``old``, with the requirement IDs involved."""
+    out: dict[str, list[str]] = {}
+    for task in new["tasks"]:
+        before, after = task_contract(old, task["id"]), task_contract(new, task["id"])
+        if before is None or before == after:
+            continue
+        old_reqs = {r["id"]: r for r in before["requirements"]}
+        new_reqs = {r["id"]: r for r in after["requirements"]}
+        old_checks = {c["id"]: c for c in before["checks"]}
+        new_checks = {c["id"]: c for c in after["checks"]}
+        changed = {rid for rid in set(old_reqs) | set(new_reqs) if old_reqs.get(rid) != new_reqs.get(rid)}
+        changed |= {rid for rid, r in new_reqs.items()
+                    if any(old_checks.get(c) != new_checks.get(c) for c in r["acceptance_check_ids"])}
+        out[task["id"]] = sorted(changed)
+    return out
+
+
+REVISION_HOLD = "plan_revision_changed"
+_UNSTARTED = ("draft", "queued", "cancelled")
+
+
+def _invalidate_changed(conn, epic, old: dict, new: dict, now: str) -> dict[str, dict]:
+    """Hold every started task whose contract changed between approved revisions.
+
+    Historical evidence is kept as it was; it simply stops counting because it was
+    recorded under an older revision than the task's contract floor. A verified
+    task stops being verified, so its dependents and staging (which require every
+    task verified) are held until it is verified again under the new contract.
+    """
+    affected: dict[str, dict] = {}
+    changes = changed_contracts(old, new)
+    if not changes:
+        return affected
+    rows = {r["task_id"]: r for r in conn.execute(
+        "SELECT * FROM tasks WHERE epic_pk = ? AND removed_rev IS NULL", (epic["id"],)).fetchall()}
+    for task_id, reqs in sorted(changes.items()):
+        row = rows.get(task_id)
+        if row is None:
+            continue
+        entry = {"from_state": row["state"], "requirements": reqs, "held": row["state"] not in _UNSTARTED}
+        affected[task_id] = entry
+        if not entry["held"]:
+            continue  # a fresh attempt is briefed with the new revision anyway
+        decision = (f"Plan revision {new['revision']} changed {', '.join(reqs) or 'the acceptance contract'} for "
+                    f"{task_id}; verification under revision {old['revision']} no longer counts.")
+        action = (f"Record passing acceptance evidence for the new contract (`task accept {task_id} --check <id>`) "
+                  f"and authorize a retry (`task retry {task_id}`), or cancel {task_id} with a successor.")
+        for attempt in conn.execute("SELECT id FROM attempts WHERE task_pk = ? AND status = 'active'",
+                                    (row["id"],)).fetchall():
+            # Its lease ends here: a late handoff from the old brief is stale and never applied.
+            conn.execute("UPDATE attempts SET status = 'superseded', outcome = ?, ended_at = ? WHERE id = ?",
+                         (REVISION_HOLD, now, attempt["id"]))
+        sets = ("blocked_reason = ?, blocked_decision = ?, blocked_action = ?, blocked_owner = ?,"
+                " approved_head_sha = CASE WHEN merge_sha IS NULL THEN NULL ELSE approved_head_sha END")
+        args = [REVISION_HOLD, decision, action, new["owner"]]
+        if row["state"] == "paused":
+            conn.execute(f"UPDATE tasks SET {sets}, paused_from = 'blocked' WHERE id = ?",  # nosec B608
+                         (*args, row["id"]))
+        else:
+            conn.execute(f"UPDATE tasks SET state = 'blocked', state_changed_at = ?, {sets} WHERE id = ?",  # nosec B608
+                         (now, *args, row["id"]))
+            Store.append_event(conn, "task.state", repo_id=epic["repo_id"], entity_type="task", entity_id=task_id,
+                               payload={"from": row["state"], "to": "blocked", "reason": REVISION_HOLD,
+                                        "blocked_reason": REVISION_HOLD, "blocked_decision": decision,
+                                        "blocked_action": action})
+        Store.append_event(conn, "task.verification_invalidated", repo_id=epic["repo_id"], entity_type="task",
+                           entity_id=task_id, payload={"from_revision": old["revision"],
+                                                       "to_revision": new["revision"], "requirements": reqs,
+                                                       "was": row["state"]})
+    return affected
+
+
 def describe_epic(store: Store, repo: str, epic_id: str) -> dict | None:
     row = store.conn.execute(
         "SELECT e.* FROM epics e JOIN repos r ON r.id = e.repo_id WHERE r.canonical = ? AND e.epic_id = ?",
@@ -564,25 +683,34 @@ def sync_plan(store: Store, gh, lock, *, repo: str, epic_id: str, pr_number: int
     """Verify approval (once) and reconcile one implementation issue per task."""
     lock.require()
     epic = _epic_row(store, repo, epic_id)
+    invalidated: dict = {}
     if epic["status"] != "approved":
         verified = verify_approval(store, gh, repo=repo, epic_id=epic_id, pr_number=pr_number)
         pr, doc = verified["pr"], verified["doc"]
         policy_digest = digest(doc["policy"])
         task_ids = [t["id"] for t in doc["tasks"]]
+        prior = int(epic["approved_revision"]) if epic["approved_revision"] else None
+        old = load_revision(store, repo, epic_id, prior) if prior and prior != doc["revision"] else None
         with store.transaction() as conn:
+            now = utcnow()
             conn.execute(
                 "UPDATE epics SET status = 'approved', plan_pr = ?, approved_revision = ?, approved_commit = ?,"
                 " approved_digest = ?, policy_digest = ?, updated_at = ? WHERE id = ?",
-                (pr.number, doc["revision"], pr.merge_commit, doc["digest"], policy_digest, utcnow(), epic["id"]))
+                (pr.number, doc["revision"], pr.merge_commit, doc["digest"], policy_digest, now, epic["id"]))
+            # Same transaction as the approval: no reader ever sees the new revision
+            # approved while a task verified under the old contract still counts.
+            invalidated = _invalidate_changed(conn, epic, old, doc, now) if old else {}
             conn.execute("UPDATE tasks SET state = 'queued' WHERE epic_pk = ? AND state = 'draft' AND task_id IN (%s)"
                          % ",".join("?" * len(task_ids)), (epic["id"], *task_ids))  # nosec B608
             Store.append_event(conn, "plan.approved", repo_id=epic["repo_id"], entity_type="epic", entity_id=epic_id,
                                payload={"revision": doc["revision"], "pr": pr.number, "merge_commit": pr.merge_commit,
-                                        "digest": doc["digest"], "policy_digest": policy_digest})
+                                        "digest": doc["digest"], "policy_digest": policy_digest,
+                                        "previous_revision": prior, "invalidated": invalidated})
         epic = _epic_row(store, repo, epic_id)
     issues = reconcile_issues(store, gh, lock, repo=repo, epic_id=epic_id)
     return {"epic_id": epic_id, "plan_status": "approved", "approved_revision": epic["approved_revision"],
-            "approved_commit": epic["approved_commit"], "plan_pr": epic["plan_pr"], "issues": issues}
+            "approved_commit": epic["approved_commit"], "plan_pr": epic["plan_pr"], "issues": issues,
+            "invalidated": invalidated}
 
 
 def reconcile_issues(store: Store, gh, lock, *, repo: str, epic_id: str) -> dict:

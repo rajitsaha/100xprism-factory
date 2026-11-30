@@ -15,7 +15,7 @@ from test_plan import ORIGIN, REPO, sample
 from prism_factory.context import Context
 from prism_factory.errors import Conflict
 from prism_factory.gates import Gates
-from prism_factory.plan import publish_plan, save_draft, sync_plan
+from prism_factory.plan import load_revision, publish_plan, save_draft, sync_plan
 from prism_factory.runner import Runner
 from prism_factory.scheduler import Scheduler, _overlap
 from prism_factory.store import ControllerLock
@@ -224,6 +224,69 @@ class TickReportTests(SchedulerTestCase):
         self.assertEqual(tick_line(1, {}, {}), "factory: tick 1 · no tasks")
 
 
+class RevisionHoldTests(SchedulerTestCase):
+    """revision-invalidation: a re-approved revision that changes a requirement holds dependents and staging."""
+
+    def revise(self, text):
+        doc = sample(policy=self.policy)
+        doc["requirements"][0]["text"] = text
+        doc["tasks"] = [{**t, "id": tid, "depends_on": [self.A, self.B] if t["depends_on"] else []}
+                        for t, tid in zip(doc["tasks"], (self.A, self.B, self.C))]
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=doc, epic_id="EPIC-2")
+        pr = publish_plan(self.store, self.gh, self.lock, repo=REPO, root=self.main, epic_id="EPIC-2")["plan_pr"]
+        self.gh.merge(pr)
+        out = sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-2")
+        self.sched = Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-2", lock=self.lock)
+        return out
+
+    def test_revision_holds_dependents_and_staging_until_reverified(self):
+        from prism_factory.release import ReleaseController
+
+        for task_id in (self.A, self.B):
+            self.to_awaiting_merge(task_id)
+            self.merge_and_regress(task_id)
+        self.assertEqual(self.sched.ready(), [self.C], "both prerequisites verified")
+        out = self.revise("Show card availability and why it is unavailable, announced to screen readers")
+        self.assertEqual({t: e["held"] for t, e in out["invalidated"].items()}, {self.A: True, self.B: True,
+                                                                                  self.C: False})
+        states = {r["task_id"]: r["state"] for r in self.sched.tasks()}
+        self.assertEqual(states, {self.A: "blocked", self.B: "blocked", self.C: "queued"})
+        self.assertEqual(self.sched.ready(), [], "the dependent is held")
+        self.assertEqual(self.sched.blockers()[self.C], f"waiting for {self.A}, {self.B}")
+        with self.assertRaises(Conflict) as caught:
+            self.runner.start_attempt(self.C)
+        self.assertEqual(caught.exception.code, "prerequisites_unmet")
+        tick = self.sched.tick()
+        self.assertEqual(tick["launched"], [])
+        releases = ReleaseController(self.store, object(), repo=REPO, lock=self.lock)
+        with self.assertRaises(Conflict) as caught:
+            releases.pin("EPIC-2")  # staging is held: it needs every task verified
+        self.assertEqual(caught.exception.code, "tasks_not_verified")
+        self.assertLessEqual({self.A, self.B}, set(caught.exception.details["tasks"]))
+
+        # Retrying without new evidence cannot verify: revision-1 results predate the new contract.
+        out = self.gates.authorize_retry(self.A, owner="checkout-team")
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "acceptance_incomplete"))
+        self.assertEqual(out["acceptance"]["floor"], 2)
+        self.assertEqual(out["acceptance"]["missing"], ["checkout-a11y", "checkout-accessibility", "checkout-e2e"])
+        # The owner re-runs every acceptance check against the merged SHA under the new revision.
+        for task_id in (self.A, self.B):
+            for check in ("checkout-a11y", "checkout-accessibility", "checkout-e2e"):
+                self.gates.record_acceptance(task_id, check, owner="checkout-team")
+            self.assertEqual(self.gates.authorize_retry(task_id, owner="checkout-team")["state"], "verified")
+        self.assertEqual(self.sched.ready(), [self.C])
+        revs = {r[0] for r in self.store.conn.execute("SELECT DISTINCT revision FROM evidence WHERE kind = 'local_check'")}
+        self.assertEqual(revs, {1}, "historical evidence is kept, never rewritten")
+
+    def test_unchanged_contract_keeps_verified_tasks_and_dependents_ready(self):
+        self.to_awaiting_merge(self.A)
+        self.merge_and_regress(self.A)
+        doc = load_revision(self.store, REPO, "EPIC-2")
+        out = self.revise(doc["requirements"][0]["text"])
+        self.assertEqual(out["invalidated"], {})
+        self.assertEqual(self.state(self.A)["state"], "verified")
+
+
 class OverlapTests(GatesTestCase):
     policy = {"required_checks": ["test"], "regression_checks": ["test"], "max_parallel": 3}
 
@@ -311,6 +374,9 @@ class CliTests(SchedulerTestCase):
         self.assertEqual(code, 0)
         code, out, _ = self.cli(["task", "retry", self.A, "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (3, "not_blocked"))
+        code, out, _ = self.cli(["task", "accept", self.A, "--check", "checkout-a11y", "--repo", str(self.main)],
+                                ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (3, "nothing_to_accept"))
         code, out, _ = self.cli(["task", "start", "TASK-x", "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (2, "invalid_input"))
         code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--launcher", "bogus"], ctx=self.ctx())

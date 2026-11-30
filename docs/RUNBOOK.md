@@ -68,7 +68,7 @@ A session that cannot start blocks its task with the reason, and the run continu
 
 `session.log` is the session's full transcript, including the output of every command it ran and every file it read. The window shows that transcript, after redacting known token formats and stripping terminal control characters. Treat inboxes and the iTerm2 scrollback as sensitive.
 
-Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A task becomes `verified` only after a human merges the approved head into the target and regression passes on the merged SHA.
+Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A task becomes `verified` only after a human merges the approved head into the target and regression passes on the merged SHA. It also needs passing evidence for every acceptance check its approved requirements name: a worker's local check or an owner's recorded result (`task accept`, needed for every `human_review` check), on the approved head or the merged SHA. Otherwise it is blocked with `acceptance_incomplete`. Approving a plan revision that changes a task's requirements or acceptance checks blocks that task with `plan_revision_changed`, even if it was verified. Its dependents and staging stay held until it is verified again. Evidence recorded under the older revision is kept but no longer counts.
 
 Owner controls:
 
@@ -76,6 +76,7 @@ Owner controls:
 100xprism-factory task pause TASK-3 --repo .
 100xprism-factory task resume TASK-3 --repo .
 100xprism-factory task retry TASK-3 --repo . --owner <you>        # a blocked task (fix budget exhausted, failed regression)
+100xprism-factory task accept TASK-3 --check <id> --repo . --owner <you> [--fail] [--url …]   # record an acceptance result
 100xprism-factory task cancel TASK-3 --repo . --reason "…" [--successor TASK-9]
 ```
 

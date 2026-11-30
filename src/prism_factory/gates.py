@@ -10,6 +10,12 @@ tasks unlock dependents.
 
 States: queued → running → reviewing ⇄ waiting_ci → awaiting_human_merge →
 merged_waiting_regression → verified, plus blocked, paused, cancelled.
+
+A task becomes ``verified`` only when every acceptance check its approved
+requirements name has passing evidence: a worker's local check or an owner's
+recorded acceptance (``record_acceptance``, e.g. for ``human_review`` checks),
+on the approved head or the merged SHA, recorded under a plan revision whose
+contract for the task equals the approved one (``plan.contract_floor``).
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ from pathlib import Path
 from . import worktrees
 from .errors import Conflict, NotFound
 from .github import marker
-from .plan import load_revision
+from .plan import contract_floor, load_revision, task_acceptance_checks
 from .store import Store, begin_action, finish_action, utcnow
 
 ACTIVE_GATES = ("reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression")
@@ -129,6 +135,55 @@ class Gates:
         if sha:
             conn.execute("UPDATE evidence SET result = 'stale' WHERE task_pk = ? AND kind = ? AND sha = ?"
                          " AND result != 'stale'", (task["id"], kind, sha))
+
+    # ------------------------------------------------------------ acceptance
+
+    def acceptance(self, task) -> dict:
+        """Which of the task's approved acceptance checks have current passing evidence."""
+        doc = self.doc(task)
+        catalog = task_acceptance_checks(doc, task["task_id"])
+        floor = contract_floor(self.store, self.repo, task["epic_id"], task["task_id"], int(task["approved_revision"]))
+        shas = [s for s in (task["approved_head_sha"], task["merge_sha"]) if s]
+        passed, missing = [], []
+        for check in catalog:
+            row = None
+            if shas:
+                row = self.store.conn.execute(
+                    "SELECT result FROM evidence WHERE task_pk = ? AND check_id = ? AND kind IN ('local_check', 'acceptance')"
+                    " AND revision >= ? AND sha IN (%s) ORDER BY id DESC LIMIT 1" % ",".join("?" * len(shas)),  # nosec B608
+                    (task["id"], check["id"], floor, *shas)).fetchone()
+            (passed if row is not None and row["result"] == "pass" else missing).append(check["id"])
+        return {"required": [c["id"] for c in catalog], "passed": passed, "missing": missing, "floor": floor}
+
+    def record_acceptance(self, task_id: str, check_id: str, *, owner: str, result: str = "pass",
+                          sha: str | None = None, url: str | None = None, note: str | None = None) -> dict:
+        """Record an owner's acceptance result for one approved check (e.g. a ``human_review``)."""
+        self.lock.require()
+        if result not in ("pass", "fail"):
+            raise Conflict("invalid_result", "Acceptance result must be pass or fail.")
+        task = self.task(task_id)
+        if task["state"] == "cancelled":
+            raise Conflict("task_cancelled", f"{task_id} is cancelled.")
+        catalog = {c["id"]: c for c in task_acceptance_checks(self.doc(task), task_id)}
+        if check_id not in catalog:
+            raise Conflict("unknown_acceptance_check", f"{check_id!r} is not an approved acceptance check for "
+                           f"{task_id} (expected one of: {', '.join(sorted(catalog)) or 'none'}).",
+                           checks=sorted(catalog))
+        current = [s for s in (task["merge_sha"], task["approved_head_sha"], task["pr_head_sha"]) if s]
+        sha = sha or (current[0] if current else None)
+        if not sha:
+            raise Conflict("nothing_to_accept", f"{task_id} has no published head to accept yet.")
+        if sha not in current:
+            raise Conflict("sha_not_current", f"{sha[:12]} is not {task_id}'s merged SHA or current head.")
+        with self.store.transaction() as conn:
+            self._evidence(conn, task, kind="acceptance", check_id=check_id, result=result, sha=sha,
+                           sha_kind="merged" if sha == task["merge_sha"] else "head", source=f"owner:{owner}", url=url,
+                           detail={"check_kind": catalog[check_id]["kind"], "note": note})
+            Store.append_event(conn, "task.acceptance_recorded", repo_id=self.repo_id, entity_type="task",
+                               entity_id=task_id, payload={"check_id": check_id, "result": result, "sha": sha,
+                                                           "owner": owner, "revision": task["approved_revision"]})
+        return {"task_id": task_id, "state": task["state"], "check_id": check_id, "result": result, "sha": sha,
+                "acceptance": self.acceptance(self.task(task_id))}
 
     # ------------------------------------------------------------ publish
 
@@ -463,6 +518,16 @@ class Gates:
             return self.block(task, "regression_failed", decision=", ".join(r.name for r in failed),
                               action=f"Fix forward or revert; re-run regression on {merge_sha[:12]} and authorize "
                                      "a retry. Dependents and release stay held.")
+        acceptance = self.acceptance(task)
+        if acceptance["missing"]:
+            # Every approved acceptance check must pass; regression alone never verifies a task.
+            out = self.block(task, "acceptance_incomplete",
+                             decision="No passing evidence under the approved contract for: "
+                                      + ", ".join(acceptance["missing"]),
+                             action=f"Record each result (`task accept {task['task_id']} --check <id>`), then "
+                                    f"authorize a retry (`task retry {task['task_id']}`). Dependents and release "
+                                    "stay held.")
+            return {**out, "acceptance": acceptance}
         attempt = self.current_attempt(task)
         if attempt is not None and attempt["status"] == "active":
             self.runner.end_attempt(attempt["id"], status="succeeded", outcome="verified")

@@ -282,6 +282,17 @@ def _task_retry(ctx: Context, args) -> dict:
         return envelope(ctx, "ok", "retry_authorized", repo=c.repo.canonical, **out)
 
 
+@command("task.accept", capability=WORKER_LAUNCH)
+def _task_accept(ctx: Context, args) -> dict:
+    with _open_controller(ctx, args) as c:
+        import getpass
+
+        out = c.gates.record_acceptance(args.task_id, args.check, owner=args.owner or getpass.getuser(),
+                                        result="fail" if args.fail else "pass", sha=args.sha, url=args.url,
+                                        note=args.note)
+        return envelope(ctx, "ok", "acceptance_recorded", repo=c.repo.canonical, **out)
+
+
 @command("run", capability=WORKER_LAUNCH)
 def _run(ctx: Context, args) -> dict:
     """Drive an approved epic: reconcile, advance, and schedule until done."""
@@ -568,7 +579,8 @@ def build_parser() -> argparse.ArgumentParser:
                            ("pause", "Pause a task after its sessions exit"),
                            ("resume", "Resume a paused task after reconciling GitHub"),
                            ("cancel", "Cancel a task (terminal)"),
-                           ("retry", "Owner-authorize a retry of a blocked task")):
+                           ("retry", "Owner-authorize a retry of a blocked task"),
+                           ("accept", "Record an owner's result for one approved acceptance check")):
         p = task.add_parser(name, help=helptext)
         p.add_argument("task_id", type=_task_id)
         p.add_argument("--repo", default=".")
@@ -582,6 +594,12 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--successor", type=_task_id, default=None)
         if name == "retry":
             p.set_defaults(owner_required=True)
+        if name == "accept":
+            p.add_argument("--check", required=True, help="Approved acceptance check ID")
+            p.add_argument("--fail", action="store_true", help="Record a failing result")
+            p.add_argument("--sha", default=None, help="Merged SHA or current head (default: the newest)")
+            p.add_argument("--url", default=None, help="Link to the evidence")
+            p.add_argument("--note", default=None)
         p.set_defaults(handler="task.start" if name == "run" else f"task.{name}")
 
     p = sub.add_parser("status", help="Print the dashboard snapshot for an epic")

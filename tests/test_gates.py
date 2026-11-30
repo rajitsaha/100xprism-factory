@@ -82,8 +82,15 @@ class GatesTestCase(RunnerTestCase):
         self.assertEqual(out["state"], "awaiting_human_merge", out)
         return self.state(task_id)
 
-    def merge_and_regress(self, task_id=None, result="success"):
+    def accept_human(self, task_id=None, check="checkout-a11y"):
+        """The owner records the plan's human_review acceptance check on the approved head."""
+        return self.gates.record_acceptance(task_id or self.T1, check, owner="checkout-team",
+                                            url="https://example.invalid/review")
+
+    def merge_and_regress(self, task_id=None, result="success", accept=True):
         task = self.state(task_id)
+        if accept:
+            self.accept_human(task_id)
         sha = self.gh.merge(task["pr_number"])
         out = self.gates.advance(task_id or self.T1)
         self.assertEqual(out["state"], "merged_waiting_regression", out)
@@ -152,6 +159,73 @@ class HappyPathTests(GatesTestCase):
         tip = git(other, "rev-parse", "HEAD")
         attempt = self.runner.start_attempt(self.T1)
         self.assertEqual(attempt["base_sha"], tip)
+
+
+class AcceptanceCatalogTests(GatesTestCase):
+    """acceptance-catalog-enforced: a task with any acceptance check lacking passing evidence cannot become verified."""
+
+    def assert_held(self, out, missing):
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "acceptance_incomplete"), out)
+        self.assertEqual(out["acceptance"]["missing"], missing)
+        self.assertEqual(self.state()["state"], "blocked")
+        self.assertIn(", ".join(missing), self.state()["blocked_decision"])
+        with self.assertRaises(Conflict):
+            self.runner.start_attempt(self.T3)  # dependents stay held
+
+    def test_unrecorded_human_review_check_blocks_verification(self):
+        self.to_awaiting_merge()
+        out, sha = self.merge_and_regress(accept=False)
+        self.assert_held(out, ["checkout-a11y"])
+        moves = [json.loads(r[0])["to"] for r in self.store.conn.execute(
+            "SELECT payload FROM events WHERE type = 'task.state' AND entity_id = ?", (self.T1,))]
+        self.assertIn("merged_waiting_regression", moves)
+        self.assertNotIn("verified", moves, "never reported verified, not even briefly")
+        # The owner records the human review on the merged SHA, then authorizes a retry.
+        rec = self.gates.record_acceptance(self.T1, "checkout-a11y", owner="checkout-team", url="https://x.invalid/r")
+        self.assertEqual((rec["sha"], rec["acceptance"]["missing"]), (sha, []))
+        out = self.gates.authorize_retry(self.T1, owner="checkout-team")
+        self.assertEqual(out["state"], "verified")
+        ev = self.store.conn.execute("SELECT sha_kind, source, revision FROM evidence WHERE kind = 'acceptance'").fetchone()
+        self.assertEqual(tuple(ev), ("merged", "owner:checkout-team", 1))
+
+    def test_worker_that_skips_a_test_check_cannot_verify(self):
+        self.mode = "success-partialcheck"  # reports checkout-e2e only
+        self.to_awaiting_merge()
+        out, _ = self.merge_and_regress()
+        self.assert_held(out, ["checkout-accessibility"])
+
+    def test_a_later_failing_result_overrides_an_earlier_pass(self):
+        self.to_awaiting_merge()
+        self.accept_human()
+        self.gates.record_acceptance(self.T1, "checkout-a11y", owner="checkout-team", result="fail")
+        out, _ = self.merge_and_regress(accept=False)
+        self.assert_held(out, ["checkout-a11y"])
+
+    def test_evidence_for_another_sha_does_not_count(self):
+        task = self.to_awaiting_merge()
+        self.accept_human()
+        with self.store.transaction() as conn:  # pretend the passing results were for some other commit
+            conn.execute("UPDATE evidence SET sha = ? WHERE task_pk = ? AND kind IN ('local_check', 'acceptance')",
+                         ("d" * 40, task["id"]))
+        out, _ = self.merge_and_regress(accept=False)
+        self.assert_held(out, ["checkout-a11y", "checkout-accessibility", "checkout-e2e"])
+
+    def test_record_acceptance_validation(self):
+        with self.assertRaises(Conflict) as caught:
+            self.gates.record_acceptance(self.T1, "checkout-a11y", owner="o")
+        self.assertEqual(caught.exception.code, "nothing_to_accept")
+        self.to_pr()
+        cases = {"unknown_acceptance_check": dict(check_id="not-in-plan"),
+                 "sha_not_current": dict(check_id="checkout-a11y", sha="e" * 40),
+                 "invalid_result": dict(check_id="checkout-a11y", result="maybe")}
+        for code, kwargs in cases.items():
+            with self.subTest(code=code):
+                with self.assertRaises(Conflict) as caught:
+                    self.gates.record_acceptance(self.T1, owner="o", **kwargs)
+                self.assertEqual(caught.exception.code, code)
+        status = self.gates.acceptance(self.gates.task(self.T1))
+        self.assertEqual(status["required"], ["checkout-a11y", "checkout-accessibility", "checkout-e2e"])
+        self.assertEqual(status["missing"], status["required"], "nothing is approved before review and CI pass")
 
 
 class CiRepairTests(GatesTestCase):
@@ -443,6 +517,7 @@ class OwnerControlTests(GatesTestCase):
 
     def test_resume_after_human_merge_during_pause_uses_observed_sha(self):
         task = self.to_awaiting_merge()
+        self.accept_human()
         self.assert_paused_after_exit()
         sha = self.gh.merge(task["pr_number"])
         out = self.gates.resume(self.T1)
