@@ -23,6 +23,7 @@ DEFAULT_POLICY = {
     "fix_budget": 2,            # automatic fix attempts per task before `blocked`
     "required_checks": [],      # CI check names required on the merge candidate (empty: every reported check)
     "regression_checks": [],    # CI check names required on the merged SHA (empty: every reported check)
+    "check_app": None,          # GitHub App slug whose check runs count (None: any app)
     "merge": "human",           # Factory never merges; a human does
 }
 _BRANCH = re.compile(r"^(?!/)(?!.*//)(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/-]+(?<![/.])$")
@@ -224,6 +225,12 @@ def normalize_policy(value: Any, errors: _Errors) -> dict:
     for key in ("required_checks", "regression_checks"):
         if key in value:
             policy[key] = _str_list(value, key, errors, "policy.")
+    if "check_app" in value:
+        app = value["check_app"]
+        if app is not None and not (isinstance(app, str) and app.strip()):
+            errors.add("policy.check_app", "invalid_type", "policy.check_app must be an app slug or null.")
+        else:
+            policy["check_app"] = app
     if value.get("merge", "human") != "human":
         errors.add("policy.merge", "unsupported", "Only human merges are supported.")
     return policy

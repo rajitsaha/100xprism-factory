@@ -174,7 +174,7 @@ class Runner:
             if wt is None:
                 raise Conflict("no_worktree_to_reuse", f"{task_id} has no active worktree to reuse.")
             wt = dict(wt)
-            base = wt["base_sha"]
+            base = base_sha or wt["head_sha"] or wt["base_sha"]  # continue from the last accepted head
         else:
             base = base_sha or self._base_sha(doc["target_branch"])
             wt = worktrees.create_worktree(self.store, repo=self.repo, repo_id=self.repo_id, task_pk=task["id"],
@@ -211,7 +211,8 @@ class Runner:
 
     # ----------------------------------------------------------- launch
 
-    def _brief(self, role: str, task, attempt, wt, inv_id: str, inbox: Path, review_sha: str | None) -> tuple[str, dict]:
+    def _brief(self, role: str, task, attempt, wt, inv_id: str, inbox: Path, review_sha: str | None,
+               notes: str | None = None) -> tuple[str, dict]:
         doc = load_revision(self.store, self.repo, task["epic_id"], int(attempt["plan_revision"]))
         spec = next(t for t in doc["tasks"] if t["id"] == task["task_id"])
         reqs = [r for r in doc["requirements"] if r["id"] in spec["requirement_ids"]]
@@ -241,24 +242,30 @@ class Runner:
                       "`summary`, `checks` ([{id, result}]), `blockers` ([]), `next_action`, and `usage` if known. "
                       "Then stop."]
         else:
-            diff = worktrees.git(self.root, "diff", f"{attempt['base_sha']}..{review_sha}").stdout
-            lines += ["", f"## Review the exact diff `{attempt['base_sha'][:12]}..{review_sha[:12]}`",
+            # Always the whole change since the task's original target base, so a
+            # fix attempt's reviewer also sees earlier and outside-pushed commits.
+            review_base = wt["base_sha"]
+            diff = worktrees.git(self.root, "diff", f"{review_base}..{review_sha}").stdout
+            lines += ["", f"## Review the exact diff `{review_base[:12]}..{review_sha[:12]}`",
                       "You are an independent reviewer. The worktree is read-only to you.", "",
                       "```diff", redact_text(diff)[:200_000], "```", "",
                       "## Hand off",
                       f"Publish one handoff JSON to `{inbox}` with `result` approve|changes_requested, "
                       f"`sha` `{review_sha}`, `findings` ([{{severity, file, message}}]), `summary`, and "
                       f"`next_action`. Use the same command:", "", "```bash", handoff_cmd, "```"]
+        if notes:
+            lines += ["", "## Why this attempt exists", redact_text(notes)]
         context = {"role": role, "task_id": task["task_id"], "epic_id": task["epic_id"],
                    "plan_revision": attempt["plan_revision"], "requirements": [r["id"] for r in reqs],
                    "checks": sorted({c for r in reqs for c in r["acceptance_check_ids"]}),
                    "tools": WORKER_TOOLS if role == "worker" else REVIEWER_TOOLS,
                    "base_sha": attempt["base_sha"], "review_sha": review_sha,
+                   "review_base": wt["base_sha"] if role == "reviewer" else None,
                    "factory_version": prism_factory.__version__, "brief_chars": sum(len(l) for l in lines)}
         return "\n".join(lines) + "\n", context
 
     def launch(self, attempt_id: int, role: str = "worker", *, model: str | None = None,
-               review_sha: str | None = None) -> dict:
+               review_sha: str | None = None, notes: str | None = None) -> dict:
         self.lock.require()
         if role not in ("worker", "reviewer"):
             raise InvalidInput("invalid_role", f"Unknown role {role!r}.")
@@ -278,7 +285,8 @@ class Runner:
         inv_id = f"INV-{secrets.token_hex(6)}"
         inbox = worktrees.inboxes_root(self.repo) / task["task_id"] / f"attempt-{attempt['number']}" / role / inv_id
         inbox.mkdir(parents=True, mode=0o700)
-        brief, context = self._brief(role, task, attempt, wt, inv_id, inbox, review_sha)
+        brief, context = self._brief(role, task, attempt, wt, inv_id, inbox, review_sha, notes)
+        context["notes"] = bool(notes)
         brief_path = inbox / "brief.md"
         brief_path.write_text(brief, encoding="utf-8")
         sandbox = self.sandbox or default_sandbox()

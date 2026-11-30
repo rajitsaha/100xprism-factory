@@ -69,7 +69,7 @@ if role == "worker":
         git("add", "status.txt")
         git("commit", "-qm", "feat: expose checkout status")
     doc.update(result="failed" if "fail" in mode else "success", sha=git("rev-parse", "HEAD"),
-               checks=[{"id": "checkout-e2e", "result": "pass"}], next_action="review")
+               checks=[{"id": "checkout-e2e", "result": "fail" if "badcheck" in mode else "pass"}], next_action="review")
 else:
     doc.update(result="changes_requested" if "reject" in mode else "approve",
                sha=os.environ.get("FAKE_REVIEW_SHA") or git("rev-parse", "HEAD"),
