@@ -332,8 +332,8 @@ class Gates:
             with self.store.transaction() as conn:
                 for run in failed:
                     cur = conn.execute(
-                        "INSERT OR IGNORE INTO ci_failures (task_pk, check_name, sha, run_id, kind, action, created_at)"
-                        " VALUES (?, ?, ?, ?, 'candidate', 'seen', ?)",
+                        "INSERT INTO ci_failures (task_pk, check_name, sha, run_id, kind, action, created_at)"
+                        " VALUES (?, ?, ?, ?, 'candidate', 'seen', ?) ON CONFLICT DO NOTHING",
                         (task["id"], run.name, candidate, run.run_id or run.url or "-", self.clock()))
                     if cur.rowcount:
                         new.append(run)

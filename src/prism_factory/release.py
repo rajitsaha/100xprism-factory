@@ -488,8 +488,9 @@ class ReleaseController:
 
 def release_summary(store: Store, epic_pk: int) -> dict | None:
     """Latest release (for the dashboard's Staging/Release phases)."""
-    row = store.conn.execute("SELECT * FROM releases WHERE epic_pk = ? AND json_extract(evidence, '$.kind') !="
-                             " 'baseline' ORDER BY id DESC LIMIT 1", (epic_pk,)).fetchone()
+    row = next((r for r in store.conn.execute("SELECT * FROM releases WHERE epic_pk = ? ORDER BY id DESC",
+                                              (epic_pk,)).fetchall()
+                if json.loads(r["evidence"]).get("kind") != "baseline"), None)
     if row is None:
         return None
     ev = json.loads(row["evidence"])

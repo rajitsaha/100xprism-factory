@@ -43,8 +43,12 @@ class Migration:
     sql: str
 
 
-def bundled_migrations() -> list[Migration]:
-    root = resources.files(MIGRATION_PACKAGE).joinpath(MIGRATION_DIR)
+def _backend(conn) -> str:
+    return getattr(conn, "backend", "sqlite")
+
+
+def bundled_migrations(backend: str = "sqlite") -> list[Migration]:
+    root = resources.files(MIGRATION_PACKAGE).joinpath(f"migrations/{backend}")
     found: list[Migration] = []
     try:
         entries = list(root.iterdir())
@@ -58,7 +62,7 @@ def bundled_migrations() -> list[Migration]:
     if not found or found[0].version != 1:
         raise Conflict(
             "migration_missing",
-            "The Factory package is missing its bundled SQLite migrations. Reinstall 100xprism-factory.",
+            f"The Factory package is missing its bundled {backend} migrations. Reinstall 100xprism-factory.",
         )
     for expected, migration in enumerate(found, start=1):
         if migration.version != expected:
@@ -70,7 +74,11 @@ def latest_version(migrations: list[Migration] | None = None) -> int:
     return (migrations or bundled_migrations())[-1].version
 
 
-def connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+def connect(path, *, read_only: bool = False):
+    from . import pg
+
+    if pg.is_url(path):
+        return pg.PgConnection(str(path))
     if read_only:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None, timeout=30)
     else:
@@ -81,17 +89,25 @@ def connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     return conn
 
 
-def current_version(conn: sqlite3.Connection) -> int:
-    row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone()
+def table_names(conn) -> set[str]:
+    if _backend(conn) == "postgres":
+        sql = "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
+    else:
+        sql = "SELECT name FROM sqlite_master WHERE type='table'"
+    return {r[0] for r in conn.execute(sql).fetchall()}
+
+
+def current_version(conn) -> int:
+    row = "schema_migrations" in table_names(conn) or None
     if row is None:
         return 0
     value = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
     return int(value or 0)
 
 
-def migrate(conn: sqlite3.Connection, migrations: list[Migration] | None = None) -> list[int]:
+def migrate(conn, migrations: list[Migration] | None = None) -> list[int]:
     """Apply pending migrations, each in its own transaction. Returns applied versions."""
-    migrations = migrations or bundled_migrations()
+    migrations = migrations or bundled_migrations(_backend(conn))
     applied: list[int] = []
     conn.execute("BEGIN IMMEDIATE")  # serialize concurrent migrators
     try:
@@ -114,8 +130,11 @@ def migrate(conn: sqlite3.Connection, migrations: list[Migration] | None = None)
             if current_version(conn) >= migration.version:  # another process won the race
                 conn.execute("COMMIT")
                 continue
-            for statement in split_sql(migration.sql):
-                conn.execute(statement)
+            if _backend(conn) == "postgres":
+                conn.executescript(migration.sql)  # function bodies need the script as a whole
+            else:
+                for statement in split_sql(migration.sql):
+                    conn.execute(statement)
             conn.execute(
                 "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 (migration.version, migration.name, utcnow()),
@@ -151,12 +170,12 @@ def split_sql(script: str) -> list[str]:
     return statements
 
 
-def verify_schema(conn: sqlite3.Connection) -> None:
-    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+def verify_schema(conn) -> None:
+    names = table_names(conn)
     missing = [t for t in REQUIRED_TABLES if t not in names]
     if missing:
         raise Conflict("schema_incompatible", f"Database is missing tables: {', '.join(missing)}.", missing=missing)
-    expected = latest_version()
+    expected = latest_version(bundled_migrations(_backend(conn)))
     version = current_version(conn)
     if version != expected:
         raise Conflict(
@@ -305,8 +324,10 @@ class ControllerLock:
 class Store:
     """Repo-scoped access to an already provisioned database."""
 
-    def __init__(self, path: Path):
-        self.path = Path(path)
+    def __init__(self, path):
+        from . import pg
+
+        self.path = path if pg.is_url(path) else Path(path)
         self.conn = connect(self.path)
 
     def close(self) -> None:

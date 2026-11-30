@@ -283,7 +283,9 @@ def _asset(name: str) -> bytes:
 
 class DashboardServer:
     def __init__(self, database: Path, *, repo: str, epic_id: str, port: int = 0, token: str | None = None):
-        self.database = Path(database)
+        from . import pg
+
+        self.database = database if pg.is_url(database) else Path(database)
         self.repo = repo
         self.epic_id = epic_id
         self.token = token or secrets.token_urlsafe(32)
