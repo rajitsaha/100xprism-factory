@@ -612,5 +612,55 @@ class CiBindingTests(GatesTestCase):
         self.assertEqual(brief.count("+card status"), 2, "both the original and the fix commits are reviewed")
 
 
+class CiBindingHardeningTests(GatesTestCase):
+    def test_empty_candidate_in_between_does_not_reopen_old_runs(self):
+        from unittest import mock
+
+        task = self.to_awaiting_merge()
+        with mock.patch.object(self.gh, "candidate_checks", return_value=(None, [])):
+            self.gates.evaluate(self.T1)
+        self.assertIsNotNone(self.state()["candidate_since"])
+        new_cand = self.gh.move_base(task["pr_number"])
+        self.gates.evaluate(self.T1)
+        self.assertIsNotNone(self.state()["candidate_since"], "only a head change clears candidate_since")
+        # A run that started before the base moved never counts for the new candidate.
+        self.gh.set_checks(new_cand, test="success", started_at="2000-01-01T00:00:00Z")
+        self.assertEqual(self.gates.evaluate(self.T1)["state"], "waiting_ci")
+
+    def test_timestamps_compare_as_instants(self):
+        from prism_factory.github import CheckRun
+
+        task = self.to_pr()
+        cand = self.gh.candidate(task["pr_number"])
+        self.store.conn.execute("UPDATE tasks SET candidate_since = '2026-11-30T11:03:00+01:00' WHERE id = ?",
+                                (task["id"],))
+        later = [CheckRun("test", "completed", "success", "h", "u", "1", "2026-11-30T10:04:00Z", "github-actions")]
+        self.assertEqual(self.gates._ci(self.gates.task(self.T1), cand, later, ["test"])["status"], "pass")
+        bogus = [CheckRun("test", "completed", "success", "h", "u", "2", "not-a-time", "github-actions")]
+        self.assertEqual(self.gates._ci(self.gates.task(self.T1), cand, bogus, ["test"])["status"], "pending")
+
+    def test_regression_failure_wins_in_any_order(self):
+        from prism_factory.github import CheckRun
+
+        task = self.to_awaiting_merge()
+        sha = self.gh.merge(task["pr_number"])
+        self.gates.advance(self.T1)
+        self.gh.checks[sha] = [
+            CheckRun("test", "completed", "success", sha, "u2", "2", "2026-11-30T10:05:00Z", "github-actions"),
+            CheckRun("test", "completed", "failure", sha, "u1", "1", "2026-11-30T10:00:00Z", "github-actions")]
+        self.assertEqual(self.gates.advance(self.T1)["reason"], "regression_failed")
+
+    def test_regression_pending_run_waits(self):
+        from prism_factory.github import CheckRun
+
+        task = self.to_awaiting_merge()
+        sha = self.gh.merge(task["pr_number"])
+        self.gates.advance(self.T1)
+        self.gh.checks[sha] = [
+            CheckRun("test", "completed", "success", sha, "u2", "2", "2026-11-30T10:05:00Z", "github-actions"),
+            CheckRun("test", "in_progress", None, sha, "u3", "3", "2026-11-30T10:06:00Z", "github-actions")]
+        self.assertEqual(self.gates.advance(self.T1)["state"], "merged_waiting_regression")
+
+
 if __name__ == "__main__":
     unittest.main()

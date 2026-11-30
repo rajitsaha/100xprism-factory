@@ -30,6 +30,28 @@ TERMINAL = ("verified", "cancelled")
 PASSING = ("success", "neutral")
 
 
+def _ts(value: str | None):
+    """Parse an ISO-8601 timestamp into an aware datetime (None if missing/invalid)."""
+    import datetime as _dt
+
+    if not value:
+        return None
+    try:
+        parsed = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=_dt.timezone.utc)
+
+
+def _group_status(group) -> str:
+    """fail if any completed run failed; pending if none or any incomplete; else pass."""
+    if any(r.status == "completed" and r.conclusion not in PASSING for r in group):
+        return "fail"
+    if not group or any(r.status != "completed" for r in group):
+        return "pending"
+    return "pass"
+
+
 class Gates:
     def __init__(self, store: Store, gh, runner, *, repo: str, root: Path, lock):
         self.store = store
@@ -246,8 +268,11 @@ class Gates:
             with self.store.transaction() as conn:
                 self._stale(conn, task, kind="ci", sha=task["candidate_sha"])
                 # Same head, new candidate (the base moved): only runs that start
-                # after Factory saw the new candidate are evidence for it.
-                since = self.clock() if task["candidate_sha"] else None
+                # after Factory saw the new candidate are evidence for it. Only the
+                # very first candidate observed for a head accepts earlier runs; a
+                # head change is the only thing that clears ``candidate_since``.
+                first = task["candidate_sha"] is None and task["candidate_since"] is None
+                since = None if first else self.clock()
                 conn.execute("UPDATE tasks SET candidate_sha = ?, candidate_since = ?, approved_head_sha = NULL"
                              " WHERE id = ?", (candidate, since, task["id"]))
                 if task["candidate_sha"]:
@@ -280,12 +305,13 @@ class Gates:
         return {"task_id": task_id, "state": "awaiting_human_merge", "head": pr.head_sha, "candidate": candidate}
 
     def _ci(self, task, candidate: str | None, runs, required: list[str], *, app: str | None = None) -> dict:
-        since = task["candidate_since"] if "candidate_since" in task.keys() else None
+        since = _ts(task["candidate_since"]) if "candidate_since" in task.keys() else None
         by_name: dict[str, list] = {}
         for run in runs:
             if app and run.app != app:
                 continue  # only the pinned producer counts
-            if since and (not run.started_at or run.started_at < since):
+            started = _ts(run.started_at)
+            if since and (started is None or started < since):
                 continue  # ran against an earlier candidate
             by_name.setdefault(run.name, []).append(run)
         names = required or sorted(by_name)
@@ -294,13 +320,13 @@ class Gates:
         failed, pending, passed = [], [], {}
         for name in names:
             group = by_name.get(name, [])
-            bad = [r for r in group if r.status == "completed" and r.conclusion not in PASSING]
-            if bad:
-                failed.extend(bad)  # any failed run of a required check fails the gate
-            elif not group or any(r.status != "completed" for r in group):
+            status = _group_status(group)
+            if status == "fail":  # any failed run of a required check fails the gate
+                failed.extend(r for r in group if r.status == "completed" and r.conclusion not in PASSING)
+            elif status == "pending":
                 pending.append(name)
             else:
-                passed[name] = max(group, key=lambda r: r.started_at or "")
+                passed[name] = max(group, key=lambda r: _ts(r.started_at) or _ts("1970-01-01T00:00:00Z"))
         if failed:
             new = []
             with self.store.transaction() as conn:
@@ -374,23 +400,24 @@ class Gates:
         policy = self.policy(task)
         required = policy["regression_checks"]
         app = policy.get("check_app")
-        runs = {}
+        groups: dict[str, list] = {}
         for r in self.gh.check_runs(merge_sha):
-            if app and r.app != app:
-                continue
-            prior = runs.get(r.name)
-            failed_prior = prior is not None and prior.status == "completed" and prior.conclusion not in PASSING
-            if prior is None or (not failed_prior and (r.started_at or "") >= (prior.started_at or "")):
-                runs[r.name] = r  # a failed regression run is never masked by another run
-        names = required or sorted(runs)
-        if not names or any(n not in runs or runs[n].status != "completed" for n in names):
+            if not app or r.app == app:
+                groups.setdefault(r.name, []).append(r)
+        names = required or sorted(groups)
+        statuses = {n: _group_status(groups.get(n, [])) for n in names}
+        failed_names = [n for n in names if statuses[n] == "fail"]
+        if not names or (not failed_names and any(s == "pending" for s in statuses.values())):
             return {"task_id": task["task_id"], "state": "merged_waiting_regression", "merge_sha": merge_sha}
-        failed = [runs[n] for n in names if runs[n].conclusion not in PASSING]
+        failed = [r for n in failed_names for r in groups[n]
+                  if r.status == "completed" and r.conclusion not in PASSING]
         with self.store.transaction() as conn:
             for n in names:
-                run = runs[n]
+                if statuses[n] == "pending":
+                    continue
+                run = (next(r for r in groups[n] if r in failed) if n in failed_names else groups[n][-1])
                 self._evidence(conn, task, kind="regression", check_id=n,
-                               result="fail" if run in failed else "pass", sha=merge_sha, sha_kind="merged",
+                               result="fail" if n in failed_names else "pass", sha=merge_sha, sha_kind="merged",
                                source="github_checks", url=run.url)
         if failed:
             return self.block(task, "regression_failed", decision=", ".join(r.name for r in failed),
