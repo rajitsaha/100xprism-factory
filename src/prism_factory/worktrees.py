@@ -131,9 +131,14 @@ def make_review_checkout(main_root: Path, path: Path, sha: str) -> Path:
     drivers, or info files a worker could have rigged to change what the
     reviewer sees.
     """
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha or ""):
+        raise Conflict("invalid_sha", f"Refusing to check out {sha!r}: not a full object ID.")
     git(path.parent, "clone", "--quiet", "--shared", "--no-checkout", str(main_root), str(path))
     git(path, "remote", "remove", "origin")
-    git(path, "checkout", "--quiet", "--detach", sha)
+    # The checkout materializes worker-authored files (and .gitattributes that
+    # could name filter drivers from the operator's Git config), so it runs in
+    # the sandbox, not with controller authority.
+    clone_git(path, "checkout", "--quiet", "--detach", sha, main_root=main_root, writable=True)
     return path
 
 
