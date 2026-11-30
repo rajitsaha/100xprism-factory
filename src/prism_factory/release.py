@@ -350,8 +350,9 @@ class ReleaseController:
         pinned = sha if baseline else self.pin(epic_id, sha)
         prior = self.provider.current_digest(policy.target)
         eligible = self.store.conn.execute(
-            "SELECT artifact_digest FROM releases WHERE target = ? AND status = 'verified' AND artifact_digest = ?"
-            " ORDER BY id DESC LIMIT 1", (policy.target, prior)).fetchone() if prior else None
+            "SELECT r.artifact_digest FROM releases r JOIN epics e ON e.id = r.epic_pk WHERE e.repo_id = ?"
+            " AND r.target = ? AND r.status = 'verified' AND r.artifact_digest = ? ORDER BY r.id DESC LIMIT 1",
+            (self.repo_id, policy.target, prior)).fetchone() if prior else None  # only this repo's releases
         if not baseline and eligible is None:
             raise Conflict("no_eligible_baseline", f"{policy.target} is not running a verified artifact; establish an"
                            " eligible baseline (`release baseline`) before staging so recovery has a target.",

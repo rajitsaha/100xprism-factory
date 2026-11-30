@@ -233,6 +233,23 @@ class StageTests(ReleaseTestCase):
         with self.assertRaises(NotFound):
             ReleaseController(self.store, self.provider, repo="github.com/x/y", lock=self.lock)
 
+    def test_baseline_from_another_repo_is_not_eligible(self):
+        other = "github.com/example/other"
+        save_draft(self.store, repo=other, origin_url="https://github.com/example/other.git", document=sample(),
+                   confirm_repo=other)
+        other_lock = ControllerLock(other).acquire()
+        try:
+            ctl = ReleaseController(self.store, self.provider, repo=other, lock=other_lock, sleep=lambda s: None)
+            self.store.conn.execute("UPDATE epics SET status = 'approved', approved_revision = 1"
+                                    " WHERE repo_id = (SELECT id FROM repos WHERE canonical = ?)", (other,))
+            ctl.establish_baseline("EPIC-1", self.policy, sha="9" * 40)
+        finally:
+            other_lock.release()
+        # The staging target now runs the other repo's verified artifact; it is not our baseline.
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(caught.exception.code, "no_eligible_baseline")
+
     def test_pin_must_be_on_target_and_contain_every_merge(self):
         class Gh:
             def __init__(self, ok):
