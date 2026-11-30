@@ -1,0 +1,12 @@
+[run]
+source = prism_factory
+branch = true
+parallel = true
+
+[report]
+include = src/*
+show_missing = true
+skip_covered = true
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:
