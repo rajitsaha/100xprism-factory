@@ -29,6 +29,7 @@ class Context:
     source_root: Path | None = None
     state_dir: Path = field(default_factory=paths.state_root)
     lookup: Any = None  # tests may inject an intake Lookup
+    github: Any = None  # tests may inject a GitHub adapter
 
     @property
     def database_path(self) -> Path:

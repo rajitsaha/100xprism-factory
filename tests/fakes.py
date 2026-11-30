@@ -1,0 +1,141 @@
+"""In-memory fakes for GitHub used across controller tests."""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+from dataclasses import replace
+from pathlib import Path
+
+from prism_factory.github import MARKER_RE, CheckRun, GitHubTimeout, Issue, PullRequest
+
+
+def fake_sha(*parts: object) -> str:
+    return hashlib.sha1(":".join(map(str, parts)).encode()).hexdigest()
+
+
+class FakeGitHub:
+    """Enough of GitHub for plan approval, task PRs, checks, and merges."""
+
+    def __init__(self, repo: str = "github.com/example/checkout", viewer: str = "factory-bot"):
+        self.repo = repo
+        self.login = viewer
+        self.slug = repo.split("/", 1)[1]
+        self._numbers = itertools.count(1)
+        self.issues: dict[int, Issue] = {}
+        self.prs: dict[int, PullRequest] = {}
+        self.files: dict[tuple[str, str], str] = {}  # (ref, path) -> content
+        self.branches: dict[str, str] = {}  # branch -> sha
+        self.branch_files: dict[str, dict[str, str]] = {}
+        self.checks: dict[str, list[CheckRun]] = {}
+        self.reviews: dict[tuple[int, str], str] = {}
+        self.calls: list[tuple] = []
+        self.fail_next: dict[str, Exception] = {}
+        self.timeout_after_create: set[str] = set()
+
+    # helpers
+    def _maybe_fail(self, name: str) -> None:
+        self.calls.append((name,))
+        if name in self.fail_next:
+            raise self.fail_next.pop(name)
+
+    def _url(self, kind: str, number: int) -> str:
+        return f"https://github.com/{self.slug}/{kind}/{number}"
+
+    def viewer(self) -> str:
+        return self.login
+
+    # issues
+    def find_issue_by_marker(self, op_key: str) -> Issue | None:
+        self._maybe_fail("find_issue_by_marker")
+        for issue in self.issues.values():
+            if any(m == op_key for m in MARKER_RE.findall(issue.body)):
+                return issue
+        return None
+
+    def create_issue(self, title: str, body: str, labels=None) -> Issue:
+        self._maybe_fail("create_issue")
+        number = next(self._numbers)
+        issue = Issue(number, title, body, self._url("issues", number), author=self.login)
+        self.issues[number] = issue
+        if "create_issue" in self.timeout_after_create:
+            self.timeout_after_create.discard("create_issue")
+            raise GitHubTimeout("gh issue create timed out")
+        return issue
+
+    # pull requests
+    def get_pr(self, number: int) -> PullRequest:
+        self._maybe_fail("get_pr")
+        return self.prs[int(number)]
+
+    def find_pr_by_head(self, branch: str) -> PullRequest | None:
+        self._maybe_fail("find_pr_by_head")
+        for pr in self.prs.values():
+            if pr.head_ref == branch:
+                return pr
+        return None
+
+    def create_pr(self, *, base: str, head: str, title: str, body: str) -> PullRequest:
+        self._maybe_fail("create_pr")
+        number = next(self._numbers)
+        pr = PullRequest(number, "OPEN", base, head, self.branches.get(head, fake_sha(head)), None,
+                         self._url("pull", number), self.repo, author=self.login, extra={"title": title, "body": body})
+        self.prs[number] = pr
+        if "create_pr" in self.timeout_after_create:
+            self.timeout_after_create.discard("create_pr")
+            raise GitHubTimeout("gh pr create timed out")
+        return pr
+
+    def read_file(self, path: str, ref: str) -> str | None:
+        self._maybe_fail("read_file")
+        return self.files.get((ref, path))
+
+    def publish_file(self, *, root: Path, base: str, branch: str, path: str, content: str, message: str) -> str:
+        self._maybe_fail("publish_file")
+        sha = fake_sha(branch, path, content)
+        self.branches[branch] = sha
+        self.branch_files.setdefault(branch, {})[path] = content
+        return sha
+
+    def push_branch(self, *, root: Path, sha: str, branch: str) -> None:
+        self._maybe_fail("push_branch")
+        self.branches[branch] = sha
+        for pr in self.prs.values():
+            if pr.head_ref == branch and pr.state == "OPEN":
+                self.prs[pr.number] = replace(pr, head_sha=sha)
+
+    def check_runs(self, sha: str) -> list[CheckRun]:
+        self._maybe_fail("check_runs")
+        return list(self.checks.get(sha, []))
+
+    def latest_review(self, number: int, head_sha: str) -> str | None:
+        self._maybe_fail("latest_review")
+        return self.reviews.get((int(number), head_sha))
+
+    # test controls ("the human")
+    def merge(self, number: int, *, base: str | None = None, files: dict[str, str] | None = None,
+              merge_sha: str | None = None) -> str:
+        pr = self.prs[number]
+        sha = merge_sha or fake_sha("merge", number, pr.head_sha)
+        contents = dict(self.branch_files.get(pr.head_ref, {}))
+        contents.update(files or {})
+        for path, content in contents.items():
+            self.files[(sha, path)] = content
+        self.prs[number] = replace(pr, state="MERGED", merge_commit=sha, base=base or pr.base, merged_by="human")
+        return sha
+
+    def close(self, number: int) -> None:
+        self.prs[number] = replace(self.prs[number], state="CLOSED")
+
+    def set_checks(self, sha: str, **results: str) -> None:
+        runs = []
+        for name, result in results.items():
+            if result in ("queued", "in_progress"):
+                runs.append(CheckRun(name, result, None, sha, f"https://ci.example/{name}/{sha[:7]}"))
+            else:
+                runs.append(CheckRun(name, "completed", result, sha, f"https://ci.example/{name}/{sha[:7]}",
+                                     run_id=fake_sha(name, sha, result)[:8]))
+        self.checks[sha] = runs
+
+    def set_review(self, number: int, head_sha: str, state: str) -> None:
+        self.reviews[(number, head_sha)] = state
