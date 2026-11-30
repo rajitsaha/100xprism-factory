@@ -662,5 +662,23 @@ class CiBindingHardeningTests(GatesTestCase):
         self.assertEqual(self.gates.advance(self.T1)["state"], "merged_waiting_regression")
 
 
+class MergeConflictTests(GatesTestCase):
+    def test_conflicting_pr_gets_one_fix_with_the_target_tip(self):
+        task = self.to_pr()
+        number = task["pr_number"]
+        self.gh.prs[number] = replace(self.gh.prs[number], mergeable="CONFLICTING")
+        out = self.gates.evaluate(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("running", "merge_conflict"))
+        tip = git(self.main, "rev-parse", "origin/main")
+        inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+        self.assertIn(f"Merge `{tip}`", (Path(inbox) / "brief.md").read_text())
+        ev = self.store.conn.execute("SELECT check_id, result FROM evidence WHERE check_id = 'merge_conflict'").fetchone()
+        self.assertEqual(tuple(ev), ("merge_conflict", "fail"))
+        again = self.gates._conflict(self.gates.task(self.T1), self.gh.prs[number],
+                                    self.gates.doc(self.gates.task(self.T1)))
+        self.assertEqual(again["note"], "conflict already being fixed")
+        self.assertEqual(self.state()["fix_attempts"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
