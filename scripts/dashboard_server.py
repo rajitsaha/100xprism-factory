@@ -111,7 +111,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.reply(200, {"authenticated": True}, cookie=f"{COOKIE}={self.server.session}; {attributes}")
 
 
-def serve(port, *, open_browser=True, demo=False):
+def serve(port, *, open_browser=True, demo=False, pilot=None):
     if demo:
         from rollout_demo import run_demo
 
@@ -120,10 +120,19 @@ def serve(port, *, open_browser=True, demo=False):
         def snapshot():
             return {"generated": time.time(), "factories": [], "stack": {}, "demo_runs": runs}
     else:
-        from _factory_live import live_snapshot as snapshot
+        from _factory_live import live_snapshot
+
+        def snapshot():
+            data = live_snapshot()
+            if pilot is not None:
+                from staging_pilot import snapshot as pilot_snapshot
+                data["pilot"] = pilot_snapshot(pilot)
+            return data
 
     with DashboardServer(port, snapshot) as server:
         url = server.url.replace("/#", "/?demo=1#", 1) if demo else server.url
+        if pilot is not None:
+            url = url.replace("/#", "/?pilot=1#", 1)
         if open_browser and webbrowser.open(url):
             print(f"Factory console listening on {server.origin}", flush=True)
         else:

@@ -1639,6 +1639,12 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int, default=0)
     p.add_argument("--no-open", action="store_true")
     p.add_argument("--demo", action="store_true", help="show offline rollout traces instead of local runs")
+    p.add_argument("--pilot", type=Path, help="show evidence from this staging pilot directory")
+    p = sub.add_parser("stage-pilot", help="serve the pilot checkout endpoint on loopback")
+    p.add_argument("dir", type=Path)
+    p.add_argument("--port", type=int, default=0)
+    p = sub.add_parser("run-pilot", help="deploy and exercise recovery against a running pilot stage")
+    p.add_argument("dir", type=Path)
     p = sub.add_parser("demo", help="run an offline epic rollout scenario")
     p.add_argument("scenario", choices=("healthy", "rollback"))
     p = sub.add_parser("init")
@@ -1670,7 +1676,25 @@ def main(argv=None) -> int:
 
     if a.cmd == "dashboard":
         from dashboard_server import serve
-        return serve(a.port, open_browser=not a.no_open, demo=a.demo)
+        if a.demo and a.pilot:
+            ap.error("--demo and --pilot are mutually exclusive")
+        return serve(a.port, open_browser=not a.no_open, demo=a.demo, pilot=a.pilot)
+    if a.cmd == "stage-pilot":
+        from staging_pilot import Stage
+        with Stage(a.dir, a.port) as stage:
+            print(stage.origin + "/checkout", flush=True)
+            try:
+                stage.serve_forever()
+            except KeyboardInterrupt:
+                pass
+        return 0
+    if a.cmd == "run-pilot":
+        from staging_pilot import run
+        try:
+            return run(a.dir)
+        except (OSError, ValueError, KeyError) as error:
+            print(f"Cannot run staging pilot: {error}", file=sys.stderr)
+            return 1
     if a.cmd == "demo":
         from rollout_demo import run_demo
         print(json.dumps(run_demo(a.scenario), indent=2))
