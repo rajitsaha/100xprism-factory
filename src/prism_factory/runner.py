@@ -44,6 +44,9 @@ REVIEWER_TOOLS = "Read,Glob,Grep,Bash"
 # launch path checks this first (Runner.preflight), before it changes anything, so a refusal
 # leaves attempts, fix budgets, and notes untouched and the next tick simply tries again.
 ENVIRONMENT_REFUSALS = frozenset({"claude_login_expiring", "claude_login_missing", "claude_login_unreadable"})
+# A running session whose stream-json log has not grown for this long is stopped. Long tool
+# calls (a full test run) are silent until they finish, so this stays well above them.
+DEFAULT_IDLE_TIMEOUT = 20 * 60
 
 
 def _parse_ts(value: str) -> _dt.datetime:
@@ -149,7 +152,7 @@ class Runner:
                  launcher=None, command: Callable[[LaunchSpec], list[str]] | None = None,
                  lease_seconds: int = 3600, session_timeout: int = 3600, grace: float = 10.0,
                  notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None,
-                 carry_login: bool = True):
+                 carry_login: bool = True, idle_timeout: int = DEFAULT_IDLE_TIMEOUT):
         self.store = store
         self.repo = repo
         self.root = Path(root)
@@ -161,6 +164,7 @@ class Runner:
         self.command = command or session_command_override() or claude_command
         self.lease_seconds = lease_seconds
         self.session_timeout = session_timeout
+        self.idle_timeout = idle_timeout  # seconds without new session.log output; 0 disables
         self.grace = grace
         self.notifier = notifier or (lambda event: None)
         self.carry_login = carry_login  # sessions use the operator's Claude Code subscription login
@@ -803,6 +807,39 @@ class Runner:
             self.end_attempt(inv["attempt_id"], status="failed", outcome="session_timeout", task_state="queued")
             timed_out.append(inv["id"])
         return timed_out
+
+    def enforce_idle(self) -> list[str]:
+        """Stop sessions whose log has not changed for ``idle_timeout`` seconds.
+
+        An idle session is settled like one that exited without a handoff: a worker's task is
+        requeued once and blocked if it happens again, and a reviewer is relaunched on the same
+        attempt. A session that already wrote its handoff is left for reconcile to accept.
+        """
+        if not self.idle_timeout:
+            return []
+        now = self._now()
+        stopped = []
+        for row in self.store.conn.execute(
+                "SELECT id FROM invocations WHERE status = 'running' AND pid IS NOT NULL").fetchall():
+            inv = self._invocation(row["id"])
+            inbox = Path(inv["inbox"])
+            if (inbox / f"{inv['worktree_name']}{worktrees.HANDOFF_SUFFIX}").exists():
+                continue
+            last = _parse_ts(inv["started_at"])
+            try:
+                last = max(last, _dt.datetime.fromtimestamp((inbox / "session.log").stat().st_mtime, _dt.timezone.utc))
+            except OSError:
+                pass
+            idle = (now - last).total_seconds()
+            if idle < self.idle_timeout:
+                continue
+            with self.store.transaction() as conn:
+                self._event(conn, "session.idle_timeout", "invocation", inv["id"],
+                            {"role": inv["role"], "idle_seconds": int(idle), "limit_seconds": self.idle_timeout})
+            if self.shutdown_invocation(inv["id"])["confirmed"]:
+                self._settle_without_handoff(self._invocation(inv["id"]))
+            stopped.append(inv["id"])
+        return stopped
 
     def expire_leases(self) -> list[int]:
         expired = []

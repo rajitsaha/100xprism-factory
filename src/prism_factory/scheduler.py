@@ -152,6 +152,9 @@ class Scheduler:
         if hold:
             summary["held"] = hold
         self.runner.enforce_timeouts()
+        idle = self.runner.enforce_idle()
+        if idle:
+            summary["idle"] = idle
         for row in self.tasks():
             if row["state"] in ("running", "reviewing", "waiting_ci", "awaiting_human_merge",
                                 "merged_waiting_regression") or row["pause_requested_at"]:

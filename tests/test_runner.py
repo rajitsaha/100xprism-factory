@@ -702,6 +702,51 @@ class HandoffLifecycleTests(RunnerTestCase):
         self.assertFalse(self.runner.block_task("TASK-1", "x", decision="y"))
         self.assertEqual(self.task_state(), "cancelled")
 
+    def make_idle(self, inv, seconds=3600):
+        old = time.time() - seconds
+        log = Path(inv["inbox"]) / "session.log"
+        log.touch()
+        os.utime(log, (old, old))
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime(old))
+        self.store.conn.execute("UPDATE invocations SET started_at = ? WHERE id = ?", (stamp, inv["id"]))
+
+    def test_idle_worker_is_stopped_requeued_then_blocked_on_repeat(self):
+        self.mode = "hang"
+        runner = self.make_runner(idle_timeout=600)
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        self.assertEqual(runner.enforce_idle(), [], "a fresh session is not idle")
+        self.make_idle(inv)
+        handle = runner._handle(self.inv_row(inv["id"]))
+        self.assertEqual(runner.enforce_idle(), [inv["id"]])
+        self.assertFalse(sessions.is_owned_alive(handle))
+        self.assertEqual(self.inv_row(inv["id"])["cleanup_status"], "confirmed")
+        self.assertEqual(self.store.conn.execute("SELECT outcome FROM attempts WHERE id = ?",
+                                                 (attempt["id"],)).fetchone()[0], "exited_without_handoff")
+        self.assertEqual(self.task_state(), "queued")
+        event = self.store.conn.execute("SELECT payload FROM events WHERE type = 'session.idle_timeout'").fetchone()
+        self.assertEqual(json.loads(event[0])["limit_seconds"], 600)
+        # A second idle session in a row blocks the task for the owner.
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        self.make_idle(inv)
+        runner.enforce_idle()
+        task = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((task["state"], task["blocked_reason"]), ("blocked", "session_exited_without_handoff"))
+
+    def test_idle_check_skips_finished_sessions_and_can_be_disabled(self):
+        self.mode = "hang"
+        runner = self.make_runner(idle_timeout=600)
+        attempt = runner.start_attempt("TASK-1")
+        inv = runner.launch(attempt["id"], "worker")
+        self.make_idle(inv)
+        self.assertEqual(self.make_runner(idle_timeout=0).enforce_idle(), [])
+        runner.handoff_path(inv["id"]).write_text("{}")  # written, not yet accepted
+        self.assertEqual(runner.enforce_idle(), [], "a session that handed off is left for reconcile")
+        runner.handoff_path(inv["id"]).unlink()
+        (Path(inv["inbox"]) / "session.log").unlink()  # no output at all: idle since it started
+        self.assertEqual(runner.enforce_idle(), [inv["id"]])
+
     def test_attached_view_is_recorded_as_the_terminal(self):
         self.mode = "hang"
 

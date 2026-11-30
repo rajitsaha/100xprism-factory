@@ -231,7 +231,9 @@ def _task_id(value: str) -> str:
 def _open_controller(ctx: Context, args):
     from .controller import open_controller
 
-    return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "headless"), open_store=_open_store)
+    idle = getattr(args, "idle_minutes", None)
+    return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "headless"), open_store=_open_store,
+                           idle_timeout=None if idle is None else int(idle * 60))
 
 
 @command("task.start", capability=WORKER_LAUNCH)
@@ -368,6 +370,16 @@ def _cleanup(ctx: Context, args) -> dict:
         return envelope(ctx, "ok", "release_cleanup", repo=c.repo.canonical, **out)
 
 
+def _idle_minutes(value: str) -> float:
+    try:
+        minutes = float(value)
+    except ValueError:
+        minutes = -1
+    if minutes < 0:
+        raise argparse.ArgumentTypeError("--idle-minutes must be a number of minutes, 0 or more")
+    return minutes
+
+
 def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
     """One human line per controller tick: state counts, then what changed."""
     states: dict[str, str] = summary.get("states") or {}
@@ -381,6 +393,8 @@ def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
     for key, label in (("accepted", "handoff accepted"), ("exited", "session exited")):
         if reconcile.get(key):
             parts.append(f"{label} {', '.join(reconcile[key])}")
+    if summary.get("idle"):
+        parts.append("stopped idle " + ", ".join(summary["idle"]))
     if summary.get("launched"):
         parts.append("launched " + ", ".join(summary["launched"]))
     changes = [f"{task} {previous[task]}→{state}" for task, state in states.items()
@@ -613,6 +627,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=float, default=30.0)
     p.add_argument("--max-ticks", type=int, default=None)
     p.add_argument("--launcher", choices=["headless", "iterm"], default="headless")
+    p.add_argument("--idle-minutes", type=_idle_minutes, default=None,
+                   help="stop a session whose log has not changed for this many minutes (default 20; 0 disables)")
     p.add_argument("--json", action="store_true", help="JSON output (always on)")
     p.set_defaults(handler="run")
 
