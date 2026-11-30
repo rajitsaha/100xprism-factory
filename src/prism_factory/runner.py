@@ -412,8 +412,10 @@ class Runner:
         try:
             handle, env, log_path = self._launch_session(task, attempt, wt, role, inv_id, inbox, brief_path, context,
                                                          claude_home, model, review_sha, setup, login)
-        except Exception as exc:
+        except BaseException as exc:
             self._clean_failed_launch(role, inbox, claude_home, setup)
+            if not isinstance(exc, Exception):
+                raise  # interrupted: cleaned up; reconcile settles any recorded invocation
             error = redact_text(getattr(exc, "message", None) or str(exc) or type(exc).__name__)[:300]
             message = f"The {role} session for {task['task_id']} did not start: {error}"
             reason = exc.code if isinstance(exc, Conflict) else "session_failed_to_start"
@@ -453,13 +455,15 @@ class Runner:
         """Undo a launch that failed: stop a session that did start, then remove the carried login and temp dirs."""
         from . import credentials
 
-        if setup["handle"] is not None:  # started, then failed while being recorded: never leave it untracked
-            sessions.shutdown(setup["handle"], launcher=self.launcher, grace=self.grace)
-        credentials.remove(claude_home)
-        if setup["tmpdir"] is not None:
-            shutil.rmtree(setup["tmpdir"], ignore_errors=True)
-        if role == "reviewer":
-            shutil.rmtree(inbox / "review", ignore_errors=True)  # a plain clone, not a registered worktree
+        try:
+            if setup["handle"] is not None:  # started, then failed while being recorded: never leave it untracked
+                sessions.shutdown(setup["handle"], launcher=self.launcher, grace=self.grace)
+        finally:
+            credentials.remove(claude_home)  # even if stopping the session failed
+            if setup["tmpdir"] is not None:
+                shutil.rmtree(setup["tmpdir"], ignore_errors=True)
+            if role == "reviewer":
+                shutil.rmtree(inbox / "review", ignore_errors=True)  # a plain clone, not a registered worktree
 
     def block_task(self, task_id: str, reason: str, *, decision: str, action: str = "retry_or_cancel") -> bool:
         """Block a task for its owner. Returns whether it newly became blocked.
@@ -708,12 +712,20 @@ class Runner:
                                       inv["terminal_id"])
 
     def shutdown_invocation(self, invocation_id: str) -> dict:
+        from . import credentials
+
         inv = self._invocation(invocation_id)
+        claude_home = Path(inv["inbox"]) / "claude-config"
         if inv["cleanup_status"] == "confirmed":
+            credentials.remove(claude_home)  # idempotent; heals a copy an older controller left behind
             return {"confirmed": True, "steps": ["already_confirmed"]}
         handle = self._handle(inv)
         outcome = {"confirmed": True, "steps": ["never_started"]} if handle is None else \
             sessions.shutdown(handle, launcher=self.launcher, grace=self.grace)
+        if outcome["confirmed"]:
+            # Before the exit is recorded: a restart in between finds the invocation still
+            # unconfirmed and runs this again, so the carried login is never left behind.
+            credentials.remove(claude_home)
         with self.store.transaction() as conn:
             if outcome["confirmed"]:
                 exit_code = None
@@ -730,9 +742,6 @@ class Runner:
                 conn.execute("UPDATE invocations SET cleanup_status = 'pending' WHERE id = ?", (invocation_id,))
                 self._event(conn, "session.cleanup_pending", "invocation", invocation_id, {"steps": outcome["steps"]})
         if exited:
-            from . import credentials
-
-            credentials.remove(Path(inv["inbox"]) / "claude-config")  # never leave a carried login behind
             _remove_session_tmpdir(inv)
             self._meter_exit(invocation_id)
         return outcome
@@ -935,4 +944,28 @@ class Runner:
                 report.setdefault("blocked", []).append(row["task_id"])
         report["expired"] = self.expire_leases()
         report["cleanup"] = worktrees.reconcile_cleanup(self.store, main_root=self.root)
+        removed = self._sweep_carried_logins()
+        if removed:
+            report["credentials_removed"] = removed
         return report
+
+    def _sweep_carried_logins(self) -> list[str]:
+        """Remove carried logins no live session owns (left by a crash or restart mid-launch/cleanup).
+
+        A login is kept only while its invocation is recorded and its exit is not yet
+        confirmed; one with no invocation row (a crash between install and recording)
+        or a confirmed exit is deleted.
+        """
+        from . import credentials
+
+        removed = []
+        for inv_id, claude_home in credentials.carried(worktrees.inboxes_root(self.repo)):
+            row = self.store.conn.execute("SELECT cleanup_status FROM invocations WHERE id = ?", (inv_id,)).fetchone()
+            if row is not None and row["cleanup_status"] != "confirmed":
+                continue
+            if credentials.remove(claude_home):
+                removed.append(inv_id)
+        if removed:
+            with self.store.transaction() as conn:
+                self._event(conn, "credentials.swept", "repo", self.repo, {"invocation_ids": removed})
+        return removed
