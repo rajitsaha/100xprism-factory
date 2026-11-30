@@ -110,12 +110,13 @@ VIEWER_MODULE = "prism_factory.sessionview"
 class ITermLauncher(HeadlessLauncher):
     """Run the session headless and follow it in a Factory-owned iTerm2 window.
 
-    The session itself starts exactly like ``HeadlessLauncher``: its own process
-    group, output to ``session.log``, nothing typed into a shell. The window only
-    runs the read-only viewer (``prism_factory.sessionview``) on that log, so the
-    environment never passes through the terminal, and closing the window cannot
-    stop the session. The terminal ID is the viewer's pid file; closing the
-    terminal asks that viewer to finish, and iTerm2 then closes its window.
+    ``start`` is the headless start: its own process group, output to
+    ``session.log``, nothing typed into a shell. Once the runner has recorded the
+    session, ``attach_view`` opens a window running the read-only viewer
+    (``prism_factory.sessionview``) on that log, so the environment never passes
+    through the terminal and closing the window cannot stop the session. The
+    terminal ID is the viewer's pid file; closing the terminal asks that viewer
+    to finish, and iTerm2 then closes its window.
     """
 
     kind = "iterm"
@@ -131,14 +132,21 @@ class ITermLauncher(HeadlessLauncher):
             raise RuntimeError(proc.stderr.strip())
         return proc.stdout.strip()
 
-    def start(self, argv: list[str], *, cwd: Path, env: dict, log_path: Path) -> SessionHandle:
-        handle = super().start(argv, cwd=cwd, env=env, log_path=log_path)
+    def attach_view(self, handle: SessionHandle, *, env: dict, log_path: Path) -> str | None:
+        """Open the window for an already started (and recorded) session; return its terminal ID.
+
+        The session runs whether or not this succeeds, so a failure is reported and ignored.
+        """
         title = " ".join(part for part in (env.get("FACTORY_WORKTREE_NAME"), env.get("FACTORY_ROLE"),
                                            env.get("FACTORY_INVOCATION_ID")) if part) or log_path.parent.name
-        pidfile = log_path.with_name("viewer.pid")
+        # Beside the inbox, not in it: the sandboxed session can write its inbox but not this directory.
+        pidfile = log_path.parent.with_name(f"{log_path.parent.name}.viewer.pid")
         package_root = str(Path(__file__).resolve().parent.parent)
-        command = shlex.join(["/usr/bin/env", f"PYTHONPATH={package_root}", self.python, "-m", VIEWER_MODULE,
-                              "--pid", str(handle.pid), "--pidfile", str(pidfile), "--title", title, str(log_path)])
+        argv = ["/usr/bin/env", f"PYTHONPATH={package_root}", self.python, "-m", VIEWER_MODULE,
+                "--pid", str(handle.pid), "--pidfile", str(pidfile), "--title", title]
+        if handle.proc_start:
+            argv += ["--proc-start", handle.proc_start]
+        command = shlex.join([*argv, str(log_path)])
         try:
             self._script(
                 'tell application "iTerm"\n'
@@ -146,16 +154,14 @@ class ITermLauncher(HeadlessLauncher):
                 f'  tell current session of w to set name to {_applescript_string(title)}\n'
                 'end tell')
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-            # The window is only a view; the session is already running and is tracked as usual.
             print(f"factory: could not open an iTerm2 window for {title}: {exc}", file=sys.stderr)
-            return handle
-        handle.terminal_id = str(pidfile)
-        return handle
+            return None
+        return str(pidfile)
 
     def close_terminal(self, terminal_id: str) -> bool:
         """Ask the window's viewer to finish. A window that is already gone counts as closed."""
         pidfile = Path(terminal_id)
-        if pidfile.name != "viewer.pid":
+        if not pidfile.name.endswith(".viewer.pid"):
             return True  # not a window this launcher opened
         try:
             pid = int(pidfile.read_text().strip())

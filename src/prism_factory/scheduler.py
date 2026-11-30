@@ -24,7 +24,7 @@ from typing import Callable
 
 from .errors import Conflict
 from .plan import load_revision
-from .runner import LAUNCH_FAILURES
+from .runner import ENVIRONMENT_REFUSALS
 from .store import Store
 
 BUSY_STATES = ("running", "reviewing")
@@ -135,8 +135,6 @@ class Scheduler:
                     summary["advanced"][row["task_id"]] = self.gates.advance(row["task_id"])["state"]
                 except Conflict as exc:
                     summary["skipped"][row["task_id"]] = exc.code
-                    if exc.code in LAUNCH_FAILURES:  # e.g. a reviewer that could not start
-                        self._block_launch_failure(row["task_id"], exc)
         for task_id in self.ready():
             try:
                 attempt = self.runner.start_attempt(task_id, reserve=self._reserve)
@@ -148,22 +146,16 @@ class Scheduler:
             try:
                 self.runner.launch(attempt["id"], "worker")
             except Conflict as exc:
+                # The runner has already settled the attempt: requeued after a session-wide
+                # refusal, blocked for the owner after a launch error.
                 summary["skipped"][task_id] = exc.code
-                self.runner.end_attempt(attempt["id"], status="failed", outcome="failed_to_start")
-                self._block_launch_failure(task_id, exc)
+                if exc.code in ENVIRONMENT_REFUSALS:
+                    break  # no other task can start either until the operator fixes the cause
                 continue
             summary["launched"].append(task_id)
         summary["states"] = {r["task_id"]: r["state"] for r in self.tasks()}
         summary["blockers"] = self.blockers()
         return summary
-
-    def _block_launch_failure(self, task_id: str, exc: Conflict) -> None:
-        """A session that cannot start blocks its task for the owner instead of stopping the run."""
-        task = self.gates.task(task_id)
-        if task["state"] in ("blocked", "cancelled", "verified"):
-            return
-        self.gates.block(task, exc.code, decision=f"{exc.message} Fix the cause, then retry or cancel the task.",
-                         action="retry_or_cancel")
 
     def done(self) -> bool:
         return all(r["state"] in ("verified", "cancelled") for r in self.tasks())

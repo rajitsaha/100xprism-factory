@@ -162,16 +162,18 @@ class LaunchFailureTests(SchedulerTestCase):
         # The next tick neither crashes nor relaunches a blocked task.
         self.assertEqual(self.sched.tick()["launched"], [])
 
-    def test_a_reviewer_that_cannot_start_blocks_its_task(self):
-        self.mode = "hang"
-        self.assertEqual(self.sched.tick()["launched"], [self.A, self.B])
-        failure = Conflict("session_failed_to_start", "The reviewer session for TASK-x did not start: boom")
-        with mock.patch.object(self.gates, "advance", side_effect=failure):
+    def test_a_session_wide_refusal_requeues_and_holds_launches_until_fixed(self):
+        from prism_factory import credentials
+
+        refusal = Conflict("claude_login_expiring", "The Claude login expires soon; run `claude` and `/login`.")
+        with mock.patch.object(credentials, "session_login", side_effect=refusal):
             out = self.sched.tick()
-        self.assertEqual(out["skipped"][self.A], "session_failed_to_start")
-        self.assertEqual(self.gates.task(self.A)["state"], "blocked")
-        self.sched._block_launch_failure(self.A, failure)  # already blocked: unchanged, no error
-        self.assertEqual(self.gates.task(self.A)["blocked_reason"], "session_failed_to_start")
+        self.assertEqual(out["launched"], [])
+        self.assertEqual(out["skipped"], {self.A: "claude_login_expiring"}, "the tick stops after the refusal")
+        self.assertEqual((self.gates.task(self.A)["state"], self.gates.task(self.B)["state"]), ("queued", "queued"))
+        self.assertEqual([r[0] for r in self.store.conn.execute("SELECT outcome FROM attempts")], ["launch_refused"])
+        self.mode = "hang"
+        self.assertEqual(self.sched.tick()["launched"], [self.A, self.B], "the run resumes once the login is fixed")
         for task_id in (self.A, self.B):
             self.gates.cancel(task_id, reason="test cleanup")
 

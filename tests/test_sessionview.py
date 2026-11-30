@@ -88,6 +88,20 @@ class FollowTests(IsolatedTestCase):
         self.assertEqual(follow(self.tmp / "missing.log", 1, out=out, alive=lambda pid: True,
                                 sleep=lambda s: None, stop=lambda: True), 0)
 
+    def test_control_characters_never_reach_the_terminal(self):
+        out = io.StringIO()
+        hostile = "ok\x1b]52;c;ZXZpbA==\x07 \x1b[2J\x9b31m\rtab\there"
+        sessionview._write(out, render(hostile) + render(line({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": hostile}]}})), color=True)
+        text = out.getvalue()
+        self.assertNotIn("\x1b]", text)
+        self.assertNotIn("\x1b[2J", text)
+        self.assertNotIn("\x9b", text)
+        self.assertNotIn("\x07", text)
+        self.assertNotIn("\r", text)
+        self.assertIn("\t", text)
+        self.assertEqual(sessionview.printable("a\x1bb\nc"), "a\ufffdb\ufffdc")
+
     def test_color_output(self):
         out = io.StringIO()
         sessionview._write(out, [("tool", "▶ Bash"), ("plain", "text")], color=True)
@@ -110,6 +124,12 @@ class AliveTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(session_alive(zombie.pid), "an unreaped exited session counts as gone")
         zombie.wait()
+
+    def test_a_reused_pid_is_not_the_session(self):
+        from prism_factory.sessions import process_start_time
+
+        self.assertTrue(session_alive(os.getpid(), process_start_time(os.getpid())))
+        self.assertFalse(session_alive(os.getpid(), "Thu Jan  1 00:00:00 1970"))
 
 
 class MainTests(IsolatedTestCase):
@@ -138,9 +158,32 @@ class MainTests(IsolatedTestCase):
                 return True
 
         out = Tty()
-        main(["--pid", "999999", "--title", "task-1 worker", "--linger", "0", str(self.tmp / "none.log")], out=out,
+        main(["--pid", "999999", "--title", "task-1 worker\x07x", "--linger", "0", str(self.tmp / "none.log")],
+             out=out, sleep=lambda s: None)
+        self.assertTrue(out.getvalue().startswith("\033]0;task-1 worker\ufffdx\007\033[1;36mFactory session"))
+
+    def test_a_planted_pidfile_or_symlink_is_never_written_or_removed(self):
+        target = self.tmp / "victim.txt"
+        target.write_text("keep me")
+        link = self.tmp / "inbox.viewer.pid"
+        link.symlink_to(target)
+        out = io.StringIO()
+        main(["--pid", "999999", "--pidfile", str(link), "--linger", "0", str(self.tmp / "none.log")], out=out,
              sleep=lambda s: None)
-        self.assertTrue(out.getvalue().startswith("\033]0;task-1 worker\007\033[1;36mFactory session"))
+        self.assertEqual(target.read_text(), "keep me")
+        self.assertTrue(link.is_symlink(), "a file the viewer did not create is not removed")
+        planted = self.tmp / "other.viewer.pid"
+        planted.write_text("1")
+        main(["--pid", "999999", "--pidfile", str(planted), "--linger", "0", str(self.tmp / "none.log")], out=out,
+             sleep=lambda s: None)
+        self.assertEqual(planted.read_text(), "1")
+
+    def test_pidfile_in_a_missing_directory_is_skipped(self):
+        self.assertIsNone(sessionview._claim_pidfile(self.tmp / "gone" / "x.viewer.pid"))
+        claimed = sessionview._claim_pidfile(self.tmp / "x.viewer.pid")
+        self.assertEqual(claimed.read_text(), str(os.getpid()))
+        self.assertEqual(oct(claimed.stat().st_mode & 0o777), "0o600")
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.endswith(".tmp")], [])
 
     def test_interrupt_and_no_pidfile(self):
         def interrupt(seconds):
