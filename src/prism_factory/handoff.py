@@ -101,6 +101,30 @@ def parse(data: bytes, *, role: str) -> dict:
     return doc
 
 
+def _bind_identity(data: bytes, name: str) -> bytes:
+    """Fill missing identity fields from this session's environment and refuse wrong ones.
+
+    The handoff file is create-only, so a wrong identity must be caught before
+    it is written, while the session can still correct it.
+    """
+    doc = json.loads(data.decode("utf-8"))
+    if not isinstance(doc, dict):
+        return data  # parse() reports the shape problem
+    expected: dict = {"worktree": name}
+    if os.environ.get("FACTORY_INVOCATION_ID"):
+        expected["invocation_id"] = os.environ["FACTORY_INVOCATION_ID"]
+    if (os.environ.get("FACTORY_ATTEMPT_ID") or "").isdigit():
+        expected["attempt_id"] = int(os.environ["FACTORY_ATTEMPT_ID"])
+    wrong = [f"{key} must be {value!r}, not {doc[key]!r}" for key, value in expected.items()
+             if key in doc and doc[key] != value]
+    if wrong:
+        raise InvalidInput("handoff_identity_mismatch", "; ".join(wrong) + ". Omit these fields or copy them exactly.")
+    missing = {key: value for key, value in expected.items() if key not in doc}
+    if not missing:
+        return data
+    return json.dumps({**doc, **missing}).encode("utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Session-side helper: ``python3 -m prism_factory.handoff publish|checkpoint < doc.json``.
 
@@ -120,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     data = sys.stdin.buffer.read()
     try:
         if command == "publish":
+            data = _bind_identity(data, name)
             parse(data, role=os.environ.get("FACTORY_ROLE", "worker"))
             outcome = publish(inbox, name, data)
         elif command == "checkpoint":

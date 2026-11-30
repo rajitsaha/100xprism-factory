@@ -14,6 +14,7 @@ from support import git
 from test_plan import ORIGIN, REPO, sample
 from test_runner import PassThroughSandbox, RunnerTestCase
 
+from prism_factory import sessions
 from prism_factory.errors import Conflict
 from prism_factory.gates import Gates
 from prism_factory.plan import publish_plan, save_draft, sync_plan
@@ -234,6 +235,60 @@ class CiRepairTests(GatesTestCase):
         self.assertEqual(self.state()["pr_head_sha"], outside)
         path = self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?", (attempt["worktree_id"],)).fetchone()[0]
         self.assertEqual(git(Path(path), "rev-parse", "HEAD"), outside)
+
+
+class SessionWithoutHandoffTests(GatesTestCase):
+    def wait_exit(self):
+        deadline = time.monotonic() + 30
+        while self.store.conn.execute(
+                "SELECT 1 FROM invocations WHERE status IN ('starting', 'running') AND pid IS NOT NULL").fetchone():
+            for row in self.store.conn.execute(
+                    "SELECT id FROM invocations WHERE status IN ('starting', 'running')").fetchall():
+                if not sessions.is_owned_alive(self.runner._handle(self.runner._invocation(row["id"]))):
+                    self.runner.reconcile()
+                    break
+            self.assertLess(time.monotonic(), deadline, "session did not exit")
+            time.sleep(0.05)
+
+    def test_reviewer_relaunch_block_and_retry_from_unreviewed_pr_head(self):
+        # Live run: the reviewer could not hand off twice; the owner retried; the retry's
+        # worker correctly made no new commit, and the reviewer must still launch.
+        self.review_mode = "quit"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        first = self.step()
+        self.assertIn("reviewer", first)
+        self.wait_exit()
+        self.assertEqual(self.state()["state"], "reviewing")  # the attempt survives a reviewer exit
+        second = self.gates.advance(self.T1)
+        self.assertIn("reviewer", second)
+        self.assertNotEqual(second["reviewer"], first["reviewer"])
+        self.wait_exit()
+        task = self.state()
+        self.assertEqual((task["state"], task["blocked_reason"]), ("blocked", "session_exited_without_handoff"))
+        self.runner.reconcile()  # settled once; nothing further happens
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "session.no_handoff"]), 2)
+
+        pr_head = task["pr_head_sha"]
+        self.mode, self.review_mode = "nocommit", None  # retry launches its worker at once
+        self.gates.authorize_retry(self.T1, owner="checkout-team")
+        retry = self.gates.current_attempt(self.state())
+        self.assertEqual(retry["base_sha"], pr_head)
+        out = self.step()  # the retry's worker hands off success with no new commit
+        self.assertIn("reviewer", out, out)
+        rev = self.runner._invocation(out["reviewer"])
+        self.assertIn(f"exactly `{pr_head}`", Path(rev["inbox"]).joinpath("brief.md").read_text())
+        self.assertEqual(self.step()["state"], "waiting_ci")
+
+    def test_worker_success_without_any_change_blocks(self):
+        self.mode = "nocommit"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        out = self.step()
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "worker_made_no_change"))
+        with self.assertRaises(Conflict) as caught:
+            self.runner.launch(attempt["id"], "reviewer")
+        self.assertEqual(caught.exception.code, "nothing_to_review")
 
 
 class GateInvalidationTests(GatesTestCase):

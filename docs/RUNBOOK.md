@@ -36,7 +36,7 @@ A draft can pin a `policy` with these keys: `max_parallel`, `fix_budget`, `requi
 
 ## 3 · Build
 
-Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. Each session gets a private Claude config directory inside its inbox, so your `~/.claude` is never writable to it.
+Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. Each session gets a private Claude config directory inside its inbox, so your `~/.claude` is never writable to it, and a private 0700 temp directory (`TMPDIR` and `CLAUDE_CODE_TMPDIR`) that is removed when the session exits. A session that exits without a handoff is settled on the next tick. A worker's task is requeued, and a reviewer is relaunched. A second such exit in a row blocks the task until you run `task retry` or `task cancel`.
 
 ```bash
 100xprism-factory run EPIC-1 --repo . --interval 30          # reconcile, advance gates, and schedule until verified

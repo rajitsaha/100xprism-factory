@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -17,6 +19,7 @@ from support import IsolatedTestCase, git, make_repo
 from test_plan import ORIGIN, REPO, sample
 
 from prism_factory import handoff, paths, sessions, worktrees
+from prism_factory import runner as runner_mod
 from prism_factory.errors import Conflict, InvalidInput
 from prism_factory.plan import publish_plan, save_draft, sync_plan
 from prism_factory.redact import redact, redact_text
@@ -122,14 +125,17 @@ class RunnerTestCase(IsolatedTestCase):
         import sqlite3
 
         try:
-            rows = self.store.conn.execute("SELECT pgid FROM invocations WHERE pgid IS NOT NULL").fetchall()
+            rows = self.store.conn.execute("SELECT id, pgid FROM invocations").fetchall()
         except sqlite3.ProgrammingError:  # already torn down by a test that re-ran setUp
             return
         for row in rows:
-            try:
-                os.killpg(row["pgid"], signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            if row["pgid"] is not None:
+                try:
+                    os.killpg(row["pgid"], signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            # Killed sessions skip the runner's shutdown; drop their temp dirs (they live outside self.tmp).
+            shutil.rmtree(runner_mod.session_tmpdir(row["id"]), ignore_errors=True)
         self.lock.release()
         self.store.close()
 
@@ -166,6 +172,17 @@ class SandboxEnforcementTests(RunnerTestCase):
         out = self.runner.accept_handoff(inv["id"])
         self.assertEqual((out["result"], self.task_state()), ("success", "reviewing"))
         self.assertNotEqual(paths.default_database_path().read_bytes(), db_before)  # only the controller wrote
+
+    def test_session_gets_a_private_writable_temp_dir_removed_at_exit(self):
+        # Claude Code's Bash tool needs CLAUDE_CODE_TMPDIR; its /tmp/claude-<uid> default is outside the policy.
+        attempt, inv = self.run_worker()
+        probe = json.loads((Path(inv["inbox"]) / "probe.json").read_text())["tmpdir"]
+        tmp = runner_mod.session_tmpdir(inv["id"])
+        self.assertEqual(probe, {"TMPDIR": str(tmp), "CLAUDE_CODE_TMPDIR": str(tmp), "writable": True})
+        self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o700)
+        self.assertEqual(json.loads(self.inv_row(inv["id"])["context"])["tmpdir"], str(tmp))
+        self.runner.accept_handoff(inv["id"])
+        self.assertFalse(tmp.exists())
 
     def test_home_claude_config_and_git_config_are_not_writable(self):
         claude_home = self.home / ".claude"
@@ -260,6 +277,8 @@ class SandboxEnforcementTests(RunnerTestCase):
         self.assertIn(f"..{sha[:12]}", brief)
         self.assertIn("+card status", brief)
         self.assertIn("REQ-01", brief)
+        # The reviewer is told its exact identity; a live reviewer once guessed `worktree` as a path.
+        self.assertIn(f"`invocation_id` `{rev['id']}`, `attempt_id` `{attempt['id']}`, `worktree` `task-1`", brief)
         self.wait_for(self.runner.handoff_path(rev["id"]))
         probe = json.loads((Path(rev["inbox"]) / "probe.json").read_text())
         self.assertFalse(probe["worktree"], "the reviewer's worktree is read-only")
@@ -487,6 +506,51 @@ class HandoffLifecycleTests(RunnerTestCase):
         report = self.make_runner(launcher=sessions.HeadlessLauncher()).reconcile()
         self.assertIn(inv["id"], report["exited"])
         self.assertEqual(self.inv_row(inv["id"])["status"], "exited")
+
+    def test_session_that_exits_without_handoff_is_requeued_then_blocked(self):
+        self.mode = "quit"
+        for number in (1, 2):
+            attempt = self.runner.start_attempt("TASK-1")
+            inv = self.runner.launch(attempt["id"], "worker")
+            self.wait_for(Path(inv["inbox"]) / "probe.json")
+            deadline = time.monotonic() + 10
+            while sessions.is_owned_alive(self.runner._handle(self.runner._invocation(inv["id"]))):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            report = self.runner.reconcile()
+            self.assertIn(inv["id"], report["exited"])
+            row = self.store.conn.execute("SELECT status, outcome FROM attempts WHERE id = ?",
+                                          (attempt["id"],)).fetchone()
+            self.assertEqual((row["status"], row["outcome"]), ("failed", "exited_without_handoff"))
+            self.assertFalse(runner_mod.session_tmpdir(inv["id"]).exists())
+            if number == 1:
+                self.assertEqual(self.task_state(), "queued")  # one retry, without waiting for the lease
+        task = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((task["state"], task["blocked_reason"], task["blocked_action"]),
+                         ("blocked", "session_exited_without_handoff", "retry_or_cancel"))
+        events = [e for e in self.store.events() if e["type"] == "session.no_handoff"]
+        self.assertEqual([e["payload"]["blocked"] for e in events], [False, True])
+        self.assertIn("could not run Bash", events[0]["payload"]["result"])
+        self.assertEqual(self.runner.reconcile()["exited"], [])  # settled once
+
+    def test_rejected_handoff_is_recorded_and_settled(self):
+        self.mode = "badid-exit"
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(self.runner.handoff_path(inv["id"]))
+        deadline = time.monotonic() + 10
+        while sessions.is_owned_alive(self.runner._handle(self.runner._invocation(inv["id"]))):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        report = self.runner.reconcile()
+        self.assertEqual(report["rejected"], [inv["id"]])
+        self.assertEqual(self.task_state(), "queued")
+        rejected = [e for e in self.store.events() if e["type"] == "handoff.rejected"]
+        self.assertEqual(rejected[0]["payload"]["code"], "handoff_identity_mismatch")
+        settled = [e for e in self.store.events() if e["type"] == "session.no_handoff"][0]["payload"]
+        self.assertEqual(settled["handoff_rejected"]["code"], "handoff_identity_mismatch")
+        self.runner.reconcile()  # the rejection is recorded once
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "handoff.rejected"]), 1)
 
     def test_restart_leaves_live_session_running(self):
         self.mode = "hang"
@@ -788,6 +852,18 @@ class UnitTests(IsolatedTestCase):
         self.assertEqual(run(["checkpoint"], b'{"seq": 1}').returncode, 0)
         self.assertEqual(run(["checkpoint"], b"not json").returncode, 3)
         self.assertEqual(run(["bogus"], b"").returncode, 2)
+        # Identity is filled from the session environment, and a wrong one is refused before the create-only write.
+        env.update(FACTORY_INVOCATION_ID="INV-2", FACTORY_ATTEMPT_ID="2", FACTORY_WORKTREE_NAME="task-2")
+        bare = {k: v for k, v in doc.items() if k not in ("invocation_id", "attempt_id", "worktree")}
+        bad = run(["publish"], json.dumps({**bare, "worktree": "/abs/path/review"}).encode())
+        self.assertEqual(bad.returncode, 3)
+        self.assertIn(b"worktree must be 'task-2'", bad.stderr)
+        self.assertFalse((inbox / "task-2.handoff.json").exists())
+        self.assertEqual(run(["publish"], json.dumps(bare).encode()).returncode, 0)
+        written = json.loads((inbox / "task-2.handoff.json").read_text())
+        self.assertEqual((written["invocation_id"], written["attempt_id"], written["worktree"]), ("INV-2", 2, "task-2"))
+        self.assertEqual(run(["publish"], b"[1]").returncode, 3)  # not an object: parse() reports it
+        self.assertEqual(run(["publish"], b"not json").returncode, 3)
         del env["FACTORY_INBOX"]
         self.assertEqual(run(["publish"], b"{}").returncode, 2)
         with self.assertRaises(InvalidInput):

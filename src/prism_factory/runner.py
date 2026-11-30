@@ -22,6 +22,8 @@ import datetime as _dt
 import json
 import os
 import secrets
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -74,6 +76,44 @@ def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[s
     if spec.model:
         argv += ["--model", spec.model]
     return argv
+
+
+def session_tmpdir(invocation_id: str) -> Path:
+    """The private temp dir a session uses for TMPDIR and CLAUDE_CODE_TMPDIR."""
+    return Path(tempfile.gettempdir()) / f"factory-{invocation_id}"
+
+
+def _remove_session_tmpdir(inv) -> None:
+    try:
+        recorded = json.loads(inv["context"] or "{}").get("tmpdir")
+    except ValueError:
+        recorded = None
+    path = Path(recorded) if isinstance(recorded, str) else session_tmpdir(inv["id"])
+    if path.name != f"factory-{inv['id']}":
+        return  # only ever delete the directory Factory created for this invocation
+    if path.is_symlink():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _session_result(log_path: Path, limit: int = 600) -> str | None:
+    """The final ``result`` text of a headless Claude session, redacted and truncated."""
+    try:
+        with open(log_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 65536))
+            tail = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("result"), str):
+            return redact_text(doc["result"])[:limit]
+    return None
 
 
 def session_command_override():
@@ -270,6 +310,8 @@ class Runner:
             lines.append(f"- **{req['id']}** {req['text']}")
             for cid in req["acceptance_check_ids"]:
                 lines.append(f"  - check `{cid}` ({checks[cid]['kind']}): {checks[cid]['description']}")
+        identity = (f"`invocation_id` `{inv_id}`, `attempt_id` `{attempt['id']}`, `worktree` `{wt['name']}` "
+                    "(copy these exactly)")
         handoff_cmd = f"python3 -m prism_factory.handoff publish <<'FACTORY_HANDOFF'\n{{...}}\nFACTORY_HANDOFF"
         if role == "worker":
             lines += ["", "## Your job",
@@ -279,8 +321,7 @@ class Runner:
                       "## Hand off",
                       f"When done, publish exactly one handoff JSON (create-only) to your inbox `{inbox}`:", "",
                       "```bash", handoff_cmd, "```", "",
-                      "Fields: `invocation_id`, `attempt_id`, `worktree` "
-                      f"(`{wt['name']}`), `result` (success|failed|blocked), `sha` (HEAD after your commit), "
+                      f"Fields: {identity}, `result` (success|failed|blocked), `sha` (HEAD after your commit), "
                       "`summary`, `checks` ([{id, result}]), `blockers` ([]), `next_action`, and `usage` if known. "
                       "Then stop."]
         else:
@@ -292,7 +333,7 @@ class Runner:
                       "You are an independent reviewer. The worktree is read-only to you.", "",
                       "```diff", redact_text(diff)[:200_000], "```", "",
                       "## Hand off",
-                      f"Publish one handoff JSON to `{inbox}` with `result` approve|changes_requested, "
+                      f"Publish one handoff JSON to `{inbox}` with {identity}, `result` approve|changes_requested, "
                       f"`sha` `{review_sha}`, `findings` ([{{severity, file, message}}]), `summary`, and "
                       f"`next_action`. Use the same command:", "", "```bash", handoff_cmd, "```"]
         if notes:
@@ -318,8 +359,10 @@ class Runner:
         wt = dict(self.store.conn.execute("SELECT * FROM worktrees WHERE id = ?", (attempt["worktree_id"],)).fetchone())
         if role == "reviewer":
             review_sha = review_sha or attempt["head_sha"]
-            if not review_sha or review_sha == attempt["base_sha"]:
-                raise Conflict("nothing_to_review", f"Attempt {attempt_id} has no new commit to review.")
+            # Against the task's original base, like the review diff: a retry that starts
+            # from the unreviewed PR head legitimately adds no commit of its own.
+            if not review_sha or review_sha == wt["base_sha"]:
+                raise Conflict("nothing_to_review", f"Attempt {attempt_id} has no change to review.")
         running = self.store.conn.execute(
             "SELECT id FROM invocations WHERE attempt_id = ? AND status IN ('starting', 'running')", (attempt_id,)).fetchone()
         if running:
@@ -349,12 +392,19 @@ class Runner:
         policy = build_policy(role=role, worktree=workdir, inbox=inbox, state_root=paths.state_root(),
                               main_checkout=self.root, home=paths.home())
         sandbox.self_test(policy)  # refuse to launch unless the policy is enforced
+        # Claude Code's Bash tool needs a private per-uid temp dir. Its default
+        # (/tmp/claude-<uid>) is outside the policy, so every command would fail.
+        # A short path under the (writable) system temp dir keeps socket paths valid.
+        session_tmp = session_tmpdir(inv_id)
+        session_tmp.mkdir(mode=0o700)
+        context["tmpdir"] = str(session_tmp)
         spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
                           workdir, wt["name"], inbox, brief_path, model)
         argv = sandbox.wrap(self.command(spec), policy)
         env = session_env({
             "FACTORY_INBOX": str(inbox), "FACTORY_INVOCATION_ID": inv_id, "FACTORY_ATTEMPT_ID": str(attempt_id),
             "FACTORY_WORKTREE_NAME": wt["name"], "FACTORY_ROLE": role, "CLAUDE_CONFIG_DIR": str(claude_home),
+            "TMPDIR": str(session_tmp), "CLAUDE_CODE_TMPDIR": str(session_tmp),
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
         })
         context["sandbox"] = sandbox.name
@@ -579,6 +629,7 @@ class Runner:
             from . import credentials
 
             credentials.remove(Path(inv["inbox"]) / "claude-config")  # never leave a carried login behind
+            _remove_session_tmpdir(inv)
             self._meter_exit(invocation_id)
         return outcome
 
@@ -597,6 +648,54 @@ class Runner:
                 conn.execute("UPDATE tasks SET state = ? WHERE id = ?", (task_state, attempt["task_pk"]))
             self._event(conn, f"attempt.{status}", "task", attempt["task_id"],
                         {"attempt_id": attempt_id, "outcome": outcome, "task_state": task_state})
+
+    def _settle_without_handoff(self, inv) -> None:
+        """Settle a session that exited without a handoff now, not when the lease expires.
+
+        A worker's attempt ends and the task is requeued; a reviewer is relaunched
+        on the same attempt by the next ``advance``. A second exit without a handoff
+        in a row (consecutive worker attempts, or two reviewers of one attempt)
+        blocks the task for the owner, so a broken setup cannot relaunch paid sessions forever.
+        """
+        if self.store.conn.execute("SELECT 1 FROM events WHERE type = 'session.no_handoff' AND entity_id = ?",
+                                   (inv["id"],)).fetchone():
+            return  # settled once already
+        attempt = self._attempt(int(inv["attempt_id"]))
+        if attempt["status"] != "active":
+            return
+        task = self._task(attempt["task_id"])
+        if inv["role"] == "worker":
+            prior = self.store.conn.execute(
+                "SELECT outcome FROM attempts WHERE task_pk = ? AND id != ? AND status != 'active'"
+                " ORDER BY id DESC LIMIT 1", (attempt["task_pk"], attempt["id"])).fetchone()
+            repeated = prior is not None and prior["outcome"] == "exited_without_handoff"
+        else:
+            repeated = self.store.conn.execute(
+                "SELECT 1 FROM events e JOIN invocations i ON i.id = e.entity_id WHERE e.type = 'session.no_handoff'"
+                " AND i.attempt_id = ? AND i.role = 'reviewer'", (attempt["id"],)).fetchone() is not None
+        detail = _session_result(Path(inv["inbox"]) / "session.log")
+        rejected = self.store.conn.execute(
+            "SELECT payload FROM events WHERE type = 'handoff.rejected' AND entity_id = ? ORDER BY seq DESC LIMIT 1",
+            (inv["id"],)).fetchone()
+        if inv["role"] == "worker":
+            self.end_attempt(int(attempt["id"]), status="failed", outcome="exited_without_handoff",
+                             task_state=None if repeated else "queued")
+        with self.store.transaction() as conn:
+            if repeated:
+                doc = load_revision(self.store, self.repo, task["epic_id"], int(task["approved_revision"]))
+                reason = "session_exited_without_handoff"
+                decision = (f"Two {inv['role']} sessions in a row exited without a handoff; "
+                            "read session.log in their inboxes.")
+                conn.execute("UPDATE tasks SET state = 'blocked', state_changed_at = ?, blocked_reason = ?,"
+                             " blocked_decision = ?, blocked_action = ?, blocked_owner = ? WHERE id = ?",
+                             (self.clock(), reason, decision, "retry_or_cancel", doc.get("owner"), task["id"]))
+                self._event(conn, "task.state", "task", task["task_id"],
+                            {"from": task["state"], "to": "blocked", "reason": reason, "blocked_reason": reason,
+                             "blocked_decision": decision, "blocked_action": "retry_or_cancel"})
+            self._event(conn, "session.no_handoff", "invocation", inv["id"],
+                        {"task_id": task["task_id"], "role": inv["role"], "attempt_id": attempt["id"],
+                         "blocked": repeated, "result": detail,
+                         "handoff_rejected": json.loads(rejected["payload"]) if rejected else None})
 
     def enforce_timeouts(self) -> list[str]:
         cutoff = _iso(self._now() - _dt.timedelta(seconds=self.session_timeout))
@@ -635,8 +734,14 @@ class Runner:
                     self.accept_handoff(inv["id"])
                     report["accepted"].append(inv["id"])
                     continue
-                except Conflict:
-                    pass
+                except (Conflict, InvalidInput) as exc:
+                    report.setdefault("rejected", []).append(inv["id"])
+                    rejected = self.store.conn.execute(
+                        "SELECT 1 FROM events WHERE type = 'handoff.rejected' AND entity_id = ?", (inv["id"],)).fetchone()
+                    if rejected is None:  # once per invocation, not on every tick
+                        with self.store.transaction() as conn:
+                            self._event(conn, "handoff.rejected", "invocation", inv["id"],
+                                        {"code": exc.code, "message": redact_text(exc.message)[:300]})
             handle = self._handle(inv)
             alive = handle is not None and sessions.is_owned_alive(handle)
             if inv["cleanup_status"] == "pending" or not alive:
@@ -644,6 +749,15 @@ class Runner:
                 report["exited"].append(inv["id"])
             else:
                 report["still_running"].append(inv["id"])
+        # An active attempt whose latest session has exited without a handoff ends now.
+        for row in self.store.conn.execute(
+                "SELECT i.id FROM attempts a JOIN tasks t ON t.id = a.task_pk JOIN invocations i ON i.id ="
+                " (SELECT id FROM invocations WHERE attempt_id = a.id ORDER BY started_at DESC LIMIT 1)"
+                " WHERE t.repo_id = ? AND a.status = 'active' AND i.status = 'exited' AND i.cleanup_status = 'confirmed'"
+                " AND NOT EXISTS (SELECT 1 FROM handoffs h WHERE h.invocation_id = i.id)"
+                " AND NOT EXISTS (SELECT 1 FROM events e WHERE e.type = 'session.no_handoff' AND e.entity_id = i.id)",
+                (self.repo_id,)).fetchall():
+            self._settle_without_handoff(self._invocation(row["id"]))
         report["expired"] = self.expire_leases()
         report["cleanup"] = worktrees.reconcile_cleanup(self.store, main_root=self.root)
         return report
