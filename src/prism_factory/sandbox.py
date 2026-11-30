@@ -4,18 +4,14 @@ A Git worktree isolates files but enforces nothing. Before Factory launches a
 session it wraps the command in an OS sandbox whose write policy is:
 
 * writes are denied by default;
-* allowed: the task worktree (workers only), the session's own inbox (which
-  also holds the session's private Claude config directory), temp dirs,
-  ``/dev``, and only the Git metadata a commit needs: this task's own
-  ``factory/<task>/`` ref and reflog directory and its worktree git dir.
-  New objects go to a private store in the session inbox
-  (``GIT_OBJECT_DIRECTORY``); the repo's object store is never writable. The
-  controller lists that store as an alternate so references resolve, and
-  imports accepted commits with ``index-pack --strict``;
+* allowed: the task's own clone (workers only — its refs, config, hooks, and
+  objects belong to that clone alone), the session's own inbox (which also
+  holds the session's private Claude config directory), temp dirs, and
+  ``/dev``;
 * explicitly protected even inside allowed trees: ``$HOME`` (shell profiles,
   ``~/.claude``), the Factory state root (controller database, locks,
-  sibling inboxes), the operator's main checkout, and the repo's Git config
-  and hooks.
+  sibling inboxes, other task clones), and the operator's main checkout
+  including its ``.git``.
 
 Every launch first runs ``self_test`` inside the same policy and refuses to
 start a session unless permitted writes succeed and protected writes fail.
@@ -206,30 +202,17 @@ def default_sandbox() -> Sandbox:
 
 
 def build_policy(*, role: str, worktree: Path, inbox: Path, state_root: Path, main_checkout: Path,
-                 git_common_dir: Path | None, worktree_git_dir: Path | None = None, branch: str | None = None,
                  home: Path | None = None) -> Policy:
+    """Write policy for a session in its own task clone (see ``worktrees``)."""
     writable = [inbox, Path(tempfile.gettempdir())]
     if os.environ.get("TMPDIR"):
         writable.append(Path(os.environ["TMPDIR"]))
     protected = [state_root, main_checkout]
     if home:
         protected.append(home)
-    if git_common_dir:
-        protected.append(git_common_dir)  # config, hooks, other refs stay read-only
     readonly = None
     if role == "worker":
-        writable.append(worktree)
-        if git_common_dir:
-            # A commit writes objects to the session's private store (inside its
-            # inbox), its own branch ref and reflog, and its worktree git dir.
-            # Each task branch lives in a private namespace, factory/<task>/work,
-            # so only this task's ref directory is writable.
-            if branch and branch.startswith("factory/") and branch.endswith("/work"):
-                namespace = Path(*branch.split("/")[:-1])
-                writable.append(git_common_dir / "refs" / "heads" / namespace)
-                writable.append(git_common_dir / "logs" / "refs" / "heads" / namespace)
-            if worktree_git_dir:
-                writable.append(worktree_git_dir)
+        writable.append(worktree)  # the whole task clone, including its own .git
     else:
         readonly = worktree
     return Policy(writable=writable, protected=protected, readonly_worktree=readonly)
