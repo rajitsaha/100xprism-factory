@@ -94,7 +94,7 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 **Prerequisites.** macOS or Linux, Python 3.11+, Git, the GitHub CLI, Claude Code, and a running Docker Engine. Workers run inside an OS sandbox: Seatbelt on macOS or bubblewrap on Linux. SQLite is the default database. The optional PostgreSQL backend reuses a configured server or provisions a Factory-owned Compose service. Install applies and verifies the schema before Factory accepts work. [Database setup](docs/DESIGN.md#database-setup)
 
 ```bash
-pipx install .
+pipx install .                # or: uv tool install .   (no pipx? see the runbook)
 100xprism-factory install
 cd /path/to/project
 100xprism init

@@ -13,7 +13,19 @@ cd /path/to/project && 100xprism init
 100xprism-factory doctor --repo . --json
 ```
 
-PostgreSQL is optional. Install the extra (`pipx inject 100xprism-factory 'psycopg[binary]'`), then run one of these:
+If `pipx` is not installed, use one of these instead of `pipx install .`. Each puts `100xprism-factory` in an isolated environment; the rest of the steps are unchanged.
+
+| Tool | Install from the checkout | Add the PostgreSQL extra | Upgrade after pulling |
+|---|---|---|---|
+| pipx | `pipx install .` | `pipx install --force '.[postgres]'` | `pipx install --force .` |
+| uv | `uv tool install .` | `uv tool install --reinstall '.[postgres]'` | `uv tool install --reinstall .` |
+| venv + pip | `python3.11 -m venv ~/.venvs/factory && ~/.venvs/factory/bin/pip install .` | `~/.venvs/factory/bin/pip install '.[postgres]'` | `~/.venvs/factory/bin/pip install .` |
+
+If you installed the PostgreSQL extra, upgrade with `'.[postgres]'` in place of `.`, or the driver is dropped. uv needs `--reinstall`, not `--force`, to rebuild after a pull, because the package version does not change between commits. For the venv, use any Python 3.11+ interpreter.
+
+`uv tool` links the executable into `~/.local/bin` by default (`uv tool dir --bin` shows where), and `uv tool update-shell` adds that directory to `PATH`. With a plain venv, link the executable yourself (`mkdir -p ~/.local/bin && ln -s ~/.venvs/factory/bin/100xprism-factory ~/.local/bin/`, with `~/.local/bin` on `PATH`) or call it by its full path. To get pipx itself, run `brew install pipx` (macOS) or `apt install pipx` (Debian/Ubuntu), then `pipx ensurepath`. After an upgrade, run `100xprism-factory install` again to refresh the skill and apply new migrations.
+
+PostgreSQL is optional. Install the extra (see the table above), then run one of these:
 
 ```bash
 100xprism-factory install --database postgres                         # Factory-managed Compose service
