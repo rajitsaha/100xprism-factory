@@ -15,7 +15,7 @@ import traceback
 from typing import Callable
 
 from . import __version__
-from .context import DEPLOY, DEV, GITHUB_WRITE, WORKER_LAUNCH, Context, installed_context
+from .context import DEPLOY, DEV, GITHUB_WRITE, LOCAL_DRAFT, WORKER_LAUNCH, Context, installed_context
 from .errors import EXIT_OK, EXIT_UNEXPECTED, Conflict, FactoryError, InvalidInput
 
 SCHEMA_VERSION = 1
@@ -88,11 +88,22 @@ def _read_stdin() -> str:
 
 
 def _lookup(ctx: Context):
+    """Repo-scoped lookup; requires a ready database unless one was injected."""
     if ctx.lookup is not None:
         return ctx.lookup
-    from .intake import EmptyLookup
+    from .store import SqliteLookup
 
-    return EmptyLookup()
+    return SqliteLookup(_open_store(ctx))
+
+
+def _open_store(ctx: Context):
+    from .store import Store
+
+    status = _database_status(ctx)
+    if not status.get("ready"):
+        raise Conflict(status.get("code", "database_not_ready"), status.get("message", "Database is not ready."),
+                       database=status)
+    return Store(ctx.database_path)
 
 
 def _github_identity() -> dict:
@@ -126,7 +137,7 @@ def _doctor(ctx: Context, args) -> dict:
     repo = discover_repo(args.repo)
     docker = check_docker()
     database = _database_status(ctx)
-    known = _lookup(ctx).repo_known(repo.canonical) if database.get("ready") else False
+    known = _lookup(ctx).repo_known(repo.canonical) if (database.get("ready") or ctx.lookup) else False
     if not docker.ready:
         status, code, action = "error", docker.code, docker.message
     elif not database.get("ready"):
@@ -150,8 +161,35 @@ def _doctor(ctx: Context, args) -> dict:
 
 
 def _database_status(ctx: Context) -> dict:
-    return {"backend": "sqlite", "ready": False, "code": "database_not_ready",
-            "message": "Database provisioning is not available in this build."}
+    from .store import readiness
+
+    status = readiness(ctx.database_path)
+    if not status["ready"] and status.get("code") == "database_missing" and ctx.mode == DEV:
+        status["message"] = "No development database yet; rerun through scripts/dev_factory.py to create it."
+    return status
+
+
+@command("plan.draft", capability=LOCAL_DRAFT)
+def _plan_draft(ctx: Context, args) -> dict:
+    from .plan import save_draft
+    from .repo import discover_repo, redact_url
+
+    if not args.stdin:
+        raise InvalidInput("invalid_arguments", "plan draft reads one JSON document from stdin; pass --stdin.")
+    raw = _read_stdin()
+    repo = discover_repo(args.repo)
+    try:
+        document = json.loads(raw)
+    except ValueError as exc:
+        raise InvalidInput("invalid_json", f"The draft is not valid JSON: {exc}") from exc
+    store = _open_store(ctx)
+    try:
+        result = save_draft(store, repo=repo.canonical, origin_url=redact_url(repo.origin_url), document=document,
+                            epic_id=args.epic, confirm_repo=args.confirm_repo)
+    finally:
+        store.close()
+    diag(f"Saved {result['epic_id']} revision {result['revision']} ({len(result['task_ids'])} tasks) for {repo.canonical}")
+    return envelope(ctx, "ok", "draft_saved", repo=repo.canonical, **result)
 
 
 @command("intake")
@@ -191,6 +229,14 @@ def _release_stage(ctx: Context, args) -> dict:
 # ------------------------------------------------------------------ parser
 
 
+def _epic_arg(value: str) -> str:
+    import re
+
+    if not re.fullmatch(r"(?i)EPIC-[1-9][0-9]*", value, flags=re.ASCII):
+        raise InvalidInput("invalid_input", f"{value!r} is not a valid epic ID.")
+    return value.upper()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="100xprism-factory", description="100xPrism Factory")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
@@ -219,6 +265,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(handler="task.run")
 
     plan = sub.add_parser("plan", help="Plans").add_subparsers(dest="plan_cmd", required=True, parser_class=_Parser)
+    p = plan.add_parser("draft", help="Validate and save a draft plan read from stdin")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--stdin", action="store_true")
+    p.add_argument("--json", action="store_true", help="JSON output (always on)")
+    p.add_argument("--epic", type=_epic_arg, help="Save a new revision of this epic")
+    p.add_argument("--confirm-repo", help="Confirm the canonical repo on first use")
+    p.set_defaults(handler="plan.draft")
     p = plan.add_parser("publish", help="Publish a draft as a plan PR")
     p.add_argument("epic_id")
     p.add_argument("--repo", default=".")

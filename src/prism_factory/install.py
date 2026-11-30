@@ -160,6 +160,7 @@ def install(*, database: str = "sqlite", version: str = __version__) -> InstallR
     docker = require_docker()  # before any write
     with file_lock(paths.lock_dir() / "install.lock"):
         target, outcome = install_skill(version)
-        # Database provisioning lands with T03 (persisted draft plans).
-        db_report: dict = {"backend": "sqlite", "status": "not_provisioned"}
+        from . import store
+
+        db_report = store.provision_sqlite(paths.default_database_path())
     return InstallResult(target, outcome, version, db_report, docker.as_dict())

@@ -36,9 +36,12 @@ Use the same routing as `/factory`, replacing `100xprism-factory` with
 3. Save a draft by passing one JSON document on stdin:
 
    ```bash
-   python3 scripts/dev_factory.py plan draft --repo . --stdin --json <<'FACTORY_DRAFT'
+   python3 scripts/dev_factory.py plan draft --repo . --stdin --json [--confirm-repo <repo>] [--epic EPIC-<n>] <<'FACTORY_DRAFT'
    { ...draft JSON... }
    FACTORY_DRAFT
    ```
 
+   On first use in a repo (`repo_confirmation_required: true`), show the user
+   the `repo` value, ask them to confirm it, and only then pass
+   `--confirm-repo <repo>`. Pass `--epic EPIC-<n>` to save a new revision.
    Report the assigned `epic_id`, task IDs, and revision.
