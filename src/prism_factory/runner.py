@@ -281,8 +281,9 @@ class Runner:
         wt_git_dir = worktrees.verify_link(self.root, Path(wt["path"]), wt["name"])
         claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
         claude_home.mkdir(mode=0o700)
+        common_dir = worktrees.git_common_dir(self.root)
         policy = build_policy(role=role, worktree=Path(wt["path"]), inbox=inbox, state_root=paths.state_root(),
-                              main_checkout=self.root, git_common_dir=worktrees.git_common_dir(self.root),
+                              main_checkout=self.root, git_common_dir=common_dir,
                               worktree_git_dir=wt_git_dir, branch=wt["branch"], home=paths.home())
         sandbox.self_test(policy)  # refuse to launch unless the policy is enforced
         spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
@@ -364,7 +365,11 @@ class Runner:
         if inv["role"] == "worker" and sha:
             branch = self.store.conn.execute("SELECT branch FROM worktrees WHERE id = ?",
                                              (inv["worktree_id"],)).fetchone()[0]
+            worktrees.verify_link(self.root, Path(inv["worktree_path"]), inv["worktree_name"], branch=branch)
             head = worktrees.branch_head(self.root, branch)
+            if head == sha and worktrees.git(self.root, "merge-base", "--is-ancestor", attempt["base_sha"], sha,
+                                             check=False).returncode != 0:
+                raise Conflict("handoff_not_based_on_base", f"{sha[:12]} does not build on the attempt base.")
             if head != sha:
                 raise Conflict("handoff_sha_mismatch", f"Handoff SHA {sha[:12]} is not the worktree HEAD {head[:12]}.")
         if inv["role"] == "reviewer":

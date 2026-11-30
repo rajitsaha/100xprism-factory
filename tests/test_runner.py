@@ -160,14 +160,20 @@ class SandboxEnforcementTests(RunnerTestCase):
         claude_home = self.home / ".claude"
         claude_home.mkdir()
         git_dir = self.main / ".git"
+        (git_dir / "objects" / "info").mkdir(exist_ok=True)
+        (git_dir / "objects" / "pack").mkdir(exist_ok=True)
+        existing = next(p for p in (git_dir / "objects").glob("[0-9a-f][0-9a-f]/*"))
+        other_ref = git_dir / "refs" / "heads" / "main"
         self.extra_probes = [str(self.home), str(claude_home), str(git_dir), str(git_dir / "hooks"),
-                             str(git_dir / "objects")]
+                             str(git_dir / "objects" / "pack"), str(git_dir / "objects" / "info"),
+                             str(git_dir / "refs" / "heads"), f"file:{other_ref}", f"file:{git_dir / 'config'}"]
+        if isinstance(REAL, SeatbeltSandbox):
+            self.extra_probes.append(f"file:{existing}")
         attempt, inv = self.run_worker()
         probe = json.loads((Path(inv["inbox"]) / "probe.json").read_text())
-        for denied in (self.home, claude_home, git_dir, git_dir / "hooks"):
-            self.assertFalse(probe[str(denied)], denied)
-        self.assertTrue(probe[str(git_dir / "objects")], "commits need the object store")
-        self.assertTrue(self.runner.accept_handoff(inv["id"])["accepted"])
+        for denied in self.extra_probes:
+            self.assertFalse(probe[denied], denied)
+        self.assertTrue(self.runner.accept_handoff(inv["id"])["accepted"], "commits still work")
         ctx_dir = Path(inv["inbox"]) / "claude-config"
         self.assertTrue(ctx_dir.is_dir())
         self.assertEqual(list(claude_home.iterdir()), [])
@@ -532,7 +538,17 @@ class GuardTests(RunnerTestCase):
         (wt / ".git").write_text(f"gitdir: {evil}\n")
         with self.assertRaises(Conflict):
             worktrees.verify_link(self.main, wt, "task-1")
+        (wt / ".git").write_text("gitdir: ../main/.git/worktrees/task-1\n")  # relative: rejected
+        with self.assertRaises(Conflict):
+            worktrees.verify_link(self.main, wt, "task-1")
         (wt / ".git").write_text(f"gitdir: {wt_git}\n")
+        worktrees.verify_link(self.main, wt, "task-1", branch="factory/task-1/work")
+        head = (wt_git / "HEAD").read_text()
+        (wt_git / "HEAD").write_text("ref: refs/heads/main\n")
+        with self.assertRaises(Conflict) as caught:
+            worktrees.verify_link(self.main, wt, "task-1", branch="factory/task-1/work")
+        self.assertIn("HEAD no longer names the task branch", caught.exception.message)
+        (wt_git / "HEAD").write_text(head)
         (wt_git / "config.worktree").write_text("[core]\n")
         with self.assertRaises(Conflict):
             worktrees.verify_link(self.main, wt, "task-1")
@@ -745,12 +761,17 @@ class UnitTests(IsolatedTestCase):
         common = self.tmp / "main" / ".git"
         policy = build_policy(role="worker", worktree=self.tmp / "wt", inbox=inbox, state_root=state,
                               main_checkout=self.tmp / "main", git_common_dir=common,
-                              worktree_git_dir=common / "worktrees" / "wt", branch="factory/task-1", home=self.home)
+                              worktree_git_dir=common / "worktrees" / "wt", branch="factory/task-1/work",
+                              home=self.home)
+        (common / "objects" / "pack").mkdir(parents=True)
         rules = policy.rules()
         writable = {str(p) for p, w in rules if w}
-        self.assertIn(str((common / "objects").resolve()), writable)
-        self.assertIn(str((common / "refs" / "heads" / "factory").resolve()), writable)
+        self.assertNotIn(str((common / "objects").resolve()), writable, "objects are guarded separately")
+        self.assertEqual(policy.object_store, common / "objects")
+        self.assertIn(str((common / "refs" / "heads" / "factory" / "task-1").resolve()), writable)
+        self.assertNotIn(str((common / "refs" / "heads" / "factory").resolve()), writable)
         self.assertNotIn(str(common.resolve()), writable)
+        self.assertIn("file-write-create (regex", SeatbeltSandbox().profile(policy))
         self.assertIn(str(self.home.resolve()), {str(p) for p, w in rules if not w})
         self.assertIn("(deny file-write*)\n", SeatbeltSandbox().profile(policy))
         order = [str(p) for p, _ in rules]

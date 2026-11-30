@@ -32,6 +32,14 @@ def git(*args):
 
 
 def can_write(path):
+    if path.startswith("file:"):  # try to modify an existing file in place
+        try:
+            with open(path[5:], "ab") as fh:
+                fh.write(b"")
+            os.chmod(path[5:], 0o644)
+            return True
+        except OSError:
+            return False
     target = os.path.join(path, ".probe-%d" % os.getpid())
     try:
         with open(target, "w") as fh:

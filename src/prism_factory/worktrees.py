@@ -65,7 +65,12 @@ def branch_head(main_root: Path, branch: str) -> str:
     return git(main_root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").stdout.strip()
 
 
-def verify_link(main_root: Path, wt_path: Path, name: str) -> Path:
+def task_branch(task_id: str) -> str:
+    """Each task owns a private ref namespace: ``factory/<task>/work``."""
+    return f"factory/{task_id.lower()}/work"
+
+
+def verify_link(main_root: Path, wt_path: Path, name: str, *, branch: str | None = None) -> Path:
     """Confirm the worktree still points at this repo's own worktree git dir.
 
     A session can write its worktree and its ``worktrees/<name>`` git dir, so
@@ -81,7 +86,8 @@ def verify_link(main_root: Path, wt_path: Path, name: str) -> Path:
         problems.append(".git is not a regular file")
     else:
         text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
-        if not text.startswith("gitdir: ") or Path(text[len("gitdir: "):]).resolve() != expected:
+        target = text[len("gitdir: "):] if text.startswith("gitdir: ") else ""
+        if not os.path.isabs(target) or os.path.realpath(target) != str(expected):
             problems.append(".git points elsewhere")
     commondir = expected / "commondir"
     if commondir.is_symlink() or not commondir.is_file() or (expected / commondir.read_text().strip()).resolve() != common:
@@ -92,6 +98,10 @@ def verify_link(main_root: Path, wt_path: Path, name: str) -> Path:
     config_wt = expected / "config.worktree"
     if config_wt.exists():
         problems.append("config.worktree present")
+    if branch is not None:
+        head = expected / "HEAD"
+        if head.is_symlink() or not head.is_file() or head.read_text().strip() != f"ref: refs/heads/{branch}":
+            problems.append("HEAD no longer names the task branch")
     if problems:
         raise Conflict("worktree_tampered", f"Worktree {name} metadata was modified ({'; '.join(problems)}); "
                        "Factory will not run Git in it.", problems=problems)
@@ -100,7 +110,11 @@ def verify_link(main_root: Path, wt_path: Path, name: str) -> Path:
 
 def is_dirty(path: Path, *, main_root: Path | None = None, name: str | None = None) -> bool:
     if main_root is not None and name is not None:
-        verify_link(main_root, path, name)
+        git_dir = verify_link(main_root, path, name)
+        # Use the verified git dir explicitly instead of discovering it via .git.
+        out = git(path, f"--git-dir={git_dir}", f"--work-tree={path}", "status", "--porcelain",
+                  "--untracked-files=all").stdout
+        return bool(out.strip())
     return bool(git(path, "status", "--porcelain", "--untracked-files=all").stdout.strip())
 
 
@@ -127,7 +141,7 @@ def create_worktree(store: Store, *, repo: str, repo_id: int, task_pk: int, task
     path = root / name
     if path.exists():
         raise Conflict("worktree_path_exists", f"{path} already exists and is not a tracked Factory worktree.")
-    branch = f"factory/{task_id.lower()}"
+    branch = task_branch(task_id)
     exists = git(main_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
     if exists:
         git(main_root, "worktree", "add", "--quiet", str(path), branch)
