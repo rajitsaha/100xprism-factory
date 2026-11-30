@@ -42,16 +42,12 @@ CHECKPOINT_SUFFIX = ".checkpoint.json"
 HARDENED = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
             "-c", "protocol.ext.allow=never")
 
-_sandbox = None  # the sandbox used for Git inside untrusted clones
-_protected: list[Path] = []  # extra paths that Git inside a clone may never write (main checkouts)
+_sandbox = None  # the sandbox used for Git inside untrusted clones (default: the OS sandbox)
 
 
-def use_sandbox(sandbox, *, protect: list[Path] | None = None) -> None:
+def use_sandbox(sandbox) -> None:
     global _sandbox
     _sandbox = sandbox
-    for path in protect or []:
-        if Path(path) not in _protected:
-            _protected.append(Path(path))
 
 
 def _clean_env() -> dict:
@@ -71,14 +67,19 @@ def git(cwd: Path, *args: str, check: bool = True, env: dict | None = None) -> s
     return proc
 
 
-def clone_git(path: Path, *args: str, writable: bool = False, check: bool = True) -> subprocess.CompletedProcess:
-    """Run Git inside an untrusted task clone, confined by the session sandbox."""
+def clone_git(path: Path, *args: str, main_root: Path, writable: bool = False,
+              check: bool = True) -> subprocess.CompletedProcess:
+    """Run Git inside an untrusted task clone, confined by the session sandbox.
+
+    ``main_root`` (the operator's checkout) is always protected, alongside
+    ``$HOME`` and the Factory state root.
+    """
     from .sandbox import Policy, default_sandbox, session_env
 
     sandbox = _sandbox or default_sandbox()
     tmp = Path(tempfile.gettempdir())
     policy = Policy(writable=[tmp, path] if writable else [tmp],
-                    protected=[paths.home(), paths.state_root(), *_protected],
+                    protected=[paths.home(), paths.state_root(), Path(main_root)],
                     readonly_worktree=None if writable else path)
     argv = sandbox.wrap(["git", *HARDENED, "-C", str(path), *args], policy)
     env = session_env({"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1"})
@@ -111,16 +112,29 @@ def task_branch(task_id: str) -> str:
     return f"factory/{task_id.lower()}/work"
 
 
-def is_dirty(path: Path) -> bool:
-    out = clone_git(path, "status", "--porcelain", "--untracked-files=all", check=False)
+def is_dirty(path: Path, *, main_root: Path) -> bool:
+    out = clone_git(path, "status", "--porcelain", "--untracked-files=all", main_root=main_root, check=False)
     if out.returncode != 0:
         raise Conflict("worktree_unreadable", f"Cannot read {path} status: {out.stderr.strip()[:200]}")
     return bool(out.stdout.strip())
 
 
-def reset_to(path: Path, sha: str) -> None:
+def reset_to(path: Path, sha: str, *, main_root: Path) -> None:
     """Move a task clone to ``sha`` (already in the repository it borrows from)."""
-    clone_git(path, "reset", "--quiet", "--hard", sha, writable=True)
+    clone_git(path, "reset", "--quiet", "--hard", sha, main_root=main_root, writable=True)
+
+
+def make_review_checkout(main_root: Path, path: Path, sha: str) -> Path:
+    """A fresh, controller-made checkout of exactly ``sha`` for a reviewer.
+
+    Reviewers never run in a worker's clone, whose config, hooks, attributes
+    drivers, or info files a worker could have rigged to change what the
+    reviewer sees.
+    """
+    git(path.parent, "clone", "--quiet", "--shared", "--no-checkout", str(main_root), str(path))
+    git(path, "remote", "remove", "origin")
+    git(path, "checkout", "--quiet", "--detach", sha)
+    return path
 
 
 def import_objects(main_root: Path, sha: str, *, base_sha: str, objects: Path) -> None:
@@ -200,7 +214,7 @@ def handoff_files(store: Store, worktree_id: int) -> list[Path]:
     return files
 
 
-def removal_blockers(store: Store, wt: dict, *, now: str | None = None) -> list[str]:
+def removal_blockers(store: Store, wt: dict, *, main_root: Path, now: str | None = None) -> list[str]:
     now = now or utcnow()
     reasons = []
     if wt["reserved_for"] is not None:
@@ -217,7 +231,7 @@ def removal_blockers(store: Store, wt: dict, *, now: str | None = None) -> list[
         reasons.append("session_not_exited")
     if Path(wt["path"]).exists():
         try:
-            if is_dirty(Path(wt["path"])):
+            if is_dirty(Path(wt["path"]), main_root=main_root):
                 reasons.append("dirty")
         except Conflict:
             reasons.append("unreadable")
@@ -233,7 +247,7 @@ def remove_worktree(store: Store, worktree_id: int, *, main_root: Path, reason: 
         _unlink_files(store, worktree_id)
         return {"worktree_id": worktree_id, "removed": True, "already": True}
     if wt["status"] != "removal_pending":
-        blockers = removal_blockers(store, wt)
+        blockers = removal_blockers(store, wt, main_root=main_root)
         if blockers:
             with store.transaction() as conn:
                 conn.execute("UPDATE worktrees SET status = CASE WHEN ? THEN 'retained' ELSE status END,"

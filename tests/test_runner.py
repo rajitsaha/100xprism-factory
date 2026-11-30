@@ -209,7 +209,7 @@ class SandboxEnforcementTests(RunnerTestCase):
             fh.write(f"[core]\n\tfsmonitor = {hook}\n[filter \"x\"]\n\tclean = {hook}\n\tsmudge = {hook}\n")
         (wt / ".gitattributes").write_text("* filter=x\n")
         worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
-        worktrees.reset_to(wt, attempt["base_sha"]) if wt.exists() else None
+        worktrees.reset_to(wt, attempt["base_sha"], main_root=self.main) if wt.exists() else None
         self.assertFalse(marker.exists(), "clone-controlled config never runs with controller authority")
 
     def test_concurrent_sessions_write_only_their_own_inbox(self):
@@ -235,8 +235,16 @@ class SandboxEnforcementTests(RunnerTestCase):
         attempt, inv = self.run_worker()
         self.runner.accept_handoff(inv["id"])
         sha = self.runner._attempt(attempt["id"])["head_sha"]
+        # A worker rigs its own clone's config; the reviewer must never run there.
+        clone = Path(self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?",
+                                             (attempt["worktree_id"],)).fetchone()[0])
+        with open(clone / ".git" / "config", "a") as fh:
+            fh.write('[diff "x"]\n\ttextconv = cat /dev/null\n')
         self.mode = "review"
         rev = self.runner.launch(attempt["id"], "reviewer")
+        checkout = Path(rev["inbox"]) / "review"
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), sha)
+        self.assertNotIn("textconv", (checkout / ".git" / "config").read_text())
         brief = (Path(rev["inbox"]) / "brief.md").read_text()
         self.assertIn(f"..{sha[:12]}", brief)
         self.assertIn("+card status", brief)

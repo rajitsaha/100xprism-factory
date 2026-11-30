@@ -87,7 +87,7 @@ class Runner:
         self.lock = lock
         self.sandbox = sandbox
         if sandbox is not None:
-            worktrees.use_sandbox(sandbox, protect=[self.root])  # Git inside task clones runs confined too
+            worktrees.use_sandbox(sandbox)  # Git inside task clones runs confined too
         self.launcher = launcher or sessions.HeadlessLauncher()
         self.command = command or claude_command
         self.lease_seconds = lease_seconds
@@ -218,7 +218,9 @@ class Runner:
         checks = {c["id"]: c for c in doc["checks"]}
         lines = [f"# Factory {role} brief · {task['task_id']} · attempt {attempt['number']}", "",
                  f"- Epic: {task['epic_id']} (approved plan revision {attempt['plan_revision']})",
-                 f"- Task: {spec['title']}", f"- Worktree: `{wt['path']}` (branch `{wt['branch']}`)",
+                 f"- Task: {spec['title']}",
+                 (f"- Worktree: `{wt['path']}` (your own clone; PR branch `{wt['branch']}`)" if role == "worker"
+                  else f"- Review checkout: your working directory, read-only, exactly `{review_sha}`"),
                  f"- Base SHA: `{attempt['base_sha']}`", f"- Invocation: `{inv_id}` · Attempt ID: {attempt['id']}", "",
                  "## Requirements"]
         for req in reqs:
@@ -280,14 +282,18 @@ class Runner:
         brief_path = inbox / "brief.md"
         brief_path.write_text(brief, encoding="utf-8")
         sandbox = self.sandbox or default_sandbox()
-        worktrees.use_sandbox(sandbox, protect=[self.root])
+        worktrees.use_sandbox(sandbox)
         claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
         claude_home.mkdir(mode=0o700)
-        policy = build_policy(role=role, worktree=Path(wt["path"]), inbox=inbox, state_root=paths.state_root(),
+        workdir = Path(wt["path"])
+        if role == "reviewer":
+            # Never the worker's clone: a fresh checkout of exactly the pinned head.
+            workdir = worktrees.make_review_checkout(self.root, inbox / "review", review_sha)
+        policy = build_policy(role=role, worktree=workdir, inbox=inbox, state_root=paths.state_root(),
                               main_checkout=self.root, home=paths.home())
         sandbox.self_test(policy)  # refuse to launch unless the policy is enforced
         spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
-                          Path(wt["path"]), wt["name"], inbox, brief_path, model)
+                          workdir, wt["name"], inbox, brief_path, model)
         argv = sandbox.wrap(self.command(spec), policy)
         env = session_env({
             "FACTORY_INBOX": str(inbox), "FACTORY_INVOCATION_ID": inv_id, "FACTORY_ATTEMPT_ID": str(attempt_id),
@@ -309,7 +315,7 @@ class Runner:
             self._event(conn, "session.starting", "task", task["task_id"],
                         {"invocation_id": inv_id, "role": role, "attempt_id": attempt_id, "worktree_id": wt["id"]})
         try:
-            handle = self.launcher.start(argv, cwd=Path(wt["path"]), env=env, log_path=inbox / "session.log")
+            handle = self.launcher.start(argv, cwd=workdir, env=env, log_path=inbox / "session.log")
         except Exception as exc:
             with self.store.transaction() as conn:
                 conn.execute("UPDATE invocations SET status = 'failed', ended_at = ?, cleanup_status = 'confirmed'"
