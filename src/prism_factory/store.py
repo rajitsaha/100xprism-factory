@@ -27,7 +27,8 @@ MIGRATION_PACKAGE = "prism_factory"
 MIGRATION_DIR = "migrations/sqlite"
 _MIGRATION_NAME = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
 REQUIRED_TABLES = ("schema_migrations", "repos", "epics", "plan_revisions", "tasks", "events", "external_actions",
-                   "worktrees", "attempts", "invocations", "handoffs", "evidence", "ci_failures")
+                   "worktrees", "attempts", "invocations", "handoffs", "evidence", "ci_failures", "usage",
+                   "usage_fields", "usage_reports", "usage_conflicts", "pr_allocations", "infra_costs")
 
 
 def utcnow() -> str:

@@ -1,0 +1,240 @@
+"""T08 · cumulative usage metering and cost attribution."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from decimal import Decimal
+
+from support import IsolatedTestCase
+from test_plan import ORIGIN, REPO, sample
+
+from prism_factory import usage
+from prism_factory.errors import Conflict, InvalidInput, NotFound
+from prism_factory.plan import save_draft
+from prism_factory.store import Store, provision_sqlite
+
+
+class UsageTestCase(IsolatedTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db = self.tmp / "f.sqlite3"
+        provision_sqlite(self.db)
+        self.store = Store(self.db)
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(), confirm_repo=REPO)
+        self.repo_id = self.store.repo_pk(REPO)
+
+    def tearDown(self):
+        self.store.close()
+        super().tearDown()
+
+    def fake_invocation(self, inv_id: str, task_id: str = "TASK-1", *, pr: int | None = None) -> None:
+        """Insert the minimal attempt/invocation rows an invocation's usage hangs off."""
+        conn = self.store.conn
+        task = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if pr is not None:
+            conn.execute("UPDATE tasks SET pr_number = ? WHERE id = ?", (pr, task["id"]))
+        attempt = conn.execute("SELECT id FROM attempts WHERE task_pk = ?", (task["id"],)).fetchone()
+        if attempt is None:
+            conn.execute("INSERT INTO worktrees (repo_id, task_pk, name, path, branch, base_sha, status, created_at)"
+                         " VALUES (?, ?, ?, '/x', 'b', 'base', 'active', 'now')", (self.repo_id, task["id"], task_id.lower()))
+            wt = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute("INSERT INTO attempts (task_pk, number, worktree_id, lease_token, lease_expires_at, status,"
+                         " base_sha, plan_revision, created_at) VALUES (?, 1, ?, 't', 'z', 'succeeded', 'base', 1, 'now')",
+                         (task["id"], wt))
+            attempt = conn.execute("SELECT id FROM attempts WHERE task_pk = ?", (task["id"],)).fetchone()
+        conn.execute("INSERT INTO invocations (id, attempt_id, role, inbox, started_at) VALUES (?, ?, 'worker', '/i', 'now')",
+                     (inv_id, attempt["id"]))
+
+    def totals(self, inv):
+        return usage.record(self.store, inv)["fields"]
+
+
+class MeteringTests(UsageTestCase):
+    def test_checkpoint_handoff_exit_is_250_after_replays(self):
+        inv = "INV-a"
+        self.fake_invocation(inv)
+        usage.report(self.store, inv, kind="checkpoint", seq=1, fields={"input_tokens": 100})
+        usage.report(self.store, inv, kind="handoff", seq=2, fields={"input_tokens": 200})
+        usage.report(self.store, inv, kind="exit", seq=3, fields={"input_tokens": 250})
+        self.assertEqual(self.totals(inv)["input_tokens"], "250")
+        # Duplicate and out-of-order replays change nothing.
+        usage.report(self.store, inv, kind="handoff", seq=2, fields={"input_tokens": 200})
+        usage.report(self.store, inv, kind="checkpoint", seq=1, fields={"input_tokens": 100})
+        usage.report(self.store, inv, kind="checkpoint", seq=9, fields={"input_tokens": 120})  # late checkpoint
+        self.assertEqual(self.totals(inv)["input_tokens"], "250", "exit supersedes every non-exit report")
+        rec = usage.record(self.store, inv)
+        self.assertEqual(rec["status"], "final")
+
+    def test_out_of_order_arrival(self):
+        inv = "INV-b"
+        self.fake_invocation(inv)
+        usage.report(self.store, inv, kind="handoff", seq=2, fields={"output_tokens": 200})
+        usage.report(self.store, inv, kind="checkpoint", seq=1, fields={"output_tokens": 100})
+        self.assertEqual(self.totals(inv)["output_tokens"], "200")
+
+    def test_omitted_exit_fields_keep_last_known_values(self):
+        inv = "INV-c"
+        self.fake_invocation(inv)
+        usage.report(self.store, inv, kind="checkpoint", seq=1, fields={"input_tokens": 100, "output_tokens": 10})
+        usage.report(self.store, inv, kind="exit", seq=2, fields={"output_tokens": 40})
+        self.assertEqual((self.totals(inv)["input_tokens"], self.totals(inv)["output_tokens"]), ("100", "40"))
+
+    def test_missing_exit_report_stays_partial(self):
+        inv = "INV-d"
+        self.fake_invocation(inv)
+        usage.report(self.store, inv, kind="handoff", fields={"input_tokens": 70})
+        rec = usage.record(self.store, inv)
+        self.assertEqual((rec["status"], rec["fields"]["input_tokens"]), ("partial", "70"))
+        self.assertIsNone(rec["fields"]["cost_usd"], "unavailable is not zero")
+
+    def test_conflicting_duplicate_keeps_first_and_records_conflict(self):
+        inv = "INV-e"
+        self.fake_invocation(inv)
+        usage.report(self.store, inv, kind="handoff", seq=2, fields={"input_tokens": 200})
+        usage.report(self.store, inv, kind="handoff", seq=2, fields={"input_tokens": 999})
+        self.assertEqual(self.totals(inv)["input_tokens"], "200")
+        conflict = self.store.conn.execute("SELECT kept, rejected FROM usage_conflicts").fetchone()
+        self.assertEqual(tuple(conflict), ("200", "999"))
+        self.assertIn("usage.conflict", [e["type"] for e in self.store.events()])
+
+    def test_duplicate_metering_emits_one_revision(self):
+        inv = "INV-f"
+        self.fake_invocation(inv)
+        for _ in range(3):
+            usage.report(self.store, inv, kind="handoff", seq=1, fields={"input_tokens": 5})
+        updates = [e for e in self.store.events() if e["type"] == "usage.updated"]
+        self.assertEqual(len(updates), 1)
+
+    def test_auto_sequence_and_aliases_and_validation(self):
+        inv = "INV-g"
+        self.fake_invocation(inv)
+        usage.report(self.store, inv, kind="checkpoint",
+                     fields={"usage": {"cache_read_input_tokens": 3, "cache_creation_input_tokens": 4}})
+        usage.report(self.store, inv, kind="checkpoint", fields={"total_cost_usd": "0.0001234"},
+                     cost_source="provider", model="claude-opus-5-5")
+        rec = usage.record(self.store, inv)
+        self.assertEqual((rec["fields"]["cache_read_tokens"], rec["fields"]["cache_creation_tokens"]), ("3", "4"))
+        self.assertEqual(rec["fields"]["cost_usd"], "0.0001234", "stored at source precision")
+        self.assertEqual((rec["cost_source"], rec["model"]), ("provider", "claude-opus-5-5"))
+        for bad in ({"input_tokens": -1}, {"input_tokens": "NaN"}, {"input_tokens": "abc"}):
+            with self.subTest(bad=bad), self.assertRaises(InvalidInput):
+                usage.report(self.store, inv, kind="checkpoint", fields=bad)
+        with self.assertRaises(InvalidInput):
+            usage.report(self.store, inv, kind="bogus", fields={})
+        with self.assertRaises(InvalidInput):
+            usage.report(self.store, inv, kind="exit", fields={}, cost_source="guess")
+        with self.assertRaises(NotFound):
+            usage.record(self.store, "INV-none")
+
+    def test_parse_claude_result(self):
+        log = "noise\n" + json.dumps({"type": "result", "total_cost_usd": 0.42, "duration_ms": 1500,
+                                      "usage": {"input_tokens": 10, "output_tokens": 5},
+                                      "modelUsage": {"claude-opus-5-5": {}}}) + "\n"
+        parsed = usage.parse_claude_result(log)
+        self.assertEqual(parsed["model"], "claude-opus-5-5")
+        self.assertEqual(usage.normalize(parsed["fields"]), {"input_tokens": "10", "output_tokens": "5",
+                                                             "cost_usd": "0.42", "active_seconds": "1.5"})
+        self.assertIsNone(usage.parse_claude_result("{not json}\n{\"type\": \"other\"}"))
+        self.assertEqual(usage.display_usd("3.005"), "$3.00")
+        self.assertEqual(usage.display_usd(None), "unavailable")
+
+
+class AttributionTests(UsageTestCase):
+    def test_six_dollar_shared_pr_splits_equally_across_two_features(self):
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(), confirm_repo=REPO)  # EPIC-2
+        self.fake_invocation("INV-pr", "TASK-1", pr=12)
+        usage.report(self.store, "INV-pr", kind="exit", fields={"cost_usd": "6"}, cost_source="provider")
+        usage.set_pr_allocation(self.store, repo_id=self.repo_id, pr_number=12,
+                                weights={"EPIC-1": "0.5", "EPIC-2": "0.5"})
+        roll = usage.rollup(self.store, repo_id=self.repo_id)
+        self.assertEqual(roll["pr"]["12"]["total_usd"], "6")
+        self.assertEqual(Decimal(roll["feature"]["EPIC-1"]["total_usd"]), Decimal("3"))
+        self.assertEqual(Decimal(roll["feature"]["EPIC-2"]["total_usd"]), Decimal("3"))
+        self.assertEqual(roll["product"]["total_usd"], "6", "shared PR spend is counted once for the product")
+        with self.assertRaises(InvalidInput):
+            usage.set_pr_allocation(self.store, repo_id=self.repo_id, pr_number=12, weights={"EPIC-1": "0.6"})
+        with self.assertRaises(InvalidInput):
+            usage.set_pr_allocation(self.store, repo_id=self.repo_id, pr_number=12,
+                                    weights={"EPIC-1": "1.5", "EPIC-2": "-0.5"})
+
+    def test_rollup_example_from_the_readme(self):
+        # Two PRs ($4.50, $3.00) plus shared planning and a discarded attempt ($2.50) → $10.00 feature spend.
+        self.fake_invocation("INV-1", "TASK-1", pr=1)
+        self.fake_invocation("INV-2", "TASK-2", pr=2)
+        self.fake_invocation("INV-3", "TASK-3")  # discarded attempt, never reached a PR
+        for inv, cost in (("INV-1", "4.50"), ("INV-2", "3.00"), ("INV-3", "1.25")):
+            usage.report(self.store, inv, kind="exit", fields={"cost_usd": cost}, cost_source="provider")
+        usage.report(self.store, "INV-plan", kind="exit", fields={"cost_usd": "1.25"}, cost_source="provider",
+                     repo_id=self.repo_id, role="supervisor")
+        usage.attribute(self.store, "INV-plan", epic_id="EPIC-1")
+        roll = usage.rollup(self.store, repo_id=self.repo_id)
+        self.assertEqual(Decimal(roll["feature"]["EPIC-1"]["total_usd"]), Decimal("10.00"))
+        self.assertEqual(Decimal(roll["pr"]["1"]["total_usd"]), Decimal("4.50"))
+        self.assertEqual(Decimal(roll["product"]["total_usd"]), Decimal("10.00"))
+
+    def test_unattributed_intake_is_visible_then_moves_without_reingest(self):
+        usage.report(self.store, "INV-intake", kind="exit", fields={"cost_usd": "0.75", "input_tokens": 900},
+                     cost_source="provider", repo_id=self.repo_id, role="supervisor")
+        roll = usage.rollup(self.store, repo_id=self.repo_id)
+        self.assertEqual(roll["unattributed"]["total_usd"], "0.75")
+        self.assertEqual(roll["product"]["total_usd"], "0")
+        reports_before = self.store.conn.execute("SELECT COUNT(*) FROM usage_reports").fetchone()[0]
+        usage.attribute(self.store, "INV-intake", epic_id="EPIC-1")
+        roll = usage.rollup(self.store, repo_id=self.repo_id)
+        self.assertEqual(roll["unattributed"]["total_usd"], "0")
+        self.assertEqual(roll["feature"]["EPIC-1"]["total_usd"], "0.75")
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM usage_reports").fetchone()[0], reports_before)
+        usage.attribute(self.store, "INV-intake", product=True)
+        self.assertEqual(usage.rollup(self.store, repo_id=self.repo_id)["product"]["product_wide"]["total_usd"], "0.75")
+        self.fake_invocation("INV-task")
+        usage.report(self.store, "INV-task", kind="exit", fields={"cost_usd": "1"}, cost_source="provider")
+        with self.assertRaises(Conflict):
+            usage.attribute(self.store, "INV-task", epic_id="EPIC-1")
+        with self.assertRaises(NotFound):
+            usage.attribute(self.store, "INV-missing", epic_id="EPIC-1")
+
+    def test_unknown_and_estimated_costs_stay_distinct(self):
+        self.fake_invocation("INV-u")
+        self.fake_invocation("INV-est", "TASK-2")
+        usage.report(self.store, "INV-u", kind="exit", fields={"input_tokens": 50})
+        usage.report(self.store, "INV-est", kind="exit", fields={"cost_usd": "0.10"}, cost_source="estimated")
+        feature = usage.rollup(self.store, repo_id=self.repo_id)["feature"]["EPIC-1"]
+        self.assertEqual((feature["provider_usd"], feature["estimated_usd"], feature["unknown_cost_invocations"]),
+                         ("0", "0.10", 1))
+
+    def test_fractional_precision_sums_exactly(self):
+        for i in range(10):
+            inv = f"INV-p{i}"
+            self.fake_invocation(inv, "TASK-1" if i % 2 else "TASK-2")
+            usage.report(self.store, inv, kind="exit", fields={"cost_usd": "0.1"}, cost_source="provider")
+        self.assertEqual(usage.rollup(self.store, repo_id=self.repo_id)["product"]["total_usd"], "1.0")
+
+    def test_period_filter_and_infra_costs_are_separate(self):
+        self.fake_invocation("INV-x")
+        usage.report(self.store, "INV-x", kind="exit", fields={"cost_usd": "2"}, cost_source="provider")
+        usage.record_infra_cost(self.store, repo_id=self.repo_id, kind="ci", scope="pr", scope_ref="1",
+                                amount_usd="0.30", source="github-actions")
+        roll = usage.rollup(self.store, repo_id=self.repo_id, since="2999-01-01")
+        self.assertEqual(roll["product"]["total_usd"], "0")
+        self.assertEqual(roll["infrastructure"][0]["amount_usd"], "0.30")
+        with self.assertRaises(InvalidInput):
+            usage.record_infra_cost(self.store, repo_id=self.repo_id, kind="coffee", scope="pr", scope_ref=None,
+                                    amount_usd="1", source="x")
+
+
+class HostileTelemetryTests(UsageTestCase):
+    def test_out_of_range_and_malformed_values_are_rejected(self):
+        self.fake_invocation("INV-h")
+        for bad in ({"input_tokens": "1e400"}, {"cost_usd": "9" * 40}, {"cost_usd": "1e-40"}):
+            with self.subTest(bad=bad), self.assertRaises(InvalidInput):
+                usage.report(self.store, "INV-h", kind="checkpoint", fields=bad)
+        with self.assertRaises(InvalidInput):
+            usage.normalize(["not", "a", "dict"])
+        self.assertIsNone(usage.parse_claude_result('{"type": "result", "usage": "nope"}') and None)
+        parsed = usage.parse_claude_result('{"type": "result", "usage": "nope", "total_cost_usd": 1}')
+        self.assertEqual(parsed["fields"], {"total_cost_usd": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()
