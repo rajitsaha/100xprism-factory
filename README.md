@@ -40,6 +40,19 @@ The proposed dashboard trace follows three loops.
 
 For checkout, a requirement ID can link the status-mapping unit test, the end-to-end checkout test, and the UI and accessibility review. The repo policy also specifies coverage and security checks, plus a performance test when the change warrants one. The dashboard should show which evidence cleared each gate and why a missing, failing, or stale check stopped progress.
 
+### One Factory task
+
+![One task follows a Claude worktree, local tests, a PR, independent review, and human merge. Dashed paths show planned CI feedback and the handoff to epic release.](docs/diagrams/05-one-factory-task.png)
+
+- **Exists today.** A Claude worker implements and tests in its own worktree, opens a PR, and hands off the commit SHA. An independent reviewer can send changes back to that worker. Factory checks approval against the current head and waits for a human merge by default.
+- **Planned.** Factory sends a failed CI result back to the worker, reruns CI on the new merge candidate, and requires fresh review for a changed head. Once a human merges, Factory passes the merged SHA and verification evidence to the epic release workflow.
+
+### Several tasks in one epic
+
+![The checkout API and UI tasks run in parallel. Both must merge before the end-to-end task starts. The planned epic release follows merged-commit regression.](docs/diagrams/06-parallel-epic-tasks.png)
+
+For checkout, **A** implements the API and **B** builds the UI against the agreed API contract. They can run at the same time because their worktrees and files are separate. **C** adds the end-to-end test after both PRs merge. The scheduler already supports dependencies and a parallelism limit. The proposed epic release waits for the required work to merge, runs regression on the final merged revision, then builds and verifies one artifact in staging.
+
 ## How the pieces fit together
 
 AI-DLC describes how the team develops and delivers software. The Factory coordinates that work across sessions and GitHub. Inside each session, a coding agent uses a model, a harness, context, and tools to complete its assignment.
