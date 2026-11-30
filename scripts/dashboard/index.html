@@ -211,7 +211,7 @@ function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;',
 function copyText(id){const el=document.getElementById(id);if(!el)return;const text=el.textContent||'';navigator.clipboard&&navigator.clipboard.writeText?navigator.clipboard.writeText(text):null;}
 function money2(c){return c==null?'<span class=muted>—</span>':'$'+(+c).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});}
 const NAV=[
- ['Factory',[['home','Command center','home'],['floor','Live floor','lanes'],['graph','Epic graph','graph']]],
+ ['Factory',[['home','Command center','home'],['floor','Live floor','lanes'],['graph','Epic graph','graph'],['pilot','Staging pilot','box']]],
  ['Stack',[['stack','Stack map','layers'],['harnesses','Harnesses & models','cpu'],['context','Context','ctx']]],
  ['Examples',[['demos','Rollout demos','box']]]
 ];
@@ -525,6 +525,7 @@ function renderFactory(){
  if(current==='harnesses')renderHarness();
  if(current==='context')renderContextLive();
  if(current==='demos')renderDemos();
+ if(current==='pilot')renderPilot();
  document.getElementById('meta').textContent=FACT?.generated?'Updated '+new Date(FACT.generated*1000).toLocaleTimeString():'';
  document.querySelectorAll('[data-picker]').forEach(el=>{el.innerHTML=factoryPicker();});
  renderDrawer();refreshCounts();
@@ -535,6 +536,23 @@ function renderFactory(){
  }
 }
 
+function renderPilot(){
+ const el=document.getElementById('fx-pilot'), run=FACT?.pilot;
+ if(!run){
+  el.textContent=FACT_ERR||'Waiting for pilot intake. Serve the dashboard with --pilot pointing to the pilot run directory.';
+  return;
+ }
+ el.innerHTML=`<section><h2>${esc(run.epic)} <span class="state ${run.status==='needs attention'?'s-bad':'s-wait'}">${esc(run.status)}</span></h2>
+ <p>${esc(run.environment)} · Plan revision ${esc(run.revision)} · <code>${esc(run.endpoint)}</code></p>
+ <p>Last observed artifact <code>${esc(run.active_digest||'Awaiting first probe')}</code></p>
+ <p>Candidate <code>${esc(run.candidate_digest||'Awaiting build')}</code></p>
+ <ul>${Object.entries(run.requirements).map(([id,description])=>`<li>${run.events.some(e=>e.requirement===id)?'Verified':'Pending'} · ${esc(description)}</li>`).join('')}</ul>
+ </section><section><h2>Release evidence</h2>
+ <div class=table-wrap><table><thead><tr><th scope=col>Phase</th><th scope=col>Observed at</th><th scope=col>Outcome</th><th scope=col>Evidence</th></tr></thead><tbody>
+ ${run.events.map(e=>`<tr><th scope=row>${esc(e.sequence)}. ${esc(e.phase)}</th><td>${esc(new Date(e.timestamp*1000).toLocaleTimeString())}</td><td>${esc(e.outcome)}</td>
+ <td>${esc(e.detail)}${e.http_status!=null?` <strong>HTTP ${esc(e.http_status)}</strong> · ${esc(e.latency_ms)} ms`:''}${e.digest?`<br><code>${esc(e.digest)}</code>`:''}</td></tr>`).join('')}
+ </tbody></table></div></section>`;
+}
 function renderDemos(){
  const el=document.getElementById('fx-demos');
  const runs=FACT?.demo_runs||[];
@@ -554,6 +572,7 @@ function render(){
   pane('stack',pagehead('Stack map','Inspect the orchestrator, models, context, and delivery gates.')+'<div id=fx-stack></div>',current),
   pane('harnesses',pagehead('Harnesses & models','See the coding tools and their assigned roles.')+'<div id=fx-harn></div>',current),
   pane('context',pagehead('Context','Inspect estimated prompt sizes and reported context usage.')+'<div id=fx-ctx></div>',current),
+  pane('pilot',pagehead('Staging pilot','Follow deployment, HTTP probes, and recovery.')+'<div id=fx-pilot></div>',current),
   pane('demos',pagehead('Rollout demos','Simulated deployments, health checks, and rollback. No cloud account required.')+'<div id=fx-demos></div>',current)
  ].join('');
  document.getElementById('app').innerHTML=`<div class=shell>${sideTabs(current)}<main>${panes}</main></div>`;
@@ -570,6 +589,7 @@ document.addEventListener('keydown',event=>{
  if(event.key==='Escape'&&SEL){closeDrawer();return;}
  if((event.key==='Enter'||event.key===' ')&&event.target.matches('[role=button][data-action]')){event.preventDefault();event.target.click();}});
 applyTheme(store('100xprism-theme')||'light');
+if(new URLSearchParams(location.search).has('pilot'))store('100xprism-tab','pilot');
 if(new URLSearchParams(location.search).has('demo'))store('100xprism-tab','demos');
 render();loadFactory();
 document.addEventListener('mousemove',e=>{const el=e.target.closest('[data-tip]');const tip=document.getElementById('tip');

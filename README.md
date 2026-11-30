@@ -2,7 +2,7 @@
 
 An experimental, self-hosted runtime for software epics. The preview runs a task DAG across headless coding agents in Git worktrees, records independent reviews, and shows the work in a live local console.
 
-The [epic plan](docs/EPIC-PLAN.md) defines production deployment, monitoring, and rollback as required parts of the same epic. The current runtime covers planning through PR delivery. The rollout demos exercise the proposed completion behavior with simulated deployments and health samples.
+The [epic plan](docs/EPIC-PLAN.md) defines production deployment, monitoring, and rollback as required parts of the same epic. The runtime covers planning through PR delivery and includes a local staging pilot. The rollout demos exercise the proposed completion behavior with simulated deployments and health samples.
 
 ## Get started
 
@@ -20,6 +20,47 @@ cd 100xprism-factory
 Replace the example task in `factory.json` with your approved plan. Run `review-plan <dir>` before `run <dir>`. Use a disposable repository for the preview and keep the default manual PR merge policy for shared branches. The console binds to loopback and displays status, dependencies, agent activity, reviews, CI, and PRs.
 
 Add this checkout's `bin` directory to your PATH to invoke `100xprism-factory` from other directories. 100xPrism users may use `/factory` or `/100x factory` to invoke the same CLI when the optional integration is installed.
+
+## Live staging pilot
+
+Create a fresh state directory and run the three commands in separate terminals, using
+the same absolute path for `PILOT_DIR` in each terminal. Start the staging service
+and the dashboard before running the controller.
+
+```bash
+PILOT_DIR=$(mktemp -d)
+printf '%s\n' "$PILOT_DIR"
+./bin/100xprism-factory stage-pilot "$PILOT_DIR"
+./bin/100xprism-factory dashboard --pilot "$PILOT_DIR"
+./bin/100xprism-factory run-pilot "$PILOT_DIR"
+```
+
+The local staging service serves a digest-verified checkout release over loopback
+HTTP. The controller records intake and the plan revision, deploys the baseline
+and candidate, verifies the candidate response, then injects a checkout dependency
+failure. A measured HTTP 503 triggers rollback. Three fresh HTTP 200 responses
+from the baseline verify recovery, and the epic stays open. The dashboard shows
+each event as it is recorded and reloads the evidence when reopened.
+
+The command above uses a local staging service. The shared staging drill is
+defined in `.github/workflows/shared-staging-pilot.yml`. It uses the factory's
+dedicated GitHub Pages site and the `github-pages` review gate. The authorized
+pilot branch is `codex/factory-shared-staging`.
+
+The workflow publishes the candidate checkout, then withdraws its checkout
+endpoint to produce HTTP 404 while the candidate release marker remains live.
+After reading back the drill's GitHub issue, the workflow restores the baseline
+checkout bytes and verifies their digest in three fresh HTTP 200 responses.
+The `factory-pilot-trace-<attempt>` workflow artifact contains the recorded
+plan and observations. To follow a GitHub Actions run in the local dashboard, use
+a fresh `PILOT_DIR` and start these commands in separate terminals.
+
+```bash
+./bin/100xprism-factory dashboard --pilot "$PILOT_DIR"
+python3 scripts/watch_shared_pilot.py "$RUN_ID" "$PILOT_DIR"
+```
+
+Controller restart recovery remains a future milestone.
 
 ## Offline rollout demos
 

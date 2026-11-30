@@ -1,0 +1,110 @@
+name: Shared staging pilot
+
+on:
+  push:
+    branches: [codex/factory-shared-staging]
+  workflow_dispatch:
+
+concurrency:
+  group: factory-shared-staging
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify pilot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts -p 'test_*staging_pilot.py'
+
+  deploy:
+    name: Deploy and observe shared staging
+    needs: verify
+    if: github.repository == 'rajitsaha/100xprism-factory' && github.ref == 'refs/heads/codex/factory-shared-staging'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: https://rajitsaha.github.io/100xprism-factory/
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+      pages: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Record intake, approval, and build
+        run: python3 scripts/shared_staging_pilot.py build
+      - name: Upload baseline
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        with:
+          name: baseline-${{ github.run_attempt }}
+          path: pilot-artifacts/baseline
+      - name: Upload candidate
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: pilot-artifacts/candidate
+      - name: Upload fault
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        with:
+          name: fault-${{ github.run_attempt }}
+          path: pilot-artifacts/fault
+      - name: Upload rollback
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        with:
+          name: rollback-${{ github.run_attempt }}
+          path: pilot-artifacts/rollback
+      - name: Deploy baseline
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: baseline-${{ github.run_attempt }}
+          timeout: '120000'
+      - name: Verify baseline
+        id: baseline
+        run: python3 scripts/shared_staging_pilot.py baseline
+      - name: Deploy candidate
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: candidate-${{ github.run_attempt }}
+          timeout: '120000'
+      - name: Verify candidate
+        run: python3 scripts/shared_staging_pilot.py candidate
+      - name: Deploy checkout fault
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: fault-${{ github.run_attempt }}
+          timeout: '120000'
+      - name: Observe staging breach
+        run: python3 scripts/shared_staging_pilot.py breach
+      - name: Deliver and verify GitHub issue
+        run: python3 scripts/shared_staging_pilot.py alert
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Restore baseline
+        id: rollback
+        if: always() && steps.baseline.outcome == 'success'
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: rollback-${{ github.run_attempt }}
+          timeout: '120000'
+      - name: Verify baseline recovery
+        if: always() && steps.rollback.outcome == 'success'
+        run: python3 scripts/shared_staging_pilot.py recovery
+      - name: Finalize trace
+        if: always()
+        run: python3 scripts/shared_staging_pilot.py finish
+      - name: Publish trace
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: factory-pilot-trace-${{ github.run_attempt }}
+          path: pilot-evidence
+          if-no-files-found: error
