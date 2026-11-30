@@ -86,6 +86,8 @@ class Runner:
         self.root = Path(root)
         self.lock = lock
         self.sandbox = sandbox
+        if sandbox is not None:
+            worktrees.use_sandbox(sandbox, protect=[self.root])  # Git inside task clones runs confined too
         self.launcher = launcher or sessions.HeadlessLauncher()
         self.command = command or claude_command
         self.lease_seconds = lease_seconds
@@ -278,23 +280,11 @@ class Runner:
         brief_path = inbox / "brief.md"
         brief_path.write_text(brief, encoding="utf-8")
         sandbox = self.sandbox or default_sandbox()
-        wt_git_dir = worktrees.verify_link(self.root, Path(wt["path"]), wt["name"])
+        worktrees.use_sandbox(sandbox, protect=[self.root])
         claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
         claude_home.mkdir(mode=0o700)
-        common_dir = worktrees.git_common_dir(self.root)
-        session_objects = inbox / "objects"
-        extra_env: dict = {}
-        if role == "worker":
-            # Private object store; the repo store is a read-only alternate for
-            # the session, and the session store a read-only alternate for the repo.
-            for sub in ("pack", "info"):
-                (session_objects / sub).mkdir(parents=True, exist_ok=True)
-            worktrees.register_alternate(self.root, session_objects)
-            extra_env = {"GIT_OBJECT_DIRECTORY": str(session_objects),
-                         "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common_dir / "objects")}
         policy = build_policy(role=role, worktree=Path(wt["path"]), inbox=inbox, state_root=paths.state_root(),
-                              main_checkout=self.root, git_common_dir=common_dir,
-                              worktree_git_dir=wt_git_dir, branch=wt["branch"], home=paths.home())
+                              main_checkout=self.root, home=paths.home())
         sandbox.self_test(policy)  # refuse to launch unless the policy is enforced
         spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
                           Path(wt["path"]), wt["name"], inbox, brief_path, model)
@@ -303,7 +293,6 @@ class Runner:
             "FACTORY_INBOX": str(inbox), "FACTORY_INVOCATION_ID": inv_id, "FACTORY_ATTEMPT_ID": str(attempt_id),
             "FACTORY_WORKTREE_NAME": wt["name"], "FACTORY_ROLE": role, "CLAUDE_CONFIG_DIR": str(claude_home),
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
-            **extra_env,
         })
         context["sandbox"] = sandbox.name
         context["launcher"] = getattr(self.launcher, "kind", "custom")
@@ -373,15 +362,12 @@ class Runner:
             raise Conflict("stale_handoff", f"Attempt {attempt['id']} is {attempt['status']} or its lease expired; "
                            "the result was not applied.", attempt_status=attempt["status"])
         sha = doc.get("sha")
-        if inv["role"] == "worker" and sha:
-            branch = self.store.conn.execute("SELECT branch FROM worktrees WHERE id = ?",
-                                             (inv["worktree_id"],)).fetchone()[0]
-            worktrees.verify_link(self.root, Path(inv["worktree_path"]), inv["worktree_name"], branch=branch)
-            head = worktrees.branch_head(self.root, branch)
-            if head == sha and sha != attempt["base_sha"]:
-                worktrees.import_objects(self.root, sha, base_sha=attempt["base_sha"])
-            if head != sha:
-                raise Conflict("handoff_sha_mismatch", f"Handoff SHA {sha[:12]} is not the worktree HEAD {head[:12]}.")
+        if inv["role"] == "worker" and sha and sha != attempt["base_sha"]:
+            # Import the reported commit from the task clone, verified object by
+            # object; a commit that is missing, forged, or not built on the base
+            # is rejected.
+            worktrees.import_objects(self.root, sha, base_sha=attempt["base_sha"],
+                                     objects=Path(inv["worktree_path"]) / ".git" / "objects")
         if inv["role"] == "reviewer":
             review_sha = json.loads(inv["context"]).get("review_sha")
             if sha != review_sha:

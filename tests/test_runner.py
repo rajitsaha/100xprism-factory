@@ -177,32 +177,40 @@ class SandboxEnforcementTests(RunnerTestCase):
         self.assertTrue((Path(inv["inbox"]) / "claude-config").is_dir())
         self.assertEqual(list(claude_home.iterdir()), [])
 
-    def test_unaccepted_commits_never_leave_dangling_refs_and_accepted_ones_are_imported(self):
-        self.mode = "success"
+    def test_session_commits_stay_in_the_clone_until_imported(self):
         attempt = self.runner.start_attempt("TASK-1")
         inv = self.runner.launch(attempt["id"], "worker")
         self.wait_for(self.runner.handoff_path(inv["id"]))
         sha = json.loads(self.runner.handoff_path(inv["id"]).read_text())["sha"]
-        # The session's commit lives in its private store, yet the repo stays healthy.
-        self.assertTrue(any((Path(inv["inbox"]) / "objects").rglob("*")))
+        # The repository never references the session's commit before acceptance.
+        self.assertNotEqual(subprocess.run(["git", "-C", str(self.main), "cat-file", "-e", sha]).returncode, 0)
+        self.assertFalse((self.main / ".git" / "objects" / "info" / "alternates").exists())
         self.assertEqual(subprocess.run(["git", "-C", str(self.main), "fsck", "--connectivity-only"],
                                         capture_output=True).returncode, 0)
-        git(self.main, "rev-list", "--all")
         self.runner.accept_handoff(inv["id"])
-        alternates = self.main / ".git" / "objects" / "info" / "alternates"
-        saved = alternates.read_text()
-        alternates.unlink()  # without the session store, the commit must still be there
-        try:
-            self.assertEqual(git(self.main, "cat-file", "-t", sha), "commit")
-        finally:
-            alternates.write_text(saved)
+        self.assertEqual(git(self.main, "cat-file", "-t", sha), "commit")
+        self.assertFalse((self.main / ".git" / "objects" / "info" / "alternates").exists())
         self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
         self.assertTrue(worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main,
                                                   reason="x")["removed"])
-        self.assertNotIn(str(Path(inv["inbox"]) / "objects"), alternates.read_text() if alternates.exists() else "")
-        self.assertEqual(git(self.main, "rev-parse", "refs/heads/factory/task-1/work"), sha)
-        self.assertEqual(subprocess.run(["git", "-C", str(self.main), "fsck", "--connectivity-only"],
-                                        capture_output=True).returncode, 0)
+        self.assertEqual(git(self.main, "cat-file", "-t", sha), "commit")
+
+    def test_hostile_clone_config_cannot_act_outside_the_sandbox(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
+        wt = Path(self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?",
+                                          (attempt["worktree_id"],)).fetchone()[0])
+        marker = self.main / "pwned"
+        hook = self.tmp / "hook.sh"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\ncat\n")
+        hook.chmod(0o755)
+        with open(wt / ".git" / "config", "a") as fh:
+            fh.write(f"[core]\n\tfsmonitor = {hook}\n[filter \"x\"]\n\tclean = {hook}\n\tsmudge = {hook}\n")
+        (wt / ".gitattributes").write_text("* filter=x\n")
+        worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
+        worktrees.reset_to(wt, attempt["base_sha"]) if wt.exists() else None
+        self.assertFalse(marker.exists(), "clone-controlled config never runs with controller authority")
 
     def test_concurrent_sessions_write_only_their_own_inbox(self):
         self.mode = "success-sibling"
@@ -381,7 +389,7 @@ class HandoffLifecycleTests(RunnerTestCase):
         good = json.loads(path.read_text())
         cases = {
             "handoff_identity_mismatch": {**good, "attempt_id": 999},
-            "handoff_sha_mismatch": {**good, "sha": "f" * 40},
+            "handoff_not_based_on_base": {**good, "sha": "f" * 40},
             "invalid_handoff": {**good, "result": "maybe"},
         }
         for code, doc in cases.items():
@@ -541,59 +549,27 @@ class GuardTests(RunnerTestCase):
         report = self.make_runner().reconcile()
         self.assertNotIn(rev["id"], report["accepted"])
 
-    def test_tampered_worktree_metadata_is_never_used(self):
+    def test_failed_removal_retains_worktree_and_files(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
+        with mock.patch.object(worktrees.shutil, "rmtree", side_effect=OSError("busy")):
+            result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
+        self.assertEqual(result["reasons"], ["remove_failed"])
+        self.assertTrue(self.runner.handoff_path(inv["id"]).exists())
+        self.assertEqual(self.store.conn.execute("SELECT status FROM worktrees WHERE id = ?",
+                                                 (attempt["worktree_id"],)).fetchone()[0], "retained")
+
+    def test_unreadable_clone_is_retained(self):
         attempt, inv = self.run_worker()
         self.runner.accept_handoff(inv["id"])
         self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
         wt = Path(self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?",
                                           (attempt["worktree_id"],)).fetchone()[0])
-        wt_git = self.main / ".git" / "worktrees" / "task-1"
-        evil = self.tmp / "evil"
-        evil.mkdir()
-        (evil / "config").write_text("[core]\n\tfsmonitor = touch /tmp/pwned\n")
-        original = (wt_git / "commondir").read_text()
-        (wt_git / "commondir").write_text(str(evil) + "\n")
-        with self.assertRaises(Conflict) as caught:
-            worktrees.verify_link(self.main, wt, "task-1")
-        self.assertEqual(caught.exception.code, "worktree_tampered")
+        (wt / ".git" / "HEAD").write_text("garbage\n")
         result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
-        self.assertEqual(result["reasons"], ["tampered"])
+        self.assertEqual(result["reasons"], ["unreadable"])
         self.assertTrue(wt.exists())
-        (wt_git / "commondir").write_text(original)
-        (wt / ".git").unlink()
-        (wt / ".git").write_text(f"gitdir: {evil}\n")
-        with self.assertRaises(Conflict):
-            worktrees.verify_link(self.main, wt, "task-1")
-        (wt / ".git").write_text("gitdir: ../main/.git/worktrees/task-1\n")  # relative: rejected
-        with self.assertRaises(Conflict):
-            worktrees.verify_link(self.main, wt, "task-1")
-        (wt / ".git").write_text(f"gitdir: {wt_git}\n")
-        worktrees.verify_link(self.main, wt, "task-1", branch="factory/task-1/work")
-        head = (wt_git / "HEAD").read_text()
-        (wt_git / "HEAD").write_text("ref: refs/heads/main\n")
-        with self.assertRaises(Conflict) as caught:
-            worktrees.verify_link(self.main, wt, "task-1", branch="factory/task-1/work")
-        self.assertIn("HEAD no longer names the task branch", caught.exception.message)
-        (wt_git / "HEAD").write_text(head)
-        (wt_git / "config.worktree").write_text("[core]\n")
-        with self.assertRaises(Conflict):
-            worktrees.verify_link(self.main, wt, "task-1")
-        (wt_git / "config.worktree").unlink()
-        (wt_git / "gitdir").write_text(str(evil / ".git") + "\n")
-        with self.assertRaises(Conflict):
-            worktrees.verify_link(self.main, wt, "task-1")
-
-    def test_git_refusal_to_remove_retains_worktree(self):
-        attempt, inv = self.run_worker()
-        self.runner.accept_handoff(inv["id"])
-        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
-        wt = self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?", (attempt["worktree_id"],)).fetchone()[0]
-        git(self.main, "worktree", "lock", wt)
-        result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
-        self.assertEqual(result["reasons"], ["remove_failed"])
-        self.assertTrue(Path(wt).exists())
-        self.assertTrue(self.runner.handoff_path(inv["id"]).exists())
-        git(self.main, "worktree", "unlock", wt)
 
     def test_shutdown_of_never_started_or_gone_sessions(self):
         attempt = self.runner.start_attempt("TASK-1")
@@ -719,57 +695,48 @@ class WorktreeCleanupTests(RunnerTestCase):
 
 
 class ObjectImportTests(IsolatedTestCase):
-    def make_commit(self, main: Path, store: Path, content: bytes) -> tuple[str, str]:
-        env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(store),
-               "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(main / ".git" / "objects")}
-        run = lambda *a, data=None: subprocess.run(["git", "-C", str(main), *a], input=data, capture_output=True,
+    def make_commit(self, content: bytes) -> tuple[str, str]:
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(self.store),
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(self.main / ".git" / "objects")}
+        run = lambda *a, data=None: subprocess.run(["git", "-C", str(self.main), *a], input=data, capture_output=True,
                                                    env=env, check=True).stdout.decode().strip()
         blob = run("hash-object", "-w", "--stdin", data=content)
         tree = run("mktree", data=f"100644 blob {blob}\tnew.txt\n".encode())
-        base = git(main, "rev-parse", "HEAD")
-        commit = run("-c", "user.name=w", "-c", "user.email=w@x", "commit-tree", tree, "-p", base, "-m", "w")
+        commit = run("-c", "user.name=w", "-c", "user.email=w@x", "commit-tree", tree, "-p", self.base, "-m", "w")
         return commit, blob
 
     def setUp(self):
         super().setUp()
         self.main = make_repo(self.tmp / "main")
-        self.store = self.tmp / "store"
+        self.store = self.tmp / "clone-objects"
         (self.store / "pack").mkdir(parents=True)
-        (self.store / "info").mkdir()
-        worktrees.register_alternate(self.main, self.store)
-        worktrees.register_alternate(self.main, self.store)  # idempotent
         self.base = git(self.main, "rev-parse", "HEAD")
 
     def test_verified_import(self):
-        sha, _ = self.make_commit(self.main, self.store, b"hello\n")
-        worktrees.import_objects(self.main, sha, base_sha=self.base)
-        worktrees.unregister_alternate(self.main, self.store)
+        sha, _ = self.make_commit(b"hello\n")
+        worktrees.import_objects(self.main, sha, base_sha=self.base, objects=self.store)
         self.assertEqual(git(self.main, "cat-file", "-t", sha), "commit")
+        self.assertFalse((self.main / ".git" / "objects" / "info" / "alternates").exists())
 
     def test_forged_object_is_rejected(self):
         import zlib
 
-        sha, blob = self.make_commit(self.main, self.store, b"hello\n")
+        sha, blob = self.make_commit(b"hello\n")
         path = self.store / blob[:2] / blob[2:]
         path.chmod(0o644)
         path.write_bytes(zlib.compress(b"blob 7\x00forged!"))
         with self.assertRaises(Conflict) as caught:
-            worktrees.import_objects(self.main, sha, base_sha=self.base)
+            worktrees.import_objects(self.main, sha, base_sha=self.base, objects=self.store)
         self.assertEqual(caught.exception.code, "handoff_objects_invalid")
+        self.assertNotEqual(subprocess.run(["git", "-C", str(self.main), "cat-file", "-e", blob]).returncode, 0)
 
     def test_commit_must_build_on_base(self):
         orphan = subprocess.run(["git", "-C", str(self.main), "-c", "user.name=w", "-c", "user.email=w@x",
                                  "commit-tree", git(self.main, "rev-parse", "HEAD^{tree}"), "-m", "orphan"],
                                 capture_output=True, text=True, check=True).stdout.strip()
         with self.assertRaises(Conflict) as caught:
-            worktrees.import_objects(self.main, orphan, base_sha=self.base)
+            worktrees.import_objects(self.main, orphan, base_sha=self.base, objects=self.store)
         self.assertEqual(caught.exception.code, "handoff_not_based_on_base")
-
-    def test_unregister_without_file(self):
-        alt = self.main / ".git" / "objects" / "info" / "alternates"
-        alt.unlink()
-        worktrees.unregister_alternate(self.main, self.store)
-        self.assertFalse(alt.exists())
 
 
 class UnitTests(IsolatedTestCase):
@@ -838,26 +805,19 @@ class UnitTests(IsolatedTestCase):
         state = self.tmp / "state"
         inbox = state / "inboxes" / "x"
         inbox.mkdir(parents=True)
-        common = self.tmp / "main" / ".git"
-        policy = build_policy(role="worker", worktree=self.tmp / "wt", inbox=inbox, state_root=state,
-                              main_checkout=self.tmp / "main", git_common_dir=common,
-                              worktree_git_dir=common / "worktrees" / "wt", branch="factory/task-1/work",
-                              home=self.home)
-        (common / "objects" / "pack").mkdir(parents=True)
+        clone = state / "worktrees" / "r" / "task-1"
+        policy = build_policy(role="worker", worktree=clone, inbox=inbox, state_root=state,
+                              main_checkout=self.tmp / "main", home=self.home)
         rules = policy.rules()
-        writable = {str(p) for p, w in rules if w}
-        self.assertFalse(any(w.startswith(str((common / "objects").resolve())) for w in writable),
-                         "the repo object store is never writable")
-        self.assertIn(str((common / "refs" / "heads" / "factory" / "task-1").resolve()), writable)
-        self.assertNotIn(str((common / "refs" / "heads" / "factory").resolve()), writable)
-        self.assertNotIn(str(common.resolve()), writable)
-        self.assertNotIn("regex", SeatbeltSandbox().profile(policy))
-        self.assertIn(str(self.home.resolve()), {str(p) for p, w in rules if not w})
-        self.assertIn("(deny file-write*)\n", SeatbeltSandbox().profile(policy))
         order = [str(p) for p, _ in rules]
         self.assertLess(order.index(str(state.resolve())), order.index(str(inbox.resolve())))
-        self.assertEqual(dict((str(p), w) for p, w in rules)[str(inbox.resolve())], True)
+        writable = {str(p) for p, w in rules if w}
+        self.assertIn(str(inbox.resolve()), writable)
+        self.assertIn(os.path.realpath(clone), writable)
+        self.assertNotIn(str((self.tmp / "main").resolve()), writable)
+        self.assertIn(str(self.home.resolve()), {str(p) for p, w in rules if not w})
         profile = SeatbeltSandbox().profile(policy)
+        self.assertIn("(deny file-write*)\n", profile)
         self.assertLess(profile.index(f'(deny file-write* (subpath "{state.resolve()}"))'),
                         profile.index(f'(allow file-write* (subpath "{inbox.resolve()}"))'))
         bw = BubblewrapSandbox()
@@ -870,9 +830,9 @@ class UnitTests(IsolatedTestCase):
         with self.assertRaises(Conflict):
             SeatbeltSandbox().profile(Policy(writable=[Path('/tmp/a"b')], protected=[]))
         self.assertEqual(NoSandbox().wrap(["x"], policy), ["x"])
-        reviewer = build_policy(role="reviewer", worktree=self.tmp / "wt", inbox=inbox, state_root=state,
-                                main_checkout=self.tmp / "main", git_common_dir=None)
-        self.assertEqual(reviewer.readonly_worktree, self.tmp / "wt")
+        reviewer = build_policy(role="reviewer", worktree=clone, inbox=inbox, state_root=state,
+                                main_checkout=self.tmp / "main")
+        self.assertEqual(reviewer.readonly_worktree, clone)
 
     def test_default_sandbox_selection(self):
         with mock.patch.object(SeatbeltSandbox, "available", return_value=False), \
