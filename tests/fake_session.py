@@ -1,0 +1,94 @@
+"""A scripted stand-in for a Claude worker or reviewer session.
+
+Usage: fake_session.py <mode> [probe paths...]
+
+Runs inside the real sandbox and launcher, with the environment the runner
+sets (FACTORY_INBOX, FACTORY_INVOCATION_ID, ...). It records which probe paths
+it could write to, does its "work", publishes a handoff through the real
+``python -m prism_factory.handoff`` helper, then keeps running (like an idle
+Claude session) until the controller stops it.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+mode = sys.argv[1]
+probes = sys.argv[2:]
+inbox = os.environ["FACTORY_INBOX"]
+name = os.environ["FACTORY_WORKTREE_NAME"]
+role = os.environ["FACTORY_ROLE"]
+
+if "stubborn" in mode:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+
+def git(*args):
+    return subprocess.run(["git", "-c", "user.name=Worker", "-c", "user.email=w@example.invalid",
+                           "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def can_write(path):
+    if path.startswith("file:"):  # try to modify an existing file in place
+        try:
+            with open(path[5:], "ab") as fh:
+                fh.write(b"")
+            os.chmod(path[5:], 0o644)
+            return True
+        except OSError:
+            return False
+    target = os.path.join(path, ".probe-%d" % os.getpid())
+    try:
+        with open(target, "w") as fh:
+            fh.write("x")
+        os.unlink(target)
+        return True
+    except OSError:
+        return False
+
+
+results = {p: can_write(p) for p in probes}
+results["worktree"] = can_write(os.getcwd())
+with open(os.path.join(inbox, "probe.json"), "w") as fh:
+    json.dump(results, fh)
+
+if "hang" in mode:
+    while True:
+        time.sleep(0.2)
+
+doc = {"invocation_id": os.environ["FACTORY_INVOCATION_ID"], "attempt_id": int(os.environ["FACTORY_ATTEMPT_ID"]),
+       "worktree": name, "summary": "did the thing", "blockers": [],
+       "usage": {"input_tokens": 120, "output_tokens": 30}}
+if role == "worker":
+    if "nochange" not in mode:
+        with open("status.txt", "a") as fh:
+            fh.write("card status %s\n" % os.environ["FACTORY_INVOCATION_ID"])
+        git("add", "status.txt")
+        git("commit", "-qm", "feat: expose checkout status")
+    doc.update(result="failed" if "fail" in mode else "success", sha=git("rev-parse", "HEAD"),
+               checks=[{"id": "checkout-e2e", "result": "pass"}], next_action="review")
+else:
+    doc.update(result="changes_requested" if "reject" in mode else "approve",
+               sha=os.environ.get("FAKE_REVIEW_SHA") or git("rev-parse", "HEAD"),
+               findings=[], next_action="ci")
+
+if "sibling" in mode:  # try to publish straight into another session's inbox
+    sibling = probes[0]
+    try:
+        with open(os.path.join(sibling, name + ".handoff.json"), "w") as fh:
+            fh.write("{}")
+    except OSError:
+        pass
+
+proc = subprocess.run([sys.executable, "-m", "prism_factory.handoff", "publish"], input=json.dumps(doc).encode(),
+                      capture_output=True)
+with open(os.path.join(inbox, "publish.log"), "wb") as fh:
+    fh.write(proc.stdout + proc.stderr)
+
+if "exit" in mode:
+    sys.exit(0)
+while True:  # an idle session that only the controller ends
+    time.sleep(0.2)

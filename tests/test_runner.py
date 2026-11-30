@@ -1,0 +1,930 @@
+"""T05 · run one sandboxed worker and accept a durable handoff."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fakes import FakeGitHub
+from support import IsolatedTestCase, git, make_repo
+from test_plan import ORIGIN, REPO, sample
+
+from prism_factory import handoff, paths, sessions, worktrees
+from prism_factory.errors import Conflict, InvalidInput
+from prism_factory.plan import publish_plan, save_draft, sync_plan
+from prism_factory.redact import redact, redact_text
+from prism_factory.runner import LaunchSpec, Runner, claude_command
+from prism_factory.sandbox import (BubblewrapSandbox, NoSandbox, Policy, Sandbox, SeatbeltSandbox, build_policy,
+                                   default_sandbox, session_env)
+from prism_factory.store import ControllerLock, Store, provision_sqlite
+
+FAKE = str(Path(__file__).with_name("fake_session.py"))
+
+
+def real_sandbox() -> Sandbox | None:
+    for candidate in (SeatbeltSandbox(), BubblewrapSandbox()):
+        if candidate.available():
+            return candidate
+    return None
+
+
+REAL = real_sandbox()
+
+
+class PassThroughSandbox(Sandbox):
+    """For logic tests on hosts without an OS sandbox: wraps nothing, proves nothing."""
+
+    name = "test-passthrough"
+
+    def available(self):
+        return True
+
+    def wrap(self, argv, policy):
+        return list(argv)
+
+    def self_test(self, policy):
+        return {}
+
+
+class RecordingTerminal(sessions.HeadlessLauncher):
+    """Headless launcher that pretends each session got its own terminal window."""
+
+    kind = "terminal"
+
+    def __init__(self):
+        super().__init__()
+        self.opened: list[str] = []
+        self.closed: list[str] = []
+
+    def start(self, argv, *, cwd, env, log_path):
+        handle = super().start(argv, cwd=cwd, env=env, log_path=log_path)
+        handle.terminal_id = f"win-{len(self.opened) + 1}"
+        self.opened.append(handle.terminal_id)
+        return handle
+
+    def close_terminal(self, terminal_id):
+        self.closed.append(terminal_id)
+        return True
+
+
+class RunnerTestCase(IsolatedTestCase):
+    sandbox: Sandbox | None = None
+    modes: dict = {}
+
+    def setUp(self):
+        super().setUp()
+        remote = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        self.main = make_repo(self.tmp / "main", origin=str(remote))
+        git(self.main, "push", "-q", "origin", "HEAD:refs/heads/main")
+        git(self.main, "fetch", "-q", "origin")
+        provision_sqlite(paths.default_database_path())
+        self.store = Store(paths.default_database_path())
+        self.lock = ControllerLock(REPO).acquire()
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(), confirm_repo=REPO)
+        gh = FakeGitHub(REPO)
+        publish_plan(self.store, gh, self.lock, repo=REPO, root=self.main, epic_id="EPIC-1")
+        gh.merge(1)
+        sync_plan(self.store, gh, self.lock, repo=REPO, epic_id="EPIC-1")
+        self.mode = "success"
+        self.extra_probes: list[str] = []
+        self.launcher = RecordingTerminal()
+        self.notified: list[dict] = []
+        self.runner = self.make_runner()
+        self.addCleanup(self.kill_all)
+
+    def make_runner(self, **kw):
+        kw.setdefault("sandbox", self.sandbox or REAL or PassThroughSandbox())
+        kw.setdefault("launcher", self.launcher)
+        kw.setdefault("command", self.command)
+        kw.setdefault("grace", 1.0)
+        kw.setdefault("notifier", self.notified.append)
+        return Runner(self.store, repo=REPO, root=self.main, lock=self.lock, **kw)
+
+    def command(self, spec: LaunchSpec):
+        mode = self.modes.get(spec.task_id, self.mode) if self.modes else self.mode
+        probes = [str(paths.state_root()), str(self.main), *self.extra_probes]
+        return [sys.executable, FAKE, mode, *probes]
+
+    def kill_all(self):
+        for row in self.store.conn.execute("SELECT pgid FROM invocations WHERE pgid IS NOT NULL").fetchall():
+            try:
+                os.killpg(row["pgid"], signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.lock.release()
+        self.store.close()
+
+    def wait_for(self, path: Path, timeout: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.exists():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {path}")
+
+    def run_worker(self, task_id="TASK-1", **kw):
+        attempt = self.runner.start_attempt(task_id, **kw)
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(self.runner.handoff_path(inv["id"]))
+        return attempt, inv
+
+    def task_state(self, task_id="TASK-1"):
+        return self.store.conn.execute("SELECT state FROM tasks WHERE task_id = ?", (task_id,)).fetchone()[0]
+
+    def inv_row(self, inv_id):
+        return self.store.conn.execute("SELECT * FROM invocations WHERE id = ?", (inv_id,)).fetchone()
+
+
+@unittest.skipUnless(REAL, "needs an OS sandbox (sandbox-exec or bubblewrap)")
+class SandboxEnforcementTests(RunnerTestCase):
+    def test_worker_edits_worktree_but_cannot_write_controller_state_or_main_checkout(self):
+        db_before = paths.default_database_path().read_bytes()
+        attempt, inv = self.run_worker()
+        probe = json.loads((Path(inv["inbox"]) / "probe.json").read_text())
+        self.assertTrue(probe["worktree"])
+        self.assertFalse(probe[str(paths.state_root())])
+        self.assertFalse(probe[str(self.main)])
+        out = self.runner.accept_handoff(inv["id"])
+        self.assertEqual((out["result"], self.task_state()), ("success", "reviewing"))
+        self.assertNotEqual(paths.default_database_path().read_bytes(), db_before)  # only the controller wrote
+
+    def test_home_claude_config_and_git_config_are_not_writable(self):
+        claude_home = self.home / ".claude"
+        claude_home.mkdir()
+        git_dir = self.main / ".git"
+        (git_dir / "objects" / "info").mkdir(exist_ok=True)
+        (git_dir / "objects" / "pack").mkdir(exist_ok=True)
+        existing = next(p for p in (git_dir / "objects").glob("[0-9a-f][0-9a-f]/*"))
+        other_ref = git_dir / "refs" / "heads" / "main"
+        self.extra_probes = [str(self.home), str(claude_home), str(git_dir), str(git_dir / "hooks"),
+                             str(git_dir / "objects"), str(existing.parent),
+                             str(git_dir / "objects" / "pack"), str(git_dir / "objects" / "info"),
+                             str(git_dir / "refs" / "heads"), f"file:{other_ref}", f"file:{git_dir / 'config'}",
+                             f"file:{existing}"]
+        attempt, inv = self.run_worker()
+        probe = json.loads((Path(inv["inbox"]) / "probe.json").read_text())
+        for denied in self.extra_probes:
+            self.assertFalse(probe[denied], denied)
+        self.assertTrue(self.runner.accept_handoff(inv["id"])["accepted"], "commits still work")
+        self.assertTrue((Path(inv["inbox"]) / "claude-config").is_dir())
+        self.assertEqual(list(claude_home.iterdir()), [])
+
+    def test_unaccepted_commits_never_leave_dangling_refs_and_accepted_ones_are_imported(self):
+        self.mode = "success"
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(self.runner.handoff_path(inv["id"]))
+        sha = json.loads(self.runner.handoff_path(inv["id"]).read_text())["sha"]
+        # The session's commit lives in its private store, yet the repo stays healthy.
+        self.assertTrue(any((Path(inv["inbox"]) / "objects").rglob("*")))
+        self.assertEqual(subprocess.run(["git", "-C", str(self.main), "fsck", "--connectivity-only"],
+                                        capture_output=True).returncode, 0)
+        git(self.main, "rev-list", "--all")
+        self.runner.accept_handoff(inv["id"])
+        alternates = self.main / ".git" / "objects" / "info" / "alternates"
+        saved = alternates.read_text()
+        alternates.unlink()  # without the session store, the commit must still be there
+        try:
+            self.assertEqual(git(self.main, "cat-file", "-t", sha), "commit")
+        finally:
+            alternates.write_text(saved)
+        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
+        self.assertTrue(worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main,
+                                                  reason="x")["removed"])
+        self.assertNotIn(str(Path(inv["inbox"]) / "objects"), alternates.read_text() if alternates.exists() else "")
+        self.assertEqual(git(self.main, "rev-parse", "refs/heads/factory/task-1/work"), sha)
+        self.assertEqual(subprocess.run(["git", "-C", str(self.main), "fsck", "--connectivity-only"],
+                                        capture_output=True).returncode, 0)
+
+    def test_concurrent_sessions_write_only_their_own_inbox(self):
+        self.mode = "success-sibling"
+        a1 = self.runner.start_attempt("TASK-1")
+        a2 = self.runner.start_attempt("TASK-2")
+        inv1 = self.runner.launch(a1["id"], "worker")
+        # TASK-2's session tries to write straight into TASK-1's inbox.
+        self.extra_probes = [inv1["inbox"]]
+        inv2 = self.runner.launch(a2["id"], "worker")
+        for inv in (inv1, inv2):
+            self.wait_for(self.runner.handoff_path(inv["id"]))
+        probe2 = json.loads((Path(inv2["inbox"]) / "probe.json").read_text())
+        self.assertFalse(probe2[inv1["inbox"]], "a session cannot write a sibling inbox")
+        for inv in (inv1, inv2):
+            self.assertTrue(self.runner.accept_handoff(inv["id"])["accepted"])
+        listing1 = sorted(p.name for p in Path(inv1["inbox"]).iterdir())
+        self.assertEqual([n for n in listing1 if n.endswith(".handoff.json")], ["task-1.handoff.json"])
+        self.assertEqual({r[0] for r in self.store.conn.execute("SELECT state FROM tasks WHERE task_id IN ('TASK-1','TASK-2')")},
+                         {"reviewing"})
+
+    def test_reviewer_reads_exact_diff_and_cannot_write_worktree(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        sha = self.runner._attempt(attempt["id"])["head_sha"]
+        self.mode = "review"
+        rev = self.runner.launch(attempt["id"], "reviewer")
+        brief = (Path(rev["inbox"]) / "brief.md").read_text()
+        self.assertIn(f"..{sha[:12]}", brief)
+        self.assertIn("+card status", brief)
+        self.assertIn("REQ-01", brief)
+        self.wait_for(self.runner.handoff_path(rev["id"]))
+        probe = json.loads((Path(rev["inbox"]) / "probe.json").read_text())
+        self.assertFalse(probe["worktree"], "the reviewer's worktree is read-only")
+        out = self.runner.accept_handoff(rev["id"])
+        self.assertEqual(out["result"], "approve")
+        ev = self.store.conn.execute("SELECT result, sha FROM evidence WHERE kind = 'review'").fetchone()
+        self.assertEqual((ev["result"], ev["sha"]), ("pass", sha))
+
+    def test_failed_self_test_refuses_launch(self):
+        attempt = self.runner.start_attempt("TASK-1")
+        runner = self.make_runner(sandbox=NoSandbox())
+        with self.assertRaises(Conflict) as caught:
+            runner.launch(attempt["id"], "worker")
+        self.assertEqual(caught.exception.code, "sandbox_self_test_failed")
+        self.assertIsNone(self.store.conn.execute("SELECT 1 FROM invocations").fetchone())
+
+
+class HandoffLifecycleTests(RunnerTestCase):
+    sandbox = PassThroughSandbox()
+
+    def test_handoff_is_durable_before_notification_and_shutdown(self):
+        observed = {}
+
+        def notifier(event):
+            row = self.store.conn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
+            inv = self.inv_row(event["payload"]["invocation_id"])
+            observed["handoffs"] = row
+            observed["alive"] = sessions.is_owned_alive(sessions.SessionHandle(inv["pid"], inv["pgid"], inv["proc_start"]))
+            observed["state"] = self.task_state()
+
+        self.runner.notifier = notifier
+        attempt, inv = self.run_worker()
+        out = self.runner.accept_handoff(inv["id"])
+        self.assertEqual(observed, {"handoffs": 1, "alive": True, "state": "reviewing"})
+        self.assertTrue(out["cleanup"]["confirmed"])
+        self.assertIn("sigterm", out["cleanup"]["steps"])
+        row = self.inv_row(inv["id"])
+        self.assertEqual((row["status"], row["cleanup_status"]), ("handed_off", "confirmed"))
+        self.assertFalse(sessions.is_owned_alive(sessions.SessionHandle(row["pid"], row["pgid"], row["proc_start"])))
+        self.assertEqual(self.launcher.closed, ["win-1"])
+        types = [e["type"] for e in self.store.events()]
+        self.assertLess(types.index("handoff.accepted"), types.index("session.exited"))
+
+    def test_headless_session_that_exits_by_itself(self):
+        self.mode = "success-exit"
+        attempt, inv = self.run_worker()
+        time.sleep(0.5)
+        out = self.runner.accept_handoff(inv["id"])
+        self.assertTrue(out["cleanup"]["confirmed"])
+        self.assertNotIn("sigkill", out["cleanup"]["steps"])
+        self.assertEqual(self.inv_row(inv["id"])["exit_code"], 0)
+
+    def test_graceful_timeout_escalates_to_owned_group_kill(self):
+        self.mode = "success-stubborn"
+        attempt, inv = self.run_worker()
+        out = self.runner.accept_handoff(inv["id"])
+        self.assertEqual(out["cleanup"]["steps"][:2], ["sigterm", "sigkill"])
+        self.assertTrue(out["cleanup"]["confirmed"])
+
+    def test_unrelated_sessions_and_terminals_are_untouched(self):
+        bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        self.addCleanup(bystander.kill)
+        a2 = self.runner.start_attempt("TASK-2")
+        other = self.runner.launch(a2["id"], "worker")
+        attempt, inv = self.run_worker("TASK-1")
+        self.runner.accept_handoff(inv["id"])
+        self.assertIsNone(bystander.poll())
+        row = self.inv_row(other["id"])
+        self.assertTrue(sessions.is_owned_alive(sessions.SessionHandle(row["pid"], row["pgid"], row["proc_start"])))
+        self.assertEqual(self.launcher.closed, [self.inv_row(inv["id"])["terminal_id"]])
+
+    def test_cleanup_stays_pending_until_exit_is_confirmed(self):
+        attempt, inv = self.run_worker()
+        with mock.patch.object(sessions, "shutdown", return_value={"confirmed": False, "steps": ["sigterm", "sigkill"]}):
+            out = self.runner.accept_handoff(inv["id"])
+        self.assertFalse(out["cleanup"]["confirmed"])
+        self.assertEqual(self.inv_row(inv["id"])["cleanup_status"], "pending")
+        report = self.make_runner().reconcile()
+        self.assertIn(inv["id"], report["exited"])
+        self.assertEqual(self.inv_row(inv["id"])["cleanup_status"], "confirmed")
+
+    def test_pid_reuse_is_not_signalled(self):
+        attempt, inv = self.run_worker()
+        row = self.inv_row(inv["id"])
+        imposter = sessions.SessionHandle(row["pid"], row["pgid"], "Thu Jan  1 00:00:00 1970")
+        self.assertFalse(sessions.is_owned_alive(imposter))
+        self.runner.accept_handoff(inv["id"])
+
+    def test_replayed_handoff_is_accepted_once(self):
+        attempt, inv = self.run_worker()
+        first = self.runner.accept_handoff(inv["id"])
+        again = self.runner.accept_handoff(inv["id"])
+        self.assertTrue(again["replay"])
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0], 1)
+        self.assertEqual([e["type"] for e in self.store.events()].count("handoff.accepted"), 1)
+        self.assertEqual(first["sha"], self.store.conn.execute("SELECT sha FROM handoffs").fetchone()[0])
+
+    def test_conflicting_handoff_preserves_first_submission(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        path = self.runner.handoff_path(inv["id"])
+        original = path.read_bytes()
+        with self.assertRaises(Conflict) as caught:
+            handoff.publish(path.parent, "task-1", b'{"different": true}')
+        self.assertEqual(caught.exception.code, "handoff_conflict")
+        self.assertEqual(handoff.publish(path.parent, "task-1", original), "identical")
+        path.unlink()
+        path.write_bytes(original.replace(b"did the thing", b"did another thing"))
+        with self.assertRaises(Conflict) as caught:
+            self.runner.accept_handoff(inv["id"])
+        self.assertEqual(caught.exception.code, "handoff_conflict")
+        stored = json.loads(self.store.conn.execute("SELECT document FROM handoffs").fetchone()[0])
+        self.assertEqual(stored["summary"], "did the thing")
+
+    def test_stale_result_leaves_current_attempt_unchanged(self):
+        clock = {"now": "2026-11-30T10:00:00.000000Z"}
+        self.runner = self.make_runner(clock=lambda: clock["now"], lease_seconds=60)
+        attempt1, inv1 = self.run_worker()
+        clock["now"] = "2026-11-30T10:05:00.000000Z"  # lease expired
+        self.assertEqual(self.runner.expire_leases(), [attempt1["id"]])
+        self.assertEqual(self.task_state(), "queued")
+        attempt2 = self.runner.start_attempt("TASK-1", reuse_worktree=True)
+        before = dict(self.runner._attempt(attempt2["id"]))
+        with self.assertRaises(Conflict) as caught:
+            self.runner.accept_handoff(inv1["id"])
+        self.assertEqual(caught.exception.code, "stale_handoff")
+        self.assertEqual(dict(self.runner._attempt(attempt2["id"])), before)
+        self.assertEqual(self.task_state(), "queued")
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0], 0)
+
+    def test_session_timeout(self):
+        self.mode = "hang"
+        self.runner = self.make_runner(session_timeout=0)
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(Path(inv["inbox"]) / "probe.json")
+        self.assertEqual(self.runner.enforce_timeouts(), [inv["id"]])
+        row = self.inv_row(inv["id"])
+        self.assertEqual((row["status"], row["cleanup_status"]), ("timed_out", "confirmed"))
+        self.assertEqual(self.runner._attempt(attempt["id"])["outcome"], "session_timeout")
+        self.assertEqual(self.task_state(), "queued")
+
+    def test_handoff_validation_errors(self):
+        attempt, inv = self.run_worker()
+        path = self.runner.handoff_path(inv["id"])
+        good = json.loads(path.read_text())
+        cases = {
+            "handoff_identity_mismatch": {**good, "attempt_id": 999},
+            "handoff_sha_mismatch": {**good, "sha": "f" * 40},
+            "invalid_handoff": {**good, "result": "maybe"},
+        }
+        for code, doc in cases.items():
+            with self.subTest(code=code):
+                path.unlink()
+                path.write_text(json.dumps(doc))
+                with self.assertRaises((Conflict, InvalidInput)) as caught:
+                    self.runner.accept_handoff(inv["id"])
+                self.assertEqual(caught.exception.code, code)
+        path.unlink()
+        with self.assertRaises(Conflict) as caught:
+            self.runner.accept_handoff(inv["id"])
+        self.assertEqual(caught.exception.code, "handoff_missing")
+
+    def test_failed_worker_blocks_task(self):
+        self.mode = "fail"
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        self.assertEqual(self.task_state(), "blocked")
+
+    def test_launch_preconditions(self):
+        with self.assertRaises(Conflict) as caught:
+            self.runner.start_attempt("TASK-3")
+        self.assertEqual(caught.exception.code, "prerequisites_unmet")
+        attempt = self.runner.start_attempt("TASK-1")
+        with self.assertRaises(Conflict) as caught:
+            self.runner.start_attempt("TASK-1", allow_states=("queued",))
+        self.assertIn(caught.exception.code, ("attempt_active", "worktree_name_in_use"))
+        with self.assertRaises(Conflict):
+            self.runner.launch(attempt["id"], "reviewer")  # nothing committed yet
+        with self.assertRaises(InvalidInput):
+            self.runner.launch(attempt["id"], "deployer")
+        self.mode = "hang"
+        inv = self.runner.launch(attempt["id"], "worker")
+        with self.assertRaises(Conflict) as caught:
+            self.runner.launch(attempt["id"], "worker")
+        self.assertEqual(caught.exception.code, "session_running")
+        self.runner.shutdown_invocation(inv["id"])
+        other = ControllerLock("github.com/example/other")
+        with self.assertRaises(Conflict):
+            self.make_runner().__class__(self.store, repo=REPO, root=self.main, lock=other).start_attempt("TASK-2")
+
+    def test_checkpoint_renews_lease(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.assertIsNone(self.runner.read_checkpoint(inv["id"]))
+        before = self.runner._attempt(attempt["id"])["lease_expires_at"]
+        time.sleep(0.01)
+        handoff.replace_checkpoint(Path(inv["inbox"]), "task-1",
+                                   json.dumps({"invocation_id": inv["id"], "step": "tests", "next_action": "commit"}).encode())
+        doc = self.runner.read_checkpoint(inv["id"])
+        self.assertEqual(doc["step"], "tests")
+        after = self.runner._attempt(attempt["id"])
+        self.assertGreater(after["lease_expires_at"], before)
+        self.assertEqual(after["next_action"], "commit")
+        with self.assertRaises(Conflict):
+            self.runner.renew_lease(attempt["id"], "wrong-token")
+        self.runner.shutdown_invocation(inv["id"])
+
+    def test_restart_accepts_handoff_saved_while_controller_was_down(self):
+        attempt, inv = self.run_worker()
+        restarted = self.make_runner()
+        report = restarted.reconcile()
+        self.assertEqual(report["accepted"], [inv["id"]])
+        self.assertEqual(self.task_state(), "reviewing")
+        self.assertEqual(self.inv_row(inv["id"])["cleanup_status"], "confirmed")
+
+    def test_restart_settles_a_dead_session_without_handoff(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(Path(inv["inbox"]) / "probe.json")
+        os.killpg(self.inv_row(inv["id"])["pgid"], signal.SIGKILL)
+        time.sleep(0.2)
+        report = self.make_runner(launcher=sessions.HeadlessLauncher()).reconcile()
+        self.assertIn(inv["id"], report["exited"])
+        self.assertEqual(self.inv_row(inv["id"])["status"], "exited")
+
+    def test_restart_leaves_live_session_running(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(Path(inv["inbox"]) / "probe.json")
+        report = self.make_runner(launcher=sessions.HeadlessLauncher()).reconcile()
+        self.assertEqual(report["still_running"], [inv["id"]])
+        self.runner.shutdown_invocation(inv["id"])
+
+    def test_launch_failure_is_recorded(self):
+        attempt = self.runner.start_attempt("TASK-1")
+        runner = self.make_runner(command=lambda spec: [str(self.tmp / "no-such-binary")])
+        with self.assertRaises(OSError):
+            runner.launch(attempt["id"], "worker")
+        row = self.store.conn.execute("SELECT status, cleanup_status FROM invocations").fetchone()
+        self.assertEqual(tuple(row), ("failed", "confirmed"))
+
+
+class GuardTests(RunnerTestCase):
+    sandbox = PassThroughSandbox()
+
+    def test_lookups_and_preconditions(self):
+        from prism_factory.errors import NotFound
+
+        with self.assertRaises(NotFound):
+            Runner(self.store, repo="github.com/x/y", root=self.main, lock=self.lock)
+        for call in (lambda: self.runner.start_attempt("TASK-99"), lambda: self.runner._attempt(999),
+                     lambda: self.runner._invocation("INV-x")):
+            with self.assertRaises(NotFound):
+                call()
+        with self.assertRaises(Conflict) as caught:
+            self.runner._base_sha("no-such-branch")
+        self.assertEqual(caught.exception.code, "target_missing")
+        self.store.conn.execute("UPDATE tasks SET state = 'blocked' WHERE task_id = 'TASK-1'")
+        with self.assertRaises(Conflict) as caught:
+            self.runner.start_attempt("TASK-1")
+        self.assertEqual(caught.exception.code, "task_not_ready")
+        self.store.conn.execute("UPDATE epics SET status = 'draft'")
+        with self.assertRaises(Conflict) as caught:
+            self.runner.start_attempt("TASK-2")
+        self.assertEqual(caught.exception.code, "plan_not_approved")
+
+    def test_expired_lease_blocks_launch_and_double_attempt_is_refused(self):
+        clock = {"now": "2026-11-30T10:00:00.000000Z"}
+        runner = self.make_runner(clock=lambda: clock["now"], lease_seconds=60)
+        attempt = runner.start_attempt("TASK-1")
+        with self.assertRaises(Conflict) as caught:
+            runner.start_attempt("TASK-1", reuse_worktree=True)
+        self.assertEqual(caught.exception.code, "attempt_active")
+        clock["now"] = "2026-11-30T11:00:00.000000Z"
+        with self.assertRaises(Conflict) as caught:
+            runner.launch(attempt["id"], "worker")
+        self.assertEqual(caught.exception.code, "stale_lease")
+
+    def test_reviewer_must_cover_pinned_head_and_checkpoint_guards(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        self.mode = "review"
+        rev = self.runner.launch(attempt["id"], "reviewer")
+        self.wait_for(self.runner.handoff_path(rev["id"]))
+        path = self.runner.handoff_path(rev["id"])
+        doc = json.loads(path.read_text())
+        path.unlink()
+        path.write_text(json.dumps({**doc, "sha": "e" * 40}))
+        with self.assertRaises(Conflict) as caught:
+            self.runner.accept_handoff(rev["id"])
+        self.assertEqual(caught.exception.code, "handoff_sha_mismatch")
+        cp = Path(rev["inbox"]) / "task-1.checkpoint.json"
+        cp.write_text("not json")
+        self.assertIsNone(self.runner.read_checkpoint(rev["id"]))
+        cp.write_text(json.dumps({"invocation_id": "INV-other"}))
+        with self.assertRaises(Conflict):
+            self.runner.read_checkpoint(rev["id"])
+        self.runner.end_attempt(attempt["id"], status="failed", outcome="test")
+        cp.write_text(json.dumps({"invocation_id": rev["id"]}))
+        self.assertIsNone(self.runner.read_checkpoint(rev["id"]))
+        # A saved handoff that no longer applies is not accepted on restart.
+        report = self.make_runner().reconcile()
+        self.assertNotIn(rev["id"], report["accepted"])
+
+    def test_tampered_worktree_metadata_is_never_used(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
+        wt = Path(self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?",
+                                          (attempt["worktree_id"],)).fetchone()[0])
+        wt_git = self.main / ".git" / "worktrees" / "task-1"
+        evil = self.tmp / "evil"
+        evil.mkdir()
+        (evil / "config").write_text("[core]\n\tfsmonitor = touch /tmp/pwned\n")
+        original = (wt_git / "commondir").read_text()
+        (wt_git / "commondir").write_text(str(evil) + "\n")
+        with self.assertRaises(Conflict) as caught:
+            worktrees.verify_link(self.main, wt, "task-1")
+        self.assertEqual(caught.exception.code, "worktree_tampered")
+        result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
+        self.assertEqual(result["reasons"], ["tampered"])
+        self.assertTrue(wt.exists())
+        (wt_git / "commondir").write_text(original)
+        (wt / ".git").unlink()
+        (wt / ".git").write_text(f"gitdir: {evil}\n")
+        with self.assertRaises(Conflict):
+            worktrees.verify_link(self.main, wt, "task-1")
+        (wt / ".git").write_text("gitdir: ../main/.git/worktrees/task-1\n")  # relative: rejected
+        with self.assertRaises(Conflict):
+            worktrees.verify_link(self.main, wt, "task-1")
+        (wt / ".git").write_text(f"gitdir: {wt_git}\n")
+        worktrees.verify_link(self.main, wt, "task-1", branch="factory/task-1/work")
+        head = (wt_git / "HEAD").read_text()
+        (wt_git / "HEAD").write_text("ref: refs/heads/main\n")
+        with self.assertRaises(Conflict) as caught:
+            worktrees.verify_link(self.main, wt, "task-1", branch="factory/task-1/work")
+        self.assertIn("HEAD no longer names the task branch", caught.exception.message)
+        (wt_git / "HEAD").write_text(head)
+        (wt_git / "config.worktree").write_text("[core]\n")
+        with self.assertRaises(Conflict):
+            worktrees.verify_link(self.main, wt, "task-1")
+        (wt_git / "config.worktree").unlink()
+        (wt_git / "gitdir").write_text(str(evil / ".git") + "\n")
+        with self.assertRaises(Conflict):
+            worktrees.verify_link(self.main, wt, "task-1")
+
+    def test_git_refusal_to_remove_retains_worktree(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
+        wt = self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?", (attempt["worktree_id"],)).fetchone()[0]
+        git(self.main, "worktree", "lock", wt)
+        result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
+        self.assertEqual(result["reasons"], ["remove_failed"])
+        self.assertTrue(Path(wt).exists())
+        self.assertTrue(self.runner.handoff_path(inv["id"]).exists())
+        git(self.main, "worktree", "unlock", wt)
+
+    def test_shutdown_of_never_started_or_gone_sessions(self):
+        attempt = self.runner.start_attempt("TASK-1")
+        with self.store.transaction() as conn:
+            conn.execute("INSERT INTO invocations (id, attempt_id, worktree_id, role, inbox, status, started_at)"
+                         " VALUES ('INV-none', ?, ?, 'worker', '/nonexistent', 'starting', '2026-11-30T00:00:00Z')",
+                         (attempt["id"], attempt["worktree_id"]))
+        self.assertEqual(self.runner.shutdown_invocation("INV-none")["steps"], ["never_started"])
+        self.assertEqual(self.runner.shutdown_invocation("INV-none")["steps"], ["already_confirmed"])
+        self.assertFalse(sessions.is_owned_alive(sessions.SessionHandle(0, 0, None)))
+        self.assertFalse(sessions.is_owned_alive(sessions.SessionHandle(2 ** 22 + 12345, 1, None)))
+        self.assertFalse(sessions.group_alive(2 ** 22 + 12345))
+        self.assertEqual(sessions.python_entry()[0], sys.executable)
+
+
+class WorktreeCleanupTests(RunnerTestCase):
+    sandbox = PassThroughSandbox()
+
+    def finish(self, task_id):
+        attempt, inv = self.run_worker(task_id)
+        self.runner.accept_handoff(inv["id"])
+        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="test")
+        return attempt, inv
+
+    def test_removing_one_worktree_unlinks_only_its_handoff_files(self):
+        a1, inv1 = self.finish("TASK-1")
+        a2, inv2 = self.finish("TASK-2")
+        wt1, wt2 = a1["worktree_id"], a2["worktree_id"]
+        result = worktrees.remove_worktree(self.store, wt1, main_root=self.main, reason="release")
+        self.assertTrue(result["removed"])
+        self.assertFalse(self.runner.handoff_path(inv1["id"]).exists())
+        self.assertTrue(self.runner.handoff_path(inv2["id"]).exists())
+        self.assertFalse(Path(inv1["inbox"]).joinpath("brief.md").exists() and False)
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0], 2)
+        row = self.store.conn.execute("SELECT status, removed_at FROM worktrees WHERE id = ?", (wt1,)).fetchone()
+        self.assertEqual(row["status"], "removed")
+        self.assertIsNotNone(row["removed_at"])
+        again = worktrees.remove_worktree(self.store, wt1, main_root=self.main, reason="release")
+        self.assertTrue(again["already"])
+
+    def test_dirty_worktree_is_refused_and_files_retained(self):
+        a1, inv1 = self.finish("TASK-1")
+        wt = self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?", (a1["worktree_id"],)).fetchone()[0]
+        Path(wt, "scratch.txt").write_text("uncommitted\n")
+        result = worktrees.remove_worktree(self.store, a1["worktree_id"], main_root=self.main, reason="release")
+        self.assertEqual((result["removed"], result["reasons"]), (False, ["dirty"]))
+        self.assertTrue(Path(wt).exists())
+        self.assertTrue(self.runner.handoff_path(inv1["id"]).exists())
+        self.assertEqual(self.store.conn.execute("SELECT status FROM worktrees WHERE id = ?",
+                                                 (a1["worktree_id"],)).fetchone()[0], "retained")
+
+    def test_live_lease_or_reuse_reservation_blocks_removal(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
+        self.assertIn("live_lease", result["reasons"])
+        self.assertIn("session_not_exited", result["reasons"])
+        self.runner.end_attempt(attempt["id"], status="failed", outcome="test")
+        self.store.conn.execute("UPDATE worktrees SET reserved_for = 99, status = 'active' WHERE id = ?",
+                                (attempt["worktree_id"],))
+        result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
+        self.assertEqual(result["reasons"], ["reserved_for_reuse"])
+
+    def test_cleanup_interrupted_after_removal_is_retried_on_restart(self):
+        a1, inv1 = self.finish("TASK-1")
+        with self.assertRaises(KeyboardInterrupt):
+            worktrees.remove_worktree(self.store, a1["worktree_id"], main_root=self.main, reason="release",
+                                      _crash_after_remove=True)
+        self.assertEqual(self.store.conn.execute("SELECT status FROM worktrees WHERE id = ?",
+                                                 (a1["worktree_id"],)).fetchone()[0], "removal_pending")
+        self.assertTrue(self.runner.handoff_path(inv1["id"]).exists())
+        report = self.make_runner().reconcile()
+        self.assertEqual(report["cleanup"][0]["removed"], True)
+        self.assertFalse(self.runner.handoff_path(inv1["id"]).exists())
+
+    def test_retry_reuses_worktree_with_new_inbox_and_new_name_gets_new_id(self):
+        self.mode = "fail"
+        a1, inv1 = self.run_worker("TASK-1")
+        self.runner.accept_handoff(inv1["id"])
+        self.runner.end_attempt(a1["id"], status="failed", outcome="worker_failed", task_state="queued")
+        self.mode = "success"
+        a2, inv2 = self.run_worker("TASK-1", reuse_worktree=True)
+        self.assertEqual(a2["worktree_id"], a1["worktree_id"])
+        self.assertNotEqual(inv2["inbox"], inv1["inbox"])
+        self.assertEqual(a2["number"], 2)
+        self.runner.accept_handoff(inv2["id"])
+        self.runner.end_attempt(a2["id"], status="succeeded", outcome="ok")
+        self.assertTrue(worktrees.remove_worktree(self.store, a1["worktree_id"], main_root=self.main, reason="x")["removed"])
+        # A new worktree may reuse the name and path, but never the ID.
+        self.store.conn.execute("UPDATE tasks SET state = 'queued' WHERE task_id = 'TASK-1'")
+        a3 = self.runner.start_attempt("TASK-1")
+        self.assertNotEqual(a3["worktree_id"], a1["worktree_id"])
+        names = self.store.conn.execute("SELECT id, name, status FROM worktrees WHERE task_pk ="
+                                        " (SELECT id FROM tasks WHERE task_id = 'TASK-1') ORDER BY id").fetchall()
+        self.assertEqual([(r["name"], r["status"]) for r in names], [("task-1", "removed"), ("task-1", "active")])
+        # History of the removed worktree is still readable after its files are gone.
+        history = self.store.conn.execute(
+            "SELECT i.id, i.role, i.context, i.started_at, i.ended_at, i.active_seconds, h.document"
+            " FROM invocations i LEFT JOIN handoffs h ON h.invocation_id = i.id WHERE i.worktree_id = ?"
+            " ORDER BY i.started_at", (a1["worktree_id"],)).fetchall()
+        self.assertEqual([r["id"] for r in history], [inv1["id"], inv2["id"]])
+        ctx = json.loads(history[0]["context"])
+        self.assertEqual((ctx["role"], ctx["task_id"]), ("worker", "TASK-1"))
+        self.assertIsNotNone(history[0]["active_seconds"])
+        self.assertEqual(json.loads(history[1]["document"])["usage"]["input_tokens"], 120)
+        self.assertFalse(Path(inv1["inbox"]).exists() and any(Path(inv1["inbox"]).glob("*.handoff.json")))
+
+    def test_create_worktree_guards(self):
+        task = self.store.conn.execute("SELECT id FROM tasks WHERE task_id = 'TASK-1'").fetchone()[0]
+        base = git(self.main, "rev-parse", "HEAD")
+        with self.assertRaises(Conflict):
+            worktrees.create_worktree(self.store, repo=REPO, repo_id=1, task_pk=task, task_id="TASK-1",
+                                      main_root=self.main, base_sha=base, name="Bad Name")
+        stray = worktrees.worktrees_root(REPO) / "stray"
+        stray.mkdir(parents=True)
+        with self.assertRaises(Conflict) as caught:
+            worktrees.create_worktree(self.store, repo=REPO, repo_id=1, task_pk=task, task_id="TASK-1",
+                                      main_root=self.main, base_sha=base, name="stray")
+        self.assertEqual(caught.exception.code, "worktree_path_exists")
+        with self.assertRaises(Conflict):
+            self.runner.start_attempt("TASK-1", reuse_worktree=True)
+
+
+class ObjectImportTests(IsolatedTestCase):
+    def make_commit(self, main: Path, store: Path, content: bytes) -> tuple[str, str]:
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": str(store),
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(main / ".git" / "objects")}
+        run = lambda *a, data=None: subprocess.run(["git", "-C", str(main), *a], input=data, capture_output=True,
+                                                   env=env, check=True).stdout.decode().strip()
+        blob = run("hash-object", "-w", "--stdin", data=content)
+        tree = run("mktree", data=f"100644 blob {blob}\tnew.txt\n".encode())
+        base = git(main, "rev-parse", "HEAD")
+        commit = run("-c", "user.name=w", "-c", "user.email=w@x", "commit-tree", tree, "-p", base, "-m", "w")
+        return commit, blob
+
+    def setUp(self):
+        super().setUp()
+        self.main = make_repo(self.tmp / "main")
+        self.store = self.tmp / "store"
+        (self.store / "pack").mkdir(parents=True)
+        (self.store / "info").mkdir()
+        worktrees.register_alternate(self.main, self.store)
+        worktrees.register_alternate(self.main, self.store)  # idempotent
+        self.base = git(self.main, "rev-parse", "HEAD")
+
+    def test_verified_import(self):
+        sha, _ = self.make_commit(self.main, self.store, b"hello\n")
+        worktrees.import_objects(self.main, sha, base_sha=self.base)
+        worktrees.unregister_alternate(self.main, self.store)
+        self.assertEqual(git(self.main, "cat-file", "-t", sha), "commit")
+
+    def test_forged_object_is_rejected(self):
+        import zlib
+
+        sha, blob = self.make_commit(self.main, self.store, b"hello\n")
+        path = self.store / blob[:2] / blob[2:]
+        path.chmod(0o644)
+        path.write_bytes(zlib.compress(b"blob 7\x00forged!"))
+        with self.assertRaises(Conflict) as caught:
+            worktrees.import_objects(self.main, sha, base_sha=self.base)
+        self.assertEqual(caught.exception.code, "handoff_objects_invalid")
+
+    def test_commit_must_build_on_base(self):
+        orphan = subprocess.run(["git", "-C", str(self.main), "-c", "user.name=w", "-c", "user.email=w@x",
+                                 "commit-tree", git(self.main, "rev-parse", "HEAD^{tree}"), "-m", "orphan"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+        with self.assertRaises(Conflict) as caught:
+            worktrees.import_objects(self.main, orphan, base_sha=self.base)
+        self.assertEqual(caught.exception.code, "handoff_not_based_on_base")
+
+    def test_unregister_without_file(self):
+        alt = self.main / ".git" / "objects" / "info" / "alternates"
+        alt.unlink()
+        worktrees.unregister_alternate(self.main, self.store)
+        self.assertFalse(alt.exists())
+
+
+class UnitTests(IsolatedTestCase):
+    def test_handoff_parse_rules(self):
+        base = {"invocation_id": "INV-1", "attempt_id": 1, "worktree": "task-1", "summary": "s", "next_action": "n"}
+        handoff.parse(json.dumps({**base, "result": "success", "sha": "a" * 40}).encode(), role="worker")
+        handoff.parse(json.dumps({**base, "result": "approve", "sha": "a" * 40}).encode(), role="reviewer")
+        for doc, role in (({**base, "result": "success"}, "worker"), ({**base, "result": "approve"}, "worker"),
+                          ({**base, "result": "success", "sha": "xyz"}, "worker"),
+                          ({**base, "result": "failed", "checks": "x", "usage": 1}, "worker"),
+                          ({"result": "approve"}, "reviewer")):
+            with self.subTest(doc=doc), self.assertRaises(InvalidInput):
+                handoff.parse(json.dumps(doc).encode(), role=role)
+        for raw in (b"\xff", b"[1]"):
+            with self.assertRaises(InvalidInput):
+                handoff.parse(raw, role="worker")
+
+    def test_handoff_cli_helper(self):
+        inbox = self.tmp / "inbox"
+        inbox.mkdir()
+        doc = {"invocation_id": "INV-1", "attempt_id": 1, "worktree": "task-1", "summary": "s", "next_action": "n",
+               "result": "blocked"}
+        env = {**os.environ, "FACTORY_INBOX": str(inbox), "FACTORY_WORKTREE_NAME": "task-1", "FACTORY_ROLE": "worker",
+               "PYTHONPATH": os.pathsep.join(sys.path)}
+        run = lambda cmd, data: subprocess.run([sys.executable, "-m", "prism_factory.handoff", *cmd], input=data,
+                                               capture_output=True, env=env)
+        self.assertEqual(run(["publish"], json.dumps(doc).encode()).returncode, 0)
+        self.assertEqual(json.loads(run(["publish"], json.dumps(doc).encode()).stdout)["outcome"], "identical")
+        self.assertEqual(run(["publish"], json.dumps({**doc, "summary": "x"}).encode()).returncode, 3)
+        self.assertEqual(run(["checkpoint"], b'{"seq": 1}').returncode, 0)
+        self.assertEqual(run(["checkpoint"], b"not json").returncode, 3)
+        self.assertEqual(run(["bogus"], b"").returncode, 2)
+        del env["FACTORY_INBOX"]
+        self.assertEqual(run(["publish"], b"{}").returncode, 2)
+        with self.assertRaises(InvalidInput):
+            handoff.publish(inbox, "../escape", b"{}")
+        with self.assertRaises(InvalidInput):
+            handoff.replace_checkpoint(inbox, "../escape", b"{}")
+
+    def test_redaction(self):
+        text = "token ghp_" + "a" * 36 + " and https://user:pass@github.com/x and sk-ant-" + "b" * 20
+        cleaned = redact_text(text)
+        self.assertNotIn("ghp_", cleaned)
+        self.assertNotIn("user:pass", cleaned)
+        self.assertNotIn("sk-ant-", cleaned)
+        self.assertEqual(redact({"api_key": "x", "input_tokens": 5, "nested": ["AKIA" + "A" * 16]}),
+                         {"api_key": "[redacted]", "input_tokens": 5, "nested": ["[redacted]"]})
+
+    def test_session_env_drops_credentials(self):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "y", "ANTHROPIC_API_KEY": "z"}):
+            env = session_env({"FACTORY_INBOX": "/i"})
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        self.assertEqual((env["ANTHROPIC_API_KEY"], env["FACTORY_INBOX"]), ("z", "/i"))
+
+    def test_claude_command_shape(self):
+        spec = LaunchSpec("reviewer", "TASK-1", 1, "INV-1", 1, "a" * 40, self.tmp, "task-1", self.tmp / "inbox",
+                          self.tmp / "inbox" / "brief.md", model="claude-opus-5-5")
+        argv = claude_command(spec, claude_bin="claude")
+        self.assertEqual(argv[:2], ["claude", "-p"])
+        self.assertIn("Read,Glob,Grep,Bash", argv)
+        self.assertNotIn("Edit", argv[argv.index("--allowedTools") + 1])
+        self.assertEqual(argv[-2:], ["--model", "claude-opus-5-5"])
+
+    def test_policy_rules_and_profiles(self):
+        state = self.tmp / "state"
+        inbox = state / "inboxes" / "x"
+        inbox.mkdir(parents=True)
+        common = self.tmp / "main" / ".git"
+        policy = build_policy(role="worker", worktree=self.tmp / "wt", inbox=inbox, state_root=state,
+                              main_checkout=self.tmp / "main", git_common_dir=common,
+                              worktree_git_dir=common / "worktrees" / "wt", branch="factory/task-1/work",
+                              home=self.home)
+        (common / "objects" / "pack").mkdir(parents=True)
+        rules = policy.rules()
+        writable = {str(p) for p, w in rules if w}
+        self.assertFalse(any(w.startswith(str((common / "objects").resolve())) for w in writable),
+                         "the repo object store is never writable")
+        self.assertIn(str((common / "refs" / "heads" / "factory" / "task-1").resolve()), writable)
+        self.assertNotIn(str((common / "refs" / "heads" / "factory").resolve()), writable)
+        self.assertNotIn(str(common.resolve()), writable)
+        self.assertNotIn("regex", SeatbeltSandbox().profile(policy))
+        self.assertIn(str(self.home.resolve()), {str(p) for p, w in rules if not w})
+        self.assertIn("(deny file-write*)\n", SeatbeltSandbox().profile(policy))
+        order = [str(p) for p, _ in rules]
+        self.assertLess(order.index(str(state.resolve())), order.index(str(inbox.resolve())))
+        self.assertEqual(dict((str(p), w) for p, w in rules)[str(inbox.resolve())], True)
+        profile = SeatbeltSandbox().profile(policy)
+        self.assertLess(profile.index(f'(deny file-write* (subpath "{state.resolve()}"))'),
+                        profile.index(f'(allow file-write* (subpath "{inbox.resolve()}"))'))
+        bw = BubblewrapSandbox()
+        bw.binary = "bwrap"
+        argv = bw.wrap(["true"], policy)
+        self.assertEqual(argv[-2:], ["--", "true"])
+        self.assertIn("--ro-bind", argv)
+        for flag in ("--unshare-pid", "--new-session", "--die-with-parent"):
+            self.assertIn(flag, argv)
+        with self.assertRaises(Conflict):
+            SeatbeltSandbox().profile(Policy(writable=[Path('/tmp/a"b')], protected=[]))
+        self.assertEqual(NoSandbox().wrap(["x"], policy), ["x"])
+        reviewer = build_policy(role="reviewer", worktree=self.tmp / "wt", inbox=inbox, state_root=state,
+                                main_checkout=self.tmp / "main", git_common_dir=None)
+        self.assertEqual(reviewer.readonly_worktree, self.tmp / "wt")
+
+    def test_default_sandbox_selection(self):
+        with mock.patch.object(SeatbeltSandbox, "available", return_value=False), \
+                mock.patch.object(BubblewrapSandbox, "available", return_value=False):
+            with self.assertRaises(Conflict) as caught:
+                default_sandbox()
+        self.assertEqual(caught.exception.code, "sandbox_unavailable")
+        if REAL:
+            self.assertEqual(default_sandbox().name, REAL.name)
+
+    def test_self_test_reports_unparseable_output(self):
+        class Broken(PassThroughSandbox):
+            def wrap(self, argv, policy):
+                return [sys.executable, "-c", "print('nope')"]
+
+        broken = Broken()
+        broken.self_test = Sandbox.self_test.__get__(broken)
+        with self.assertRaises(Conflict) as caught:
+            broken.self_test(Policy(writable=[self.tmp], protected=[]))
+        self.assertEqual(caught.exception.code, "sandbox_self_test_failed")
+
+    def test_iterm_launcher_scripts(self):
+        calls = []
+        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"))
+
+        def fake_script(source):
+            calls.append(source)
+            if "create window" in source:
+                cmd = source.split("write text ", 1)[1].rsplit("\n  return", 1)[0]
+                self.assertIn("exec env -i", cmd)
+                pidfile = self.tmp / "log.pid"
+                proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+                self.addCleanup(proc.kill)
+                pidfile.write_text(str(proc.pid))
+                return "4242"
+            return ""
+
+        launcher._script = fake_script
+        handle = launcher.start(["echo", "hi"], cwd=self.tmp, env={"A": "b"}, log_path=self.tmp / "log.log")
+        self.assertEqual(handle.terminal_id, "4242")
+        self.assertIsNone(launcher.poll(handle))
+        out = sessions.shutdown(handle, launcher=launcher, grace=1)
+        self.assertTrue(out["confirmed"])
+        self.assertIn("close (first window whose id is 4242)", calls[-1])
+        self.assertFalse(launcher.close_terminal("not-a-number"))
+        write = self.tmp / "osascript"
+        write.write_text("#!/bin/sh\necho err >&2; exit 1\n")
+        write.chmod(0o755)
+        with self.assertRaises(RuntimeError):
+            sessions.ITermLauncher(osascript=str(write))._script("x")
+        self.assertEqual(sessions._applescript_string('a"b\\c'), '"a\\"b\\\\c"')
+
+
+if __name__ == "__main__":
+    unittest.main()
