@@ -85,7 +85,9 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 
 ## Planned setup and first run
 
-The rebuild starts from the architecture. The Factory installer and `/factory` command below are the proposed first increment.
+The rebuild starts from the architecture. The Factory installer and `/factory` command below are planned.
+
+**Prerequisites.** A running Docker Engine and a writable database backend. M1 uses Python's SQLite support. The later PostgreSQL option uses a configured server or provisions a local container with Docker Compose. Factory install applies and verifies the schema before accepting work.
 
 ```bash
 100xprism-factory install

@@ -20,6 +20,8 @@ claude
 
 ### Database setup
 
+Require the Docker CLI, a reachable Docker Engine, and a usable database backend before Factory accepts work. Both install and `doctor` check Docker readiness. A missing CLI or unreachable engine blocks setup and states how to install or start Docker. This check applies when using SQLite or a configured PostgreSQL server as well as a managed PostgreSQL container.
+
 | Selection | Install behavior |
 |---|---|
 | **SQLite (default)** | Verify that the Python build has `sqlite3`, create the local Factory database if missing, apply migrations, and verify read and write access. This is the M1 path. |
@@ -29,11 +31,11 @@ For a managed local service, use an identified Compose project, pinned PostgreSQ
 
 Apply pending migrations and check required tables and schema version. Run a representative insert and read through the runtime connection, then roll back. Report database creation, current schema version, and write-check status. A failed migration, read-only connection, or incompatible schema blocks intake writes. Setup is repeatable and preserves existing data. Reuse the configured backend on subsequent runs. Treat switching backends as an explicit migration.
 
-`100xprism init` prepares the target repo. Factory install owns database provisioning. `doctor` and the first `/factory` invocation verify database readiness and schema before local drafts can be saved.
+`100xprism init` prepares the target repo. Factory install owns database provisioning. `doctor` and the first `/factory` invocation check Docker readiness, database readiness, and schema before local drafts can be saved.
 
 ### SETUP-02 · Run from a checkout
 
-A contributor clones this repo, runs `100xprism init` with Claude Code selected, and starts Claude Code at the repo root. The checked-in `.claude/skills/factory-dev/SKILL.md` invokes `python3 scripts/dev_factory.py`. That launcher loads `src/` from the same checkout and stores drafts under `<Factory state root>/dev/<checkout key>/`, outside worker-writable paths. The key comes from the canonical checkout path. On first use, the launcher creates and migrates a separate SQLite database in that directory. The checkout remains the code source when a Factory binary is on `PATH`. The skill shows development mode and its source root. Development mode accepts local intake and draft actions and rejects worker launches, GitHub mutations, and deployments.
+A contributor clones this repo, runs `100xprism init` with Claude Code selected, and starts Claude Code at the repo root. The checked-in `.claude/skills/factory-dev/SKILL.md` invokes `python3 scripts/dev_factory.py`. That launcher loads `src/` from the same checkout and stores drafts under `<Factory state root>/dev/<checkout key>/`, outside worker-writable paths. The key comes from the canonical checkout path. On first use, the launcher checks Docker readiness and creates and migrates a separate SQLite database in that directory. The checkout remains the code source when a Factory binary is on `PATH`. The skill shows development mode and its source root. Development mode accepts local intake and draft actions and rejects worker launches, GitHub mutations, and deployments.
 
 Use `/factory-dev` because an installed personal `/factory` can take precedence over a same-named project skill. Both skills share the same CLI and input contracts. Test the released installer separately in a temporary home. [Claude Code skill precedence](https://code.claude.com/docs/en/skills#resolve-skills-that-share-a-name)
 
@@ -58,7 +60,7 @@ Trim outer whitespace only for classification. An ID occupies the entire input a
 | Command | Input | Result |
 |---|---|---|
 | `install` | Current user configuration directory | Skill path and install outcome. |
-| `doctor --repo . --json` | Local path or subdirectory | Repo identity, prerequisite status, database backend, schema version, write-check status, and suggested action. |
+| `doctor --repo . --json` | Local path or subdirectory | Repo identity, Docker readiness, database backend, schema version, write-check status, and suggested action. |
 | `intake --repo . --stdin --json` | UTF-8 description or ID on stdin | Classified intent, resolved item when available, and next action. |
 | `plan draft --repo . --stdin --json` | One JSON draft document on stdin | Assigned epic ID, revision, status, and validation results. |
 
@@ -153,6 +155,6 @@ Find the epic's eligible Factory-owned worktrees from controller state. Require 
 
 - [ ] On a clean machine profile, install the skill twice. Both runs resolve to one intact skill.
 - [ ] Open Claude Code in a repo initialized by 100xPrism. All three input forms reach the correct route. From a subdirectory, Factory resolves the same repo.
-- [ ] Save and reload a valid draft. A malformed ID, cycle, or missing check has a specific error and causes no external action. On a clean profile, install creates the SQLite schema and the write probe leaves no test data.
+- [ ] Save and reload a valid draft. A malformed ID, cycle, or missing check has a specific error and causes no external action. Install reports an unavailable Docker Engine before provisioning state. On a clean profile with Docker running, install creates the SQLite schema and the write probe leaves no test data.
 - [ ] In the next milestone, show a failed required check block a task, a new commit require fresh review, and a verified human merge release its dependent. Verify completed task sessions and Factory-created terminals exit after the handoff is saved.
 - [ ] In later milestones, restart after a saved handoff, observe the final dashboard trace, and verify a real staging rollback.

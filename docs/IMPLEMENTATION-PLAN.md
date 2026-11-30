@@ -4,7 +4,7 @@
 
 **Goal.** Build a Claude Code demonstration that takes one feature from intake to a verified staging release and recovery drill.
 
-**Stack.** Python 3.11+, standard-library SQLite, Git, Claude Code, and GitHub CLI on macOS and Linux. Use one GitHub demo repo and a human-controlled target branch. Start with a local CLI and tests. Add release access only when the task and evidence contract works.
+**Stack.** Python 3.11+, standard-library SQLite, Git, Claude Code, GitHub CLI, and a running Docker Engine on macOS and Linux. Use one GitHub demo repo and a human-controlled target branch. Start with a local CLI and tests. Add release access only when the task and evidence contract works.
 
 ## Milestones
 
@@ -22,9 +22,10 @@
 Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.py`, `src/prism_factory/resources/SKILL.md`, and `tests/test_install.py`. Expose `100xprism-factory` via the package entry point. Keep the installed skill source in this repo and the generated copy under the user's Claude configuration. Add `.claude/skills/factory-dev/SKILL.md`, `scripts/dev_factory.py`, and an external development state path under `<Factory state root>/dev/<checkout key>/`.
 
 - [ ] Test first install in an isolated home, a byte-identical second install, upgrade of an unchanged Factory-owned file, and a conflict for a user-authored or locally modified file. Assert the conflicting bytes remain intact.
-- [ ] Implement a staged write followed by atomic replacement under an installer lock. Reject conflicting or symlinked destinations. Keep unrelated settings byte-identical.
+- [ ] Test missing Docker CLI and an unreachable engine for both installation and the checkout launcher. Assert that these failures surface a specific setup error before creating any Factory database or replacing the skill. Stub Docker in offline tests.
+- [ ] Verify Docker readiness before setup writes. Implement a staged write followed by atomic replacement under an installer lock. Reject conflicting or symlinked destinations. Keep unrelated settings byte-identical.
 - [ ] Test that the dev launcher loads the checkout even if an installed Factory binary is on `PATH`. Assert that the state stays outside the checkout, output identifies the source root, and dev mode rejects worker launches, GitHub mutations, and deployments.
-- [ ] Run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_install.py -v`. In a fresh environment, run `pipx install .`, then `100xprism-factory install`. Verify the generated skill path and version.
+- [ ] Run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_install.py -v`. In a fresh environment with Docker running, run `pipx install .`, then `100xprism-factory install`. Verify the generated skill path and version.
 
 ### T02 · Resolve repo and input
 
@@ -110,7 +111,7 @@ Create `src/prism_factory/release.py` and `tests/test_release.py`. Add the provi
 
 ### T10 · Configure or provision PostgreSQL
 
-After M1, add a PostgreSQL store and migrations behind the same database contract. Add the optional Docker Compose template and a fixture for the managed local service. The local demo stays on SQLite by default.
+After M1, add a PostgreSQL store and migrations behind the same database contract. Add a Docker Compose template and fixture for the managed local service. Validate Compose availability before starting that service. The local demo stays on SQLite by default.
 
 - [ ] Test reuse of a configured server, fresh local provisioning, repeat install with the existing volume, Docker absent or stopped, a name conflict, an unavailable configured server, and an account without write permissions.
 - [ ] On explicit PostgreSQL selection with no configured server, start only the Factory-owned Compose service. Wait for health, apply migrations, and check runtime writes through a rolled-back probe.

@@ -4,7 +4,7 @@ This guide specifies the planned contributor workflow. The Claude skill, launche
 
 ## Planned Claude Code smoke test
 
-Use macOS or Linux with Git, Python 3.11+, Claude Code, and 100xPrism available.
+Use macOS or Linux with Git, Python 3.11+ with SQLite support, Claude Code, 100xPrism, and a running Docker Engine.
 
 ```bash
 git clone https://github.com/rajitsaha/100xprism-factory.git
@@ -31,7 +31,7 @@ After the M1 tests land, run from the repo root:
 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The automated suite runs with a temporary home, disposable Git fixtures, and fake Claude and GitHub adapters where needed. This is the offline test suite. The separate Claude Code smoke test verifies that the project skill can load, invoke the checkout, and reopen its saved draft.
+The automated suite runs with a temporary home, disposable Git fixtures, and fake Claude and GitHub adapters where needed. The offline test suite uses a stub Docker readiness check. The manual Claude smoke test requires a running engine. The separate Claude Code smoke test verifies that the project skill can load, invoke the checkout, and reopen its saved draft.
 
 ## Submit a change
 
