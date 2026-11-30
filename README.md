@@ -58,6 +58,18 @@ Context engineering prepares the information a session needs. Retrieval is one w
 
 **Checkout example.** The worker receives the approved card-payment requirement and its test IDs. Claude Code lets it find the checkout contract, edit the worktree, and run tests. An independent review sends a missing keyboard interaction back to the worker. After a fix, the Factory records the new commit and waits for a fresh review and CI results. When the task hands off, the dashboard can show the requirement, commits, review rounds, and evidence that cleared the gate. [Agent feedback loops](https://www.anthropic.com/research/building-effective-agents)
 
+## What does it cost to ship with AI?
+
+The Factory should show **AI spend per PR, per feature, and per product** alongside delivery time and quality. Include planning, implementation, review, and retries. A rejected attempt still consumes resources.
+
+| Level | What to count |
+|---|---|
+| **PR** | Model spend attributable to that PR, including implementation, review, and rework. |
+| **Feature or epic** | Its PR spend plus shared planning, failed attempts that never reached a PR, and any model-assisted release or recovery work. |
+| **Product** | Feature spend plus product-wide work such as maintenance, incidents, and shared tooling, over a stated period. |
+
+**Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
+
 ## What you can try today
 
 The preview has task scheduling, Git worktrees, separate worker and reviewer sessions, and a local dashboard. The [architecture](docs/ARCHITECTURE.md) describes the proposed intake skill, durable handoffs, and release gates.

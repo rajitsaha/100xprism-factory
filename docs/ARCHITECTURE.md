@@ -65,6 +65,20 @@ Missing, skipped, failed, or stale required evidence blocks the decision. A chan
 
 Before promotion, verify the alert route, health thresholds, minimum samples, and prior eligible digest. On breach, halt rollout and restore that digest through protected CI. Verify recovery with fresh probes. For an incompatible migration, use the recovery procedure approved in the plan.
 
+## Cost accounting
+
+Record one usage entry per metered model invocation. Include an invocation or provider event ID, timestamp, model, role, token counts, and cost source. Link it to the product, epic, task attempt, and PR when known. Keep enough precision for small invocations and round only for display.
+
+- **PR spend** is the sum of model usage attributed to the repository and PR number. Include every billed review round and retry.
+- **Feature spend** is the sum of its PR allocations and feature-level work such as planning, abandoned attempts, and release or recovery work without a PR.
+- **Product spend** is the sum of feature allocations and product-level work for the reporting period. Keep unattributed spend visible while ownership is unresolved.
+
+Count each usage event once, even after a session resume or event replay. When a PR serves multiple features, record allocation weights totaling 100%. Keep shared work at the level that owns it. If the dashboard shows an average, label its denominator and period, such as spend per merged PR or per verified feature this month.
+
+Distinguish provider-reported amounts, estimates from token rates, and unmetered subscription usage. Missing prices remain unknown. Show CI and infrastructure charges as separate line items. Compare spend with review wait, rework, and time to a healthy release.
+
+The preview can report tokens and available cost from task logs. PR, feature, and product attribution and billing reconciliation are additions to the design. [Current metrics code](../scripts/factory.py#L1456)
+
 ## Current preview and next step
 
 The preview has task scheduling, worktrees, resumable sessions, separate reviewers, and a local dashboard. The first build increment is a Claude intake skill and a controller-owned handoff record. The proposed standalone `install` and bare repo `init` would expose that skill.
