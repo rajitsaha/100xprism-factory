@@ -1,0 +1,104 @@
+# Factory implementation plan
+
+> Execute one task at a time. Use the [design specification](DESIGN.md) for acceptance behavior and the [architecture](ARCHITECTURE.md) for boundaries and evidence.
+
+**Goal.** Build a Claude Code demonstration that takes one feature from intake to a verified staging release and recovery drill.
+
+**Stack.** Python 3.11+, standard-library SQLite, Git, Claude Code, and GitHub CLI on macOS and Linux. Use one GitHub demo repo and a human-controlled target branch. Start with a local CLI and tests. Add release access only when the task and evidence contract works.
+
+## Milestones
+
+| Milestone | What an operator can demonstrate |
+|---|---|
+| **M1 · Install and intake** | Install once, run `100xprism init`, invoke `/factory`, save a draft, and resolve its epic and task IDs. |
+| **M2 · One verified PR** | Approve the plan PR, run one Claude worktree task, repair a failed check, obtain fresh review, and observe a human merge followed by regression. |
+| **M3 · Parallel epic and live evidence** | Run A and B in parallel, release C only after both are verified, restart safely, and see state and spend per PR, feature, and product. |
+| **M4 · Staging and recovery** | Deploy the pinned artifact through protected CI, measure a fault, verify alert delivery, restore the baseline, and show the full evidence trace. |
+
+## M1 · Install and intake
+
+### T01 · Package and install the skill
+
+Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.py`, `src/prism_factory/resources/SKILL.md`, and `tests/test_install.py`. Expose `100xprism-factory` via the package entry point. Keep the skill source in this repo and the generated copy under the user's Claude configuration.
+
+- [ ] Test first install in an isolated home, a byte-identical second install, upgrade of an unchanged Factory-owned file, and a conflict for a user-authored or locally modified file. Assert the conflicting bytes remain intact.
+- [ ] Implement a staged write followed by atomic replacement under an installer lock. Reject conflicting or symlinked destinations. Keep unrelated settings byte-identical.
+- [ ] Run `python -m unittest discover -s tests -p test_install.py -v`. In a fresh environment, run `pipx install .`, then `100xprism-factory install`. Verify the generated skill path and version.
+
+### T02 · Resolve repo and input
+
+Create `src/prism_factory/repo.py`, `src/prism_factory/intake.py`, and `tests/test_intake.py`. Define `discover_repo(path)` and `classify_input(text)`. Add `doctor` and `intake` through `cli.py`. Use a lookup interface that T03 backs with SQLite.
+
+- [ ] Test repo root and subdirectory resolution, a path outside any repo, a Claude-only repo absent from the registry, a missing or unsupported origin, multiline input with shell metacharacters, exact IDs, bad IDs, and a same-number ID in another repo.
+- [ ] Canonicalize repo and origin identity, then report detected repo instructions and registry entries as setup hints. Verify that Claude-only setup still resolves and requests repo confirmation. Use fixed argument vectors for Git and pass descriptions through stdin. Emit the specified JSON envelope and exit codes.
+- [ ] Test the repo and intake paths using temporary Git repositories and a fake lookup. Verify a failed lookup never starts a worker or falls back to a new feature request.
+
+### T03 · Persist and reload draft plans
+
+Create `src/prism_factory/store.py`, `src/prism_factory/plan.py`, `src/prism_factory/schema.sql`, and `tests/test_plan.py`. Expose `plan draft --repo . --stdin --json`. Route live epic and task lookups through the repo-scoped store.
+
+- [ ] Test the checkout sample, stable IDs, a duplicate or cyclic dependency, unknown requirement references, missing acceptance checks, and an interrupted save. A failed validation leaves no partial revision.
+- [ ] Persist the confirmed repo, plan, and initial event in one transaction. Remap proposed task references to unique task IDs. Store later revisions immutably and show the current revision in lookups.
+- [ ] Run all local tests. From Claude Code, demonstrate free text, the saved epic ID, and one saved task ID. Record stdout and the local draft evidence with credentials excluded.
+
+**M1 exit.** A second person can install the skill from a checkout and reproduce all three input routes. GitHub issues, PRs, and workers remain untouched during this milestone.
+
+## M2 · One verified PR
+
+### T04 · Approve a plan and reconcile issues
+
+Create `src/prism_factory/github.py` and `tests/test_plan_approval.py`. Add plan PR and issue reconciliation to `plan.py`.
+
+- [ ] Test a valid approval, wrong repo or target, a changed plan revision, and a timeout where a remote issue was created. Pass only when the approved plan artifact belongs to the expected merged PR.
+- [ ] Use GitHub CLI with fixed arguments. Persist a stable operation key before creation and reconcile against remote issue markers. Create implementation issues only after approval.
+- [ ] In a disposable GitHub repo, merge one plan PR manually and verify a repeated reconciliation keeps the same issue IDs.
+
+### T05 · Run one worker and accept a durable handoff
+
+Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tests/test_runner.py`. Expose worker and reviewer launch interfaces with role, approved revision, lease, base SHA, and paths. Extend the store for attempts and evidence.
+
+- [ ] Test that a worker can edit its worktree and cannot write protected controller state. Exercise timeouts, expired leases, dirty worktrees, and replayed handoffs.
+- [ ] Add release of the owned process after a committed handoff. Save the next action and current SHA before notifying the supervisor. Separate review from implementation and give the reviewer the exact diff and requirements.
+- [ ] Verify one real Claude worker can finish a small task under the selected permissions. A stale result must leave the current attempt unchanged.
+
+### T06 · Review, repair CI, and verify merge
+
+Create `src/prism_factory/gates.py` and `tests/test_gates.py`. Use GitHub and runner interfaces from T04–T05.
+
+- [ ] Test a failed gate, wrong PR base, changed head and candidate, denied human approval, duplicated CI failure, and a merged commit with failed regression.
+- [ ] Publish only a locally checked head. Maintain separate review and CI evidence, return one retry per new failed check, and require fresh checks after changes. Observe the human merge and verify its true target SHA before marking the task `verified`.
+- [ ] In the demo repo, fail one required CI check, fix it in the same task, get a fresh approval, and show that the task becomes `verified` after the human merge and regression.
+
+## M3 · Parallel epic and live evidence
+
+### T07 · Add dependencies and restart reconciliation
+
+Create `src/prism_factory/scheduler.py` and `tests/test_scheduler.py`.
+
+- [ ] Test max parallelism, overlapping paths, dependency blocking, duplicate events, and restart mid-attempt.
+- [ ] Reserve each lease and slot in a transaction. Reconcile attempts, worktrees, and external actions before scheduling. Launch priority-ready tasks with stable ordering.
+- [ ] Verify A and B can run concurrently. C waits for both tasks to become `verified`, including after a restart.
+
+### T08 · Add event replay and cost attribution
+
+Create `src/prism_factory/dashboard.py`, `src/prism_factory/usage.py`, and `tests/test_dashboard.py` and `tests/test_usage.py`.
+
+- [ ] Test event ordering, replay from a snapshot cursor, redaction, an unknown cost source, duplicate metering, and allocation across two features.
+- [ ] Serve authenticated loopback status and events. Attach evidence links to each gate. Attribute usage once at the strongest verified scope and keep unknown costs visible.
+- [ ] In the three-task demo, confirm changes appear in the dashboard and that totals can be traced to individual invocations and rolled up without duplication.
+
+## M4 · Staging and recovery
+
+### T09 · Run a real protected staging drill
+
+Create `src/prism_factory/release.py` and `tests/test_release.py`. Add the provider-specific workflow **to the disposable demo repo** after its target and alert destination are selected and approved.
+
+- [ ] Test wrong digests, missing observations, insufficient samples, stale approvals, a failed rollback, and controller restart during deployment.
+- [ ] Pin the verified merged SHA, build one artifact, and register the deployment with protected CI. Record threshold breaches and delivered alert receipts. Restore the prior eligible digest under the approved policy and gather fresh samples.
+- [ ] Run the drill and independently verify the alert receipt and restored digest. The dashboard shows the full trace with the epic open for remediation.
+
+**Production follow-up.** Select a service owner, release thresholds, and recovery procedure before adding canary and post-promotion windows. Use the attested staging artifact and the same evidence contract.
+
+## Verification for each implementation PR
+
+Run focused tests during development and the complete suite with `python -m unittest discover -s tests -p 'test_*.py' -v` before requesting review. Verify protected CI on the merge candidate and regression on the actual merged SHA where applicable. Capture links or local evidence for each milestone. Start with the expected-failure test for each state transition above and review the change independently before human merge.

@@ -106,4 +106,8 @@ Inside Claude Code, use any of these forms:
 
 A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. If an ID is ambiguous or does not resolve, Factory asks for clarification before starting a worker.
 
-The first demo will use one feature and three tasks in one repository. See the [architecture](docs/ARCHITECTURE.md) for the install contract, handoff records, and release gates.
+The first demo will use one feature and three tasks in one repository.
+
+- [Architecture](docs/ARCHITECTURE.md) covers component responsibilities, state, handoffs, cost, and release gates.
+- [Design specification](docs/DESIGN.md) defines install behavior, CLI results, and the three `/factory` input routes.
+- [Implementation plan](docs/IMPLEMENTATION-PLAN.md) orders the build, from installing the skill to proving staging recovery.

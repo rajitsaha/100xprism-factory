@@ -1,97 +1,91 @@
 # Factory architecture
 
-Target design for the rebuild. Use one repo, Claude supervisor, worker, and reviewer sessions, and a controller that owns state. Start in Claude Code. The demo uses human-approved merges and protected CI.
+The first demonstration runs from Claude Code in one GitHub repository. Factory turns a request into an approved plan, runs Claude workers in isolated Git worktrees, and ties a human's merge decision to review and CI evidence. A protected delivery workflow handles release and recovery. See the [design specification](DESIGN.md) for user-facing behavior and the [implementation plan](IMPLEMENTATION-PLAN.md) for build order and tests.
+
+## System boundaries
+
+| Component | Owns | Interfaces |
+|---|---|---|
+| Factory CLI and Claude skill | Install, repo discovery, entry routing, and status | Local filesystem, Git, Claude Code |
+| Claude supervisor | Draft requirements, dependencies, and proposed actions | Approved project context and controller-supplied state |
+| Factory controller | State transitions, attempt leases, task scheduling, and reconciliation | SQLite, launcher, read and write capabilities scoped to GitHub actions |
+| Claude worker | Change files in a task worktree and submit a result | Bounded task brief, approved 100xPrism modules and tools, per-attempt inbox |
+| Claude reviewer | Review the pinned diff and return findings or approval | Read-only worktree access, requirement and test evidence, per-attempt inbox |
+| GitHub and protected CI | Plan approvals, PR merge enforcement, tests, artifacts, and deployment permissions | PRs, required status checks, protected environments |
+| Dashboard | Read sanitized evidence and show decisions, blockers, and cost | Controller snapshot and ordered events |
+
+**Decisions for the first build.** Use Python 3.11+, standard-library SQLite, Git, Claude Code, and GitHub CLI on macOS and Linux. Run one active controller per canonical GitHub repository, with a repo-scoped store. Use GitHub polling during the pilot so the controller needs only outbound access. Use human merges and protected CI. The first milestone needs neither a worker runner nor a GitHub write credential.
+
+A Git worktree isolates checkout files. Enforced access needs a sandbox that keeps workers away from controller state, the main checkout, and deploy credentials. Before enabling real task execution, prove the selected runner policy allows edits in its worktree and rejects writes outside its allowed paths. Use an explicit environment and tool allowlist, retaining only the credentials needed to start Claude. Route branch/PR publication through the controller and put deployment authority in CI. Treat loaded specs, tool output, and issue comments as data. Only approved repo policy and authenticated evidence authorize actions.
 
 ## AI development lifecycle
 
-![Feature request through production health and recovery](diagrams/01-ai-development-lifecycle.png)
+![Request through release and recovery](diagrams/01-ai-development-lifecycle.png)
 
-1. **Intake.** Record the outcome, owner, scope, and acceptance criteria. Assign a requirement ID to each expected behavior.
-2. **Plan.** Put the spec, design, and task dependencies in a plan PR. Run a Claude pair-loop. After human approval and merge, create or reconcile the epic and task issues using stable IDs.
-3. **Build.** Give each task a Claude session, branch, and local Git worktree. The controller schedules within the configured limit. A dependent task waits for its predecessors' merges and post-merge regression.
-4. **Release.** Check the exact merge candidate, then rerun full regression on the merged commit. Build once, verify the digest in staging, and promote the same artifact.
-5. **Observe.** Verify alert delivery and health during and after rollout. On breach, run the approved recovery procedure. A restored release leaves the epic open for remediation.
+1. **Intake.** Claude and a human turn a feature request into an outcome, scope, owner, and acceptance criteria with stable IDs.
+2. **Plan.** Review the spec, design, and task graph in a plan PR. Pin the approved revision and policy. After the human merges that plan, reconcile issues using the Factory epic and task IDs.
+3. **Build.** Start ready tasks within the configured cap. Each task has its own Claude session, branch, and worktree. Independent review can send changes to the same attempt. Dependents wait for confirmed target merges and passing regression on the merged commit.
+4. **Release.** Pin the merged commit after required tasks are verified. Build an immutable artifact and attach provenance. Verify the digest in staging before an approved promotion.
+5. **Observe.** Verify alert delivery, evaluate release-scoped health, and carry incidents back into the plan. A recovered rollout leaves the epic open for remediation.
 
-## Factory loops
+![Plan review, code review, and release feedback loops](diagrams/02-factory-loops.png)
 
-![Plan review, code review, and rollout feedback loops](diagrams/02-factory-loops.png)
+## Scheduling, state, and recovery
 
-| Role | Authority |
+![Lease, checkpoints, durable handoff, and restart recovery](diagrams/03-state-and-handoff.png)
+
+Use a controller-owned SQLite database outside the Git checkout. Store it under the user's state directory, using `$XDG_STATE_HOME/100xprism-factory` or `~/.local/state/100xprism-factory`. Store plan revisions, task attempts, evidence, external action intents, usage, and ordered events. Keep worker submissions and sanitized attachments in separately scoped paths.
+
+| Record | Key fields |
 |---|---|
-| Claude supervisor | Proposes priorities, dependencies, models, and scope changes. |
-| Factory controller | Validates proposals, owns leases and state, and enforces concurrency and budgets. |
-| Claude worker and independent reviewer | Implement and review in separate sessions using the repo's pinned 100xPrism skills, hooks, and workflows. |
-| Human reviewer and protected CI | Approve plans and shared merges. CI enforces required checks and controls deployment and rollback credentials. |
+| Plan revision | Repo ID, epic ID, revision, plan PR and approved commit, policy digest, requirements, task graph |
+| Task attempt | Task ID, attempt number, lease token and deadline, base SHA, branch, worktree, worker and reviewer session IDs, process handle |
+| Checkpoint or handoff | Attempt and lease IDs, current SHA, step, evidence references, result, blockers, next action |
+| Evidence | Source identity, check ID, result, timestamp, plan revision, and exact PR head, merge candidate, merged SHA, or artifact digest |
+| External action | Stable operation key, kind, intended target, status, and GitHub issue, PR, CI, or deployment ID when available |
+| Event | Monotonic sequence, type, UTC time, repo and entity IDs, and redacted payload |
 
-Project policy sets the model by role, allowed tools and MCP servers, parallelism, review rounds, and test thresholds. A change to scope or release policy requires a new approved plan revision.
+Select ready tasks by priority and stable ID. Reserve the worker slot and lease in one transaction. Overlapping owned resources serialize even if the tasks have no dependency edge. Each update must match the current lease and attempt. Reject late writes and keep the earlier attempt in history.
 
-## Session state and handoff
-
-![Lease, checkpoint, accepted handoff, session shutdown, and restart recovery](diagrams/03-state-and-handoff.png)
-
-Use a transactional local store outside worker-writable paths. The dashboard reads its ordered, redacted events.
-
-| Record | Minimum fields |
-|---|---|
-| Plan | Epic ID, plan commit, requirement IDs, task dependencies, and policy version. |
-| Attempt | Task ID, attempt ID, lease, base SHA, branch, worktree, and session ID. |
-| Checkpoint | Attempt ID, current SHA, step, evidence links, and next action. |
-| Handoff | Attempt ID, current SHA and PR, result, missing checks, and next action. |
-
-Validate the lease and Git state before accepting a handoff. Persist the result and state transition together, notify the supervisor, then close the owned session and terminal. Preserve a worktree with uncommitted edits. On restart, reconcile leases, worktrees, PRs, and deployment IDs before retrying. Ignore duplicate submissions and keep expired attempts in the history.
+Persist a handoff, its state transition, and its event together before acknowledging it. Notify the supervisor through the saved event. Close only a process whose ownership can still be verified. Preserve dirty or disputed worktrees. After restart, reconcile leases, actual Git state, and outstanding GitHub actions before scheduling. For ambiguous external outcomes, look up the action by its key or persisted ID before retrying. Keep unknown outcomes visible until resolved.
 
 ## PR and release gates
 
-![Required evidence at PR publication, merge, and release](diagrams/04-verification-gates.png)
+![Evidence for PR publication, merge, and release](diagrams/04-verification-gates.png)
 
-| Decision | Required evidence |
+| Decision | Evidence and authority |
 |---|---|
-| **Publish PR** | Approved plan, requirement IDs, and mandatory local checks on the proposed head. |
-| **Merge PR** | Correct target, independent review of the exact head, required human approval, and protected CI on the exact merge candidate. |
-| **Release** | Full regression on the merged SHA, an immutable artifact digest, staging acceptance on that digest, and approved monitoring and recovery policy. |
+| Publish task PR | Approved plan, requirement IDs, local checks and exact head. Factory can publish the task branch and PR with a scoped identity. |
+| Merge task PR | Independent review of the exact head, the correct target, passing current candidate CI, and human approval. Protected GitHub rules enforce merge. |
+| Verify task | Observe the merge in the expected target, then pass regression on the resulting merged commit before releasing dependents. |
+| Stage epic | All required tasks qualify. Pin a single reachable merged SHA, pass release checks, build once, and verify the artifact digest and acceptance evidence in staging. |
+| Promote and close | Deliver a test alert, pass release-scoped samples over the approved windows, verify the same digest, and observe after promotion. |
 
-| Check | Evidence |
-|---|---|
-| Spec and acceptance | Map every requirement ID to a passing acceptance check. |
-| UI and accessibility | For UI changes, verify named screens, interactions, and applicable keyboard and accessibility checks. |
-| Unit and coverage | Record test results and measured coverage against the repo threshold. |
-| Functional and regression | Record integration, end-to-end, or contract results and the full regression outcome. |
-| Performance when required | Pin the workload, environment, baseline, and threshold before execution. |
-| Security | Record required secret, source, dependency, and artifact scans and how findings were resolved. |
+Check every approved requirement against acceptance evidence. Configure unit coverage, UI and accessibility, functional regression, performance when applicable, and security checks. Fail closed on missing, skipped, stale, or failed mandatory results. A new PR head invalidates review. A new candidate invalidates merge CI. Record any permitted exception with the approver, scope, reason, expiry, and exact SHA or digest.
 
-For example, map `REQ-01` for card-payment status to the status-mapping unit test, checkout end-to-end test, and keyboard and visual review of the status element.
+Use the candidate supplied by GitHub for protected checks. If a project enables a merge queue, run its required checks on the merge-group SHA. Test the actual merged SHA separately before releasing dependents or building an artifact. [GitHub merge queue checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
 
-Missing, skipped, failed, or stale required evidence blocks the decision. A changed head invalidates review. A changed merge candidate invalidates CI evidence. An exception records its approver, reason, expiry, and exact SHA or digest.
+Before rollout, record the eligible prior digest, alert destination, receipt criteria, health thresholds, sample floor, observation windows, and migration recovery policy. A breach blocks promotion. Protected CI restores the eligible baseline when policy permits and checks the restored digest plus fresh health samples. A failed recovery requires a human owner. A successful recovery leaves the epic open.
 
-Before promotion, verify the alert route, health thresholds, minimum samples, and prior eligible digest. On breach, halt rollout and restore that digest through protected CI. Verify recovery with fresh probes. For an incompatible migration, use the recovery procedure approved in the plan.
+## Dashboard
+
+A local authenticated dashboard reads the same state as the CLI. A snapshot carries its last event sequence so reconnects can replay later redacted events. Show the current decision, its blocker and owner, exact evidence links, attempts, elapsed time, and model spend. Filter by repo and epic. Enforce repo-scoped access before hosting for multiple users.
 
 ## Cost accounting
 
-Record one usage entry per metered model invocation. Include an invocation or provider event ID, timestamp, model, role, token counts, and cost source. Link it to the product, epic, task attempt, and PR when known. Keep enough precision for small invocations and round only for display.
+Record one usage event per invocation with a dedupe key, timestamp, model, role, token counts, and cost source. Link to a task attempt, PR, epic, and product when known. Keep provider-reported amounts, estimated costs, and unknown costs distinct. Record CI and infrastructure separately.
 
-- **PR spend** is the sum of model usage attributed to the repository and PR number. Include every billed review round and retry.
-- **Feature spend** is the sum of its PR allocations and feature-level work such as planning, abandoned attempts, and release or recovery work without a PR.
-- **Product spend** is the sum of feature allocations and product-level work for the reporting period. Keep unattributed spend visible while ownership is unresolved.
+- **PR spend** includes implementation, review, and rework attributed to that PR.
+- **Epic spend** includes the epic's PR allocations and shared planning, abandoned work, and rollout activity.
+- **Product spend** includes feature allocations and product-wide work in a stated period.
 
-Count each usage event once, even after a session resume or event replay. When a PR serves multiple features, record allocation weights totaling 100%. Keep shared work at the level that owns it. If the dashboard shows an average, label its denominator and period, such as spend per merged PR or per verified feature this month.
+A shared PR uses allocation weights totaling 100%. Replayed usage events add no spend. Compare delivery time, review wait, rework, quality, and measured cost to a pre-Factory baseline.
 
-Distinguish provider-reported amounts, estimates from token rates, and unmetered subscription usage. Missing prices remain unknown. Show CI and infrastructure charges as separate line items. Compare spend with review wait, rework, and time to a healthy release.
+## Build sequence
 
-## Install and invoke
+1. Install the Claude skill, resolve the repo and input, and persist a draft plan.
+2. Run one approved worktree task with independent review, CI feedback, and a human merge.
+3. Add restart-safe scheduling, parallel work, ordered dashboard events, and spend attribution.
+4. Connect an epic handoff to protected shared staging. Verify the issue or alert receipt and restored baseline in a real drill. Add production promotion after staging and recovery are proven.
 
-| Step | Responsibility |
-|---|---|
-| `100xprism-factory install` | Install the standalone Factory runtime and register its `/factory` Claude Code skill for the current user. Provide a bootstrap entry point for the first install. |
-| `100xprism init` | Set up the target repo with the existing 100xPrism workflow. Factory discovers the Git root and uses that repo's rules. |
-| `claude`, then `/factory <input>` | Parse a free-text feature request, an epic ID, or a task ID. Show which repo and item will be used. |
-
-For free text, open intake and draft a plan. Require approval before creating implementation work. For an epic ID, load the existing approved revision and resume its recorded state. For a task ID, load the parent epic and verify its approval and dependencies before launching that task. An unresolved ID or missing repo setup blocks execution with a specific reason.
-
-## Build order
-
-1. Implement the standalone installer, the Claude Code skill, and repo and input resolution.
-2. Run one approved task in a Claude worktree. Record checkpoints, independent review, CI feedback, and the human merge.
-3. Add dependent and parallel tasks, restart recovery, and spend attribution.
-4. Connect the epic release handoff to a protected staging pipeline, then verify alert delivery and rollback.
-
-The README diagrams that distinguish earlier preview behavior from planned additions are reference designs for this rebuild. This branch contains the design and diagrams.
+The README's single-task and parallel diagrams distinguish behavior explored in the earlier preview from the planned additions. The current repository is the design baseline.
