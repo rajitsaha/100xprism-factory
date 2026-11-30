@@ -100,6 +100,7 @@ Create `src/prism_factory/release.py` and `tests/test_release.py`. Add the provi
 - [ ] Test wrong digests, missing observations, insufficient samples, stale approvals, a failed rollback, and controller restart during deployment.
 - [ ] Pin the verified merged SHA, build one artifact, and register the deployment with protected CI. Record threshold breaches and delivered alert receipts. Restore the prior eligible digest under the approved policy and gather fresh samples.
 - [ ] Run the drill and independently verify the alert receipt and restored digest. The dashboard shows the full trace with the epic open for remediation.
+- [ ] Test a verified release with two clean owned worktrees, a dirty worktree, and an unrelated worktree. Remove only the clean owned worktrees and their matching temporary handoff files after persisting release evidence. Test replay after an interrupted cleanup and retain worktrees during the rollback drill.
 
 **Production follow-up.** Select a service owner, release thresholds, and recovery procedure before adding canary and post-promotion windows. Use the attested staging artifact and the same evidence contract.
 

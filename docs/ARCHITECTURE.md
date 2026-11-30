@@ -69,6 +69,8 @@ Use the candidate supplied by GitHub for protected checks. If a project enables 
 
 Before rollout, record the eligible prior digest, alert destination, receipt criteria, health thresholds, sample floor, observation windows, and migration recovery policy. A breach blocks promotion. Protected CI restores the eligible baseline when policy permits and checks the restored digest plus fresh health samples. A failed recovery requires a human owner. A successful recovery leaves the epic open.
 
+After the approved target release passes its observation window, persist the verified release outcome, then schedule worktree cleanup for that epic. Remove each clean Factory-owned worktree with no active lease and a saved handoff. Delete its temporary handoff files after confirming worktree removal. Preserve dirty or disputed worktrees and show skipped or pending cleanup in the dashboard. A breach, rollback, or blocked release keeps the epic's remaining worktrees available for remediation.
+
 ## Dashboard
 
 A local authenticated dashboard reads the same state as the CLI. A snapshot carries its last event sequence so reconnects can replay later redacted events. Show the current decision, its blocker and owner, exact evidence links, attempts, elapsed time, and model spend. Filter by repo and epic. Enforce repo-scoped access before hosting for multiple users.

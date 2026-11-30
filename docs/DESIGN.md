@@ -128,6 +128,12 @@ The dashboard shows epic and task states, the latest check, the blocking reason,
 
 An epic handoff names the pinned merged SHA, the verified requirements and tasks, and the approved release policy. A staging drill must record the deployment ID, measured breach, delivered alert receipt, restored baseline digest, and fresh recovery samples. Production rollout follows only after the staging drill meets its acceptance criteria.
 
+### REL-02 · Clean up after a verified release
+
+When the release to the approved target is verified, save its SHA, artifact digest, observation evidence, and outcome before starting cleanup. For a staging-only epic, passing that target's release policy is sufficient. A recovered rollback leaves the epic open for remediation.
+
+Find the epic's eligible Factory-owned worktrees from controller state. Require each worktree to be clean, free of an active attempt lease, and backed by its durable handoff. Remove it with Git's normal worktree removal, verify removal, and unlink its matching temporary handoff files. Keep durable handoffs and release evidence. Report dirty, disputed, or failed removals with their paths and reasons. Retry pending cleanup on restart without changing the verified release outcome.
+
 ## Demo acceptance
 
 - [ ] On a clean machine profile, install the skill twice. Both runs resolve to one intact skill.
