@@ -1,42 +1,33 @@
 # 100xPrism Factory
 
-**A governed AI development lifecycle you can demonstrate from Claude Code.**
+A demo of how an engineering team can use Claude Code to take a feature from request to verified release. Factory gives workers the same 100xPrism workflow, tracks each task in a Git worktree, and shows which checks cleared or blocked delivery.
 
-100xPrism Factory explores a leadership question. How can an engineering organization give teams a consistent way to use coding agents and tell whether that improves product delivery? The Factory turns a feature request into a reviewed plan, gives each task a traceable Claude session, and uses GitHub and CI evidence to decide when code is ready to merge and release. The dashboard shows where the work moved and where it waited.
+![AI development lifecycle](docs/diagrams/01-ai-development-lifecycle.png)
 
-![AI development lifecycle from feature request to monitored release](docs/diagrams/01-ai-development-lifecycle.png)
+## Demo
 
-## The demonstration
+Use one feature and three tasks. Run tasks A and B in parallel. Task C waits for both merges and their regression checks. Fail a required check, fix it, and show the dashboard record both decisions. Measure time to an approved plan, review wait, rework, and time to a healthy release.
 
-Take one small feature through a disposable GitHub repo. Start in Claude Code, agree on the acceptance criteria, and approve the plan. Run two independent tasks in parallel and queue a third behind their verified merges. Fail a required check, show the blocked decision, then repair it and review again. End with a dashboard trace that ties requirements to tests, reviewers, the merged commit, and the deployed artifact.
+## Run the preview
 
-Claude Code is the first worker runtime. Claude Code and Codex can both serve as entry points. The Factory can reuse 100xPrism's skills, hooks, workflows, and pair-loop, with a project policy that specifies which steps are required.
-
-## Try the current preview
-
-Use Python 3.10+ and Git on macOS or Linux. Real Claude worker sessions need a configured Claude Code CLI. PR workflows also need GitHub CLI authentication.
-
-Create an epic and replace the example task in its `factory.json`.
+Requires Python 3.10+, Git, and Claude Code on macOS or Linux. PR workflows also use an authenticated GitHub CLI.
 
 ```bash
 ./bin/100xprism-factory init /tmp/my-epic --repo /absolute/path/to/demo-repo
 ```
 
-Validate the task graph and run an independent plan review.
+Replace the example task in `/tmp/my-epic/factory.json`, then validate and review the plan.
 
 ```bash
 ./bin/100xprism-factory check /tmp/my-epic
 ./bin/100xprism-factory review-plan /tmp/my-epic
 ```
 
-Review the result before calling `run`. The default policy waits for a human to merge each PR. Open the dashboard in a second terminal.
+Approve the plan, then run these in separate terminals. The default merge policy requires a human to merge PRs.
 
 ```bash
 ./bin/100xprism-factory dashboard
 ./bin/100xprism-factory run /tmp/my-epic
 ```
 
-Use `./bin/100xprism-factory dashboard --demo` for the offline release examples. Use the [architecture] to see the proposed repo setup, state manager, and release policy. The [epic plan] describes the milestones that extend the current preview.
-
-[architecture]: docs/ARCHITECTURE.md
-[epic plan]: docs/EPIC-PLAN.md
+Use `dashboard --demo` for the offline rollout traces. See the [architecture](docs/ARCHITECTURE.md) for state, handoffs, and release gates and the [epic plan](docs/EPIC-PLAN.md) for implementation milestones.
