@@ -1,0 +1,533 @@
+"""Run sandboxed Claude workers and reviewers and accept durable handoffs.
+
+Lifecycle of one invocation:
+
+1. ``start_attempt`` reserves a new attempt with a lease and a worktree
+   (new, or the task's existing one for a retry).
+2. ``launch`` gives the invocation its own inbox, writes the brief, proves the
+   sandbox policy with a self-test, and starts the session in its own process
+   group (headless or a Factory-owned iTerm2 window).
+3. ``accept_handoff`` validates the handoff against the assigned path,
+   worktree, invocation, attempt, and live lease; commits the handoff, state
+   transition, and event in one transaction; *then* notifies the supervisor;
+   *then* exits the session and closes its terminal, recording cleanup as
+   pending until exit is confirmed.
+
+``reconcile`` repeats whatever a crash interrupted.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import prism_factory
+
+from . import handoff as handoff_mod
+from . import paths, sessions, worktrees
+from .errors import Conflict, InvalidInput, NotFound
+from .plan import load_revision
+from .redact import redact, redact_text
+from .sandbox import Sandbox, build_policy, default_sandbox, session_env
+from .store import Store, utcnow
+
+WORKER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
+REVIEWER_TOOLS = "Read,Glob,Grep,Bash"
+
+
+def _parse_ts(value: str) -> _dt.datetime:
+    return _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _iso(moment: _dt.datetime) -> str:
+    return moment.astimezone(_dt.timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+@dataclass
+class LaunchSpec:
+    role: str
+    task_id: str
+    attempt_id: int
+    invocation_id: str
+    plan_revision: int
+    base_sha: str
+    worktree: Path
+    worktree_name: str
+    inbox: Path
+    brief_path: Path
+    model: str | None = None
+    extra: dict = field(default_factory=dict)
+
+
+def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[str]:
+    """Headless Claude Code invocation for a worker or reviewer."""
+    binary = claude_bin or os.environ.get("FACTORY_CLAUDE_BIN", "claude")
+    tools = WORKER_TOOLS if spec.role == "worker" else REVIEWER_TOOLS
+    argv = [binary, "-p", f"Read {spec.brief_path} and follow it exactly.", "--output-format", "json",
+            "--permission-mode", "acceptEdits", "--allowedTools", tools,
+            "--disallowedTools", "WebFetch,WebSearch", "--add-dir", str(spec.inbox)]
+    if spec.model:
+        argv += ["--model", spec.model]
+    return argv
+
+
+class Runner:
+    def __init__(self, store: Store, *, repo: str, root: Path, lock, sandbox: Sandbox | None = None,
+                 launcher=None, command: Callable[[LaunchSpec], list[str]] | None = None,
+                 lease_seconds: int = 3600, session_timeout: int = 3600, grace: float = 10.0,
+                 notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None):
+        self.store = store
+        self.repo = repo
+        self.root = Path(root)
+        self.lock = lock
+        self.sandbox = sandbox
+        self.launcher = launcher or sessions.HeadlessLauncher()
+        self.command = command or claude_command
+        self.lease_seconds = lease_seconds
+        self.session_timeout = session_timeout
+        self.grace = grace
+        self.notifier = notifier or (lambda event: None)
+        self.clock = clock or utcnow
+        row = store.conn.execute("SELECT id FROM repos WHERE canonical = ?", (repo,)).fetchone()
+        if row is None:
+            raise NotFound("not_found", f"{repo} has no Factory records.")
+        self.repo_id = int(row["id"])
+
+    # ----------------------------------------------------------- helpers
+
+    def _now(self) -> _dt.datetime:
+        return _parse_ts(self.clock())
+
+    def _task(self, task_id: str):
+        row = self.store.conn.execute(
+            "SELECT t.*, e.epic_id, e.status AS epic_status, e.approved_revision, e.policy_digest"
+            " FROM tasks t JOIN epics e ON e.id = t.epic_pk WHERE t.repo_id = ? AND t.task_id = ?",
+            (self.repo_id, task_id)).fetchone()
+        if row is None:
+            raise NotFound("not_found", f"{task_id} does not exist in {self.repo}.", item_id=task_id)
+        return row
+
+    def _attempt(self, attempt_id: int):
+        row = self.store.conn.execute("SELECT a.*, t.task_id FROM attempts a JOIN tasks t ON t.id = a.task_pk"
+                                      " WHERE a.id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            raise NotFound("not_found", f"Attempt {attempt_id} does not exist.")
+        return row
+
+    def _invocation(self, invocation_id: str):
+        row = self.store.conn.execute(
+            "SELECT i.*, w.name AS worktree_name, w.path AS worktree_path FROM invocations i"
+            " LEFT JOIN worktrees w ON w.id = i.worktree_id WHERE i.id = ?", (invocation_id,)).fetchone()
+        if row is None:
+            raise NotFound("not_found", f"Invocation {invocation_id} does not exist.")
+        return row
+
+    def _lease_live(self, attempt) -> bool:
+        return attempt["status"] == "active" and _parse_ts(attempt["lease_expires_at"]) > self._now()
+
+    def _event(self, conn, type_: str, entity_type: str, entity_id: str, payload: dict) -> dict:
+        seq = Store.append_event(conn, type_, repo_id=self.repo_id, entity_type=entity_type, entity_id=entity_id,
+                                 payload=payload)
+        return {"seq": seq, "type": type_, "entity_type": entity_type, "entity_id": entity_id, "payload": payload}
+
+    def _base_sha(self, target: str) -> str:
+        for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
+            proc = worktrees.git(self.root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+            if proc.returncode == 0:
+                return proc.stdout.strip()
+        raise Conflict("target_missing", f"Cannot resolve target branch {target!r} in {self.root}.")
+
+    # ----------------------------------------------------------- attempts
+
+    def start_attempt(self, task_id: str, *, reuse_worktree: bool = False, base_sha: str | None = None,
+                      allow_states: tuple[str, ...] = ("queued",)) -> dict:
+        self.lock.require()
+        task = self._task(task_id)
+        if task["epic_status"] != "approved":
+            raise Conflict("plan_not_approved", f"{task['epic_id']} is not approved; {task_id} cannot run.")
+        if task["state"] not in allow_states:
+            raise Conflict("task_not_ready", f"{task_id} is {task['state']}; it must be {'/'.join(allow_states)}.",
+                           state=task["state"])
+        doc = load_revision(self.store, self.repo, task["epic_id"], int(task["approved_revision"]))
+        spec = next((t for t in doc["tasks"] if t["id"] == task_id), None)
+        if spec is None:
+            raise Conflict("task_not_in_plan", f"{task_id} is not in the approved revision.")
+        if spec["depends_on"]:
+            unmet = [r["task_id"] for r in self.store.conn.execute(
+                "SELECT task_id, state FROM tasks WHERE repo_id = ? AND task_id IN (%s)"  # nosec B608
+                % ",".join("?" * len(spec["depends_on"])), (self.repo_id, *spec["depends_on"])) if r["state"] != "verified"]
+            if unmet:
+                raise Conflict("prerequisites_unmet", f"{task_id} waits for {', '.join(unmet)} to be verified.",
+                               unmet=unmet)
+        wt = None
+        if reuse_worktree:
+            wt = self.store.conn.execute(
+                "SELECT * FROM worktrees WHERE task_pk = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
+                (task["id"],)).fetchone()
+            if wt is None:
+                raise Conflict("no_worktree_to_reuse", f"{task_id} has no active worktree to reuse.")
+            wt = dict(wt)
+            base = wt["base_sha"]
+        else:
+            base = base_sha or self._base_sha(doc["target_branch"])
+            wt = worktrees.create_worktree(self.store, repo=self.repo, repo_id=self.repo_id, task_pk=task["id"],
+                                           task_id=task_id, main_root=self.root, base_sha=base)
+        lease = secrets.token_hex(16)
+        expires = _iso(self._now() + _dt.timedelta(seconds=self.lease_seconds))
+        with self.store.transaction() as conn:
+            if conn.execute("SELECT 1 FROM attempts WHERE task_pk = ? AND status = 'active'", (task["id"],)).fetchone():
+                raise Conflict("attempt_active", f"{task_id} already has an active attempt.")
+            number = int(conn.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE task_pk = ?",
+                                      (task["id"],)).fetchone()[0])
+            cur = conn.execute(
+                "INSERT INTO attempts (task_pk, number, worktree_id, lease_token, lease_expires_at, status, base_sha,"
+                " head_sha, plan_revision, policy_digest, next_action, created_at) VALUES (?, ?, ?, ?, ?, 'active', ?,"
+                " ?, ?, ?, 'launch_worker', ?)",
+                (task["id"], number, wt["id"], lease, expires, base, wt.get("head_sha") or base,
+                 int(task["approved_revision"]), task["policy_digest"], self.clock()))
+            attempt_id = int(cur.lastrowid)
+            conn.execute("UPDATE worktrees SET reserved_for = NULL WHERE id = ?", (wt["id"],))
+            self._event(conn, "attempt.started", "task", task_id,
+                        {"attempt": number, "attempt_id": attempt_id, "worktree_id": wt["id"], "base_sha": base,
+                         "reused_worktree": reuse_worktree})
+        return dict(self._attempt(attempt_id))
+
+    def renew_lease(self, attempt_id: int, token: str) -> str:
+        attempt = self._attempt(attempt_id)
+        if attempt["lease_token"] != token or not self._lease_live(attempt):
+            raise Conflict("stale_lease", f"Attempt {attempt_id} no longer holds a live lease.")
+        expires = _iso(self._now() + _dt.timedelta(seconds=self.lease_seconds))
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE attempts SET lease_expires_at = ? WHERE id = ? AND lease_token = ?",
+                         (expires, attempt_id, token))
+        return expires
+
+    # ----------------------------------------------------------- launch
+
+    def _brief(self, role: str, task, attempt, wt, inv_id: str, inbox: Path, review_sha: str | None) -> tuple[str, dict]:
+        doc = load_revision(self.store, self.repo, task["epic_id"], int(attempt["plan_revision"]))
+        spec = next(t for t in doc["tasks"] if t["id"] == task["task_id"])
+        reqs = [r for r in doc["requirements"] if r["id"] in spec["requirement_ids"]]
+        checks = {c["id"]: c for c in doc["checks"]}
+        lines = [f"# Factory {role} brief · {task['task_id']} · attempt {attempt['number']}", "",
+                 f"- Epic: {task['epic_id']} (approved plan revision {attempt['plan_revision']})",
+                 f"- Task: {spec['title']}", f"- Worktree: `{wt['path']}` (branch `{wt['branch']}`)",
+                 f"- Base SHA: `{attempt['base_sha']}`", f"- Invocation: `{inv_id}` · Attempt ID: {attempt['id']}", "",
+                 "## Requirements"]
+        for req in reqs:
+            lines.append(f"- **{req['id']}** {req['text']}")
+            for cid in req["acceptance_check_ids"]:
+                lines.append(f"  - check `{cid}` ({checks[cid]['kind']}): {checks[cid]['description']}")
+        handoff_cmd = f"python3 -m prism_factory.handoff publish <<'FACTORY_HANDOFF'\n{{...}}\nFACTORY_HANDOFF"
+        if role == "worker":
+            lines += ["", "## Your job",
+                      "Implement the task in the worktree only. Run the relevant tests. Commit your work on the "
+                      "worktree branch (do not push; Factory publishes branches).",
+                      "Do not write outside the worktree and your inbox; the sandbox blocks it.", "",
+                      "## Hand off",
+                      f"When done, publish exactly one handoff JSON (create-only) to your inbox `{inbox}`:", "",
+                      "```bash", handoff_cmd, "```", "",
+                      "Fields: `invocation_id`, `attempt_id`, `worktree` "
+                      f"(`{wt['name']}`), `result` (success|failed|blocked), `sha` (HEAD after your commit), "
+                      "`summary`, `checks` ([{id, result}]), `blockers` ([]), `next_action`, and `usage` if known. "
+                      "Then stop."]
+        else:
+            diff = worktrees.git(Path(wt["path"]), "diff", f"{attempt['base_sha']}..{review_sha}").stdout
+            lines += ["", f"## Review the exact diff `{attempt['base_sha'][:12]}..{review_sha[:12]}`",
+                      "You are an independent reviewer. The worktree is read-only to you.", "",
+                      "```diff", redact_text(diff)[:200_000], "```", "",
+                      "## Hand off",
+                      f"Publish one handoff JSON to `{inbox}` with `result` approve|changes_requested, "
+                      f"`sha` `{review_sha}`, `findings` ([{{severity, file, message}}]), `summary`, and "
+                      f"`next_action`. Use the same command:", "", "```bash", handoff_cmd, "```"]
+        context = {"role": role, "task_id": task["task_id"], "epic_id": task["epic_id"],
+                   "plan_revision": attempt["plan_revision"], "requirements": [r["id"] for r in reqs],
+                   "checks": sorted({c for r in reqs for c in r["acceptance_check_ids"]}),
+                   "tools": WORKER_TOOLS if role == "worker" else REVIEWER_TOOLS,
+                   "base_sha": attempt["base_sha"], "review_sha": review_sha,
+                   "factory_version": prism_factory.__version__, "brief_chars": sum(len(l) for l in lines)}
+        return "\n".join(lines) + "\n", context
+
+    def launch(self, attempt_id: int, role: str = "worker", *, model: str | None = None,
+               review_sha: str | None = None) -> dict:
+        self.lock.require()
+        if role not in ("worker", "reviewer"):
+            raise InvalidInput("invalid_role", f"Unknown role {role!r}.")
+        attempt = self._attempt(attempt_id)
+        if not self._lease_live(attempt):
+            raise Conflict("stale_lease", f"Attempt {attempt_id} has no live lease.")
+        task = self._task(attempt["task_id"])
+        wt = dict(self.store.conn.execute("SELECT * FROM worktrees WHERE id = ?", (attempt["worktree_id"],)).fetchone())
+        if role == "reviewer":
+            review_sha = review_sha or attempt["head_sha"]
+            if not review_sha or review_sha == attempt["base_sha"]:
+                raise Conflict("nothing_to_review", f"Attempt {attempt_id} has no new commit to review.")
+        running = self.store.conn.execute(
+            "SELECT id FROM invocations WHERE attempt_id = ? AND status IN ('starting', 'running')", (attempt_id,)).fetchone()
+        if running:
+            raise Conflict("session_running", f"Invocation {running['id']} is still running for this attempt.")
+        inv_id = f"INV-{secrets.token_hex(6)}"
+        inbox = worktrees.inboxes_root(self.repo) / task["task_id"] / f"attempt-{attempt['number']}" / role / inv_id
+        inbox.mkdir(parents=True, mode=0o700)
+        brief, context = self._brief(role, task, attempt, wt, inv_id, inbox, review_sha)
+        brief_path = inbox / "brief.md"
+        brief_path.write_text(brief, encoding="utf-8")
+        sandbox = self.sandbox or default_sandbox()
+        policy = build_policy(role=role, worktree=Path(wt["path"]), inbox=inbox, state_root=paths.state_root(),
+                              main_checkout=self.root, git_common_dir=worktrees.git_common_dir(Path(wt["path"])),
+                              claude_config=paths.claude_config_dir())
+        sandbox.self_test(policy)  # refuse to launch unless the policy is enforced
+        spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
+                          Path(wt["path"]), wt["name"], inbox, brief_path, model)
+        argv = sandbox.wrap(self.command(spec), policy)
+        env = session_env({
+            "FACTORY_INBOX": str(inbox), "FACTORY_INVOCATION_ID": inv_id, "FACTORY_ATTEMPT_ID": str(attempt_id),
+            "FACTORY_WORKTREE_NAME": wt["name"], "FACTORY_ROLE": role,
+            "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
+        })
+        context["sandbox"] = sandbox.name
+        context["launcher"] = getattr(self.launcher, "kind", "custom")
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO invocations (id, attempt_id, worktree_id, role, model, inbox, context, status, started_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?)",
+                (inv_id, attempt_id, wt["id"], role, model, str(inbox), json.dumps(redact(context), sort_keys=True),
+                 self.clock()))
+            conn.execute("UPDATE tasks SET state = ? WHERE id = ?",
+                         ("running" if role == "worker" else "reviewing", task["id"]))
+            conn.execute("UPDATE attempts SET next_action = ? WHERE id = ?",
+                         ("await_worker_handoff" if role == "worker" else "await_review", attempt_id))
+            self._event(conn, "session.starting", "task", task["task_id"],
+                        {"invocation_id": inv_id, "role": role, "attempt_id": attempt_id, "worktree_id": wt["id"]})
+        try:
+            handle = self.launcher.start(argv, cwd=Path(wt["path"]), env=env, log_path=inbox / "session.log")
+        except Exception as exc:
+            with self.store.transaction() as conn:
+                conn.execute("UPDATE invocations SET status = 'failed', ended_at = ?, cleanup_status = 'confirmed'"
+                             " WHERE id = ?", (self.clock(), inv_id))
+                self._event(conn, "session.failed_to_start", "task", task["task_id"],
+                            {"invocation_id": inv_id, "error": redact_text(str(exc))[:300]})
+            raise
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE invocations SET status = 'running', pid = ?, pgid = ?, proc_start = ?, terminal_id = ?"
+                         " WHERE id = ?", (handle.pid, handle.pgid, handle.proc_start, handle.terminal_id, inv_id))
+            self._event(conn, "session.started", "task", task["task_id"],
+                        {"invocation_id": inv_id, "role": role, "pid": handle.pid, "terminal": handle.terminal_id})
+        return dict(self._invocation(inv_id))
+
+    # ----------------------------------------------------------- handoff
+
+    def handoff_path(self, invocation_id: str) -> Path:
+        inv = self._invocation(invocation_id)
+        return Path(inv["inbox"]) / f"{inv['worktree_name']}{worktrees.HANDOFF_SUFFIX}"
+
+    def accept_handoff(self, invocation_id: str, *, shutdown: bool = True) -> dict:
+        inv = self._invocation(invocation_id)
+        path = Path(inv["inbox"]) / f"{inv['worktree_name']}{worktrees.HANDOFF_SUFFIX}"
+        if path.is_symlink() or not path.is_file():
+            raise Conflict("handoff_missing", f"No handoff at {path}.")
+        data = path.read_bytes()
+        digest = handoff_mod.content_hash(data)
+        prior = self.store.conn.execute("SELECT * FROM handoffs WHERE invocation_id = ?", (invocation_id,)).fetchone()
+        if prior is not None:
+            if prior["content_hash"] == digest:
+                result = {"accepted": True, "replay": True, "invocation_id": invocation_id, "result": prior["result"]}
+                if shutdown:
+                    result["cleanup"] = self.shutdown_invocation(invocation_id)
+                return result
+            with self.store.transaction() as conn:
+                self._event(conn, "handoff.conflict", "invocation", invocation_id,
+                            {"kept": prior["content_hash"], "rejected": digest})
+            raise Conflict("handoff_conflict", f"{invocation_id} already handed off different content; the first stands.")
+        doc = handoff_mod.parse(data, role=inv["role"])
+        expected = {"invocation_id": invocation_id, "attempt_id": inv["attempt_id"], "worktree": inv["worktree_name"]}
+        mismatched = [k for k, v in expected.items() if doc.get(k) != v]
+        if mismatched:
+            raise Conflict("handoff_identity_mismatch", f"Handoff fields do not match the assignment: {', '.join(mismatched)}.",
+                           fields=mismatched)
+        attempt = self._attempt(inv["attempt_id"])
+        if not self._lease_live(attempt):
+            with self.store.transaction() as conn:
+                self._event(conn, "handoff.stale", "invocation", invocation_id,
+                            {"attempt_id": attempt["id"], "attempt_status": attempt["status"]})
+            raise Conflict("stale_handoff", f"Attempt {attempt['id']} is {attempt['status']} or its lease expired; "
+                           "the result was not applied.", attempt_status=attempt["status"])
+        sha = doc.get("sha")
+        if inv["role"] == "worker" and sha:
+            head = worktrees.head_sha(Path(inv["worktree_path"]))
+            if head != sha:
+                raise Conflict("handoff_sha_mismatch", f"Handoff SHA {sha[:12]} is not the worktree HEAD {head[:12]}.")
+        if inv["role"] == "reviewer":
+            review_sha = json.loads(inv["context"]).get("review_sha")
+            if sha != review_sha:
+                raise Conflict("handoff_sha_mismatch", "The review does not cover the pinned head.")
+        now = self.clock()
+        started = _parse_ts(inv["started_at"])
+        active = max(0.0, (_parse_ts(now) - started).total_seconds())
+        task = self._task(attempt["task_id"])
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO handoffs (invocation_id, attempt_id, worktree_id, kind, path, content_hash, document, sha,"
+                " result, next_action, accepted_at) VALUES (?, ?, ?, 'handoff', ?, ?, ?, ?, ?, ?, ?)",
+                (invocation_id, attempt["id"], inv["worktree_id"], str(path), digest,
+                 json.dumps(redact(doc), sort_keys=True), sha, doc["result"], doc["next_action"], now))
+            conn.execute("UPDATE invocations SET status = 'handed_off', ended_at = ?, active_seconds = ?,"
+                         " cleanup_status = 'pending' WHERE id = ?", (now, active, invocation_id))
+            if inv["role"] == "worker":
+                state = {"success": "reviewing", "failed": "blocked", "blocked": "blocked"}[doc["result"]]
+                next_action = "launch_reviewer" if doc["result"] == "success" else "owner_decision"
+                conn.execute("UPDATE attempts SET head_sha = COALESCE(?, head_sha), next_action = ? WHERE id = ?",
+                             (sha, next_action, attempt["id"]))
+                conn.execute("UPDATE worktrees SET head_sha = COALESCE(?, head_sha) WHERE id = ?", (sha, inv["worktree_id"]))
+                conn.execute("UPDATE tasks SET state = ? WHERE id = ?", (state, task["id"]))
+                for check in doc.get("checks", []):
+                    if isinstance(check, dict) and isinstance(check.get("id"), str):
+                        conn.execute(
+                            "INSERT INTO evidence (task_pk, attempt_id, kind, check_id, result, sha, sha_kind, source,"
+                            " revision, detail, created_at) VALUES (?, ?, 'local_check', ?, ?, ?, 'head', ?, ?, '{}', ?)",
+                            (task["id"], attempt["id"], check["id"],
+                             "pass" if check.get("result") in ("pass", "passed", "success") else "fail",
+                             sha, f"worker:{invocation_id}", attempt["plan_revision"], now))
+            else:
+                verdict = "pass" if doc["result"] == "approve" else "fail"
+                conn.execute(
+                    "INSERT INTO evidence (task_pk, attempt_id, kind, check_id, result, sha, sha_kind, source, revision,"
+                    " detail, created_at) VALUES (?, ?, 'review', 'independent_review', ?, ?, 'head', ?, ?, ?, ?)",
+                    (task["id"], attempt["id"], verdict, sha, f"reviewer:{invocation_id}", attempt["plan_revision"],
+                     json.dumps(redact({"findings": doc.get("findings", [])})), now))
+                conn.execute("UPDATE attempts SET next_action = ? WHERE id = ?",
+                             ("publish_or_await_ci" if verdict == "pass" else "fix_review_findings", attempt["id"]))
+            event = self._event(conn, "handoff.accepted", "task", task["task_id"],
+                                {"invocation_id": invocation_id, "role": inv["role"], "result": doc["result"],
+                                 "sha": sha, "next_action": doc["next_action"], "attempt_id": attempt["id"]})
+        self.notifier(event)  # supervisor learns from the committed event
+        result = {"accepted": True, "replay": False, "invocation_id": invocation_id, "result": doc["result"],
+                  "sha": sha, "event_seq": event["seq"], "document": doc}
+        if shutdown:
+            result["cleanup"] = self.shutdown_invocation(invocation_id)
+        return result
+
+    def read_checkpoint(self, invocation_id: str) -> dict | None:
+        """Accept the session's latest checkpoint snapshot and renew its lease."""
+        inv = self._invocation(invocation_id)
+        path = Path(inv["inbox"]) / f"{inv['worktree_name']}{worktrees.CHECKPOINT_SUFFIX}"
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return None
+        if doc.get("invocation_id") != invocation_id:
+            raise Conflict("handoff_identity_mismatch", "Checkpoint belongs to another invocation.")
+        attempt = self._attempt(inv["attempt_id"])
+        if not self._lease_live(attempt):
+            return None
+        self.renew_lease(attempt["id"], attempt["lease_token"])
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE attempts SET next_action = COALESCE(?, next_action) WHERE id = ?",
+                         (doc.get("next_action"), attempt["id"]))
+            self._event(conn, "attempt.checkpoint", "task", attempt["task_id"],
+                        redact({"invocation_id": invocation_id, "step": doc.get("step"), "sha": doc.get("sha"),
+                                "seq": doc.get("seq")}))
+        return doc
+
+    # ----------------------------------------------------------- shutdown
+
+    def _handle(self, inv) -> sessions.SessionHandle | None:
+        if not inv["pid"]:
+            return None
+        return sessions.SessionHandle(int(inv["pid"]), int(inv["pgid"] or inv["pid"]), inv["proc_start"],
+                                      inv["terminal_id"])
+
+    def shutdown_invocation(self, invocation_id: str) -> dict:
+        inv = self._invocation(invocation_id)
+        if inv["cleanup_status"] == "confirmed":
+            return {"confirmed": True, "steps": ["already_confirmed"]}
+        handle = self._handle(inv)
+        outcome = {"confirmed": True, "steps": ["never_started"]} if handle is None else \
+            sessions.shutdown(handle, launcher=self.launcher, grace=self.grace)
+        with self.store.transaction() as conn:
+            if outcome["confirmed"]:
+                exit_code = None
+                if handle is not None and hasattr(self.launcher, "_procs") and handle.pid in self.launcher._procs:
+                    exit_code = self.launcher._procs.pop(handle.pid).poll()
+                conn.execute(
+                    "UPDATE invocations SET cleanup_status = 'confirmed', exit_code = COALESCE(?, exit_code),"
+                    " status = CASE WHEN status IN ('starting', 'running') THEN 'exited' ELSE status END,"
+                    " ended_at = COALESCE(ended_at, ?) WHERE id = ?", (exit_code, self.clock(), invocation_id))
+                self._event(conn, "session.exited", "invocation", invocation_id, {"steps": outcome["steps"]})
+            else:
+                conn.execute("UPDATE invocations SET cleanup_status = 'pending' WHERE id = ?", (invocation_id,))
+                self._event(conn, "session.cleanup_pending", "invocation", invocation_id, {"steps": outcome["steps"]})
+        return outcome
+
+    # ----------------------------------------------------------- timeouts and recovery
+
+    def end_attempt(self, attempt_id: int, *, status: str, outcome: str, task_state: str | None = None) -> None:
+        attempt = self._attempt(attempt_id)
+        for inv in self.store.conn.execute(
+                "SELECT id FROM invocations WHERE attempt_id = ? AND (status IN ('starting', 'running')"
+                " OR cleanup_status = 'pending')", (attempt_id,)).fetchall():
+            self.shutdown_invocation(inv["id"])
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE attempts SET status = ?, outcome = ?, ended_at = ? WHERE id = ? AND status = 'active'",
+                         (status, outcome, self.clock(), attempt_id))
+            if task_state:
+                conn.execute("UPDATE tasks SET state = ? WHERE id = ?", (task_state, attempt["task_pk"]))
+            self._event(conn, f"attempt.{status}", "task", attempt["task_id"],
+                        {"attempt_id": attempt_id, "outcome": outcome, "task_state": task_state})
+
+    def enforce_timeouts(self) -> list[str]:
+        cutoff = _iso(self._now() - _dt.timedelta(seconds=self.session_timeout))
+        timed_out = []
+        for inv in self.store.conn.execute(
+                "SELECT id, attempt_id FROM invocations WHERE status IN ('starting', 'running') AND started_at < ?",
+                (cutoff,)).fetchall():
+            self.shutdown_invocation(inv["id"])
+            with self.store.transaction() as conn:
+                conn.execute("UPDATE invocations SET status = 'timed_out' WHERE id = ?", (inv["id"],))
+            self.end_attempt(inv["attempt_id"], status="failed", outcome="session_timeout", task_state="queued")
+            timed_out.append(inv["id"])
+        return timed_out
+
+    def expire_leases(self) -> list[int]:
+        expired = []
+        now = self.clock()
+        for row in self.store.conn.execute(
+                "SELECT a.id, t.state FROM attempts a JOIN tasks t ON t.id = a.task_pk"
+                " WHERE a.status = 'active' AND a.lease_expires_at <= ?", (now,)).fetchall():
+            state = "queued" if row["state"] in ("running", "reviewing") else None
+            self.end_attempt(int(row["id"]), status="expired", outcome="lease_expired", task_state=state)
+            expired.append(int(row["id"]))
+        return expired
+
+    def reconcile(self) -> dict:
+        """Restart recovery: accept saved handoffs, settle sessions, expire leases, finish cleanup."""
+        report = {"accepted": [], "exited": [], "still_running": [], "expired": [], "cleanup": []}
+        for inv in self.store.conn.execute(
+                "SELECT id FROM invocations WHERE status IN ('starting', 'running') OR cleanup_status = 'pending'"
+                " ORDER BY started_at").fetchall():
+            inv = self._invocation(inv["id"])
+            accepted = self.store.conn.execute("SELECT 1 FROM handoffs WHERE invocation_id = ?", (inv["id"],)).fetchone()
+            if not accepted and (Path(inv["inbox"]) / f"{inv['worktree_name']}{worktrees.HANDOFF_SUFFIX}").is_file():
+                try:
+                    self.accept_handoff(inv["id"])
+                    report["accepted"].append(inv["id"])
+                    continue
+                except Conflict:
+                    pass
+            handle = self._handle(inv)
+            alive = handle is not None and sessions.is_owned_alive(handle)
+            if inv["cleanup_status"] == "pending" or not alive:
+                self.shutdown_invocation(inv["id"])
+                report["exited"].append(inv["id"])
+            else:
+                report["still_running"].append(inv["id"])
+        report["expired"] = self.expire_leases()
+        report["cleanup"] = worktrees.reconcile_cleanup(self.store, main_root=self.root)
+        return report
