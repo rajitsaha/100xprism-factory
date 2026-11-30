@@ -375,6 +375,8 @@ def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
     for state in states.values():
         counts[state] = counts.get(state, 0) + 1
     parts = [f"tick {number}", ", ".join(f"{n} {state}" for state, n in sorted(counts.items())) or "no tasks"]
+    if summary.get("held"):
+        parts.append(f"launches held: {summary['held']} (fix the Claude login; the run resumes by itself)")
     reconcile = summary.get("reconcile") or {}
     for key, label in (("accepted", "handoff accepted"), ("exited", "session exited")):
         if reconcile.get(key):

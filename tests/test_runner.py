@@ -296,10 +296,11 @@ class SandboxEnforcementTests(RunnerTestCase):
         self.assertIsNone(self.store.conn.execute("SELECT 1 FROM invocations").fetchone())
         # The login was carried before the self-test ran; the refusal removed it.
         self.assertEqual(list(paths.state_root().rglob(".credentials.json")), [])
-        # A session-wide refusal requeues the task instead of blocking it.
+        # A broken sandbox does not fix itself: the task is blocked with that reason.
         self.assertEqual(self.store.conn.execute("SELECT status, outcome FROM attempts").fetchone()[:],
-                         ("failed", "launch_refused"))
-        self.assertEqual(self.task_state(), "queued")
+                         ("failed", "failed_to_start"))
+        task = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((task["state"], task["blocked_reason"]), ("blocked", "sandbox_self_test_failed"))
 
 
 class HandoffLifecycleTests(RunnerTestCase):
@@ -598,7 +599,7 @@ class HandoffLifecycleTests(RunnerTestCase):
         runner = self.make_runner()
         with mock.patch.object(Runner, "_launch_session", autospec=True) as launch_session:
             def install_then_fail(self_, task, attempt_, wt, role, inv_id, inbox, brief_path, context, claude_home,
-                                  model, review_sha, setup):
+                                  model, review_sha, setup, login):
                 from prism_factory import credentials
 
                 credentials.install(claude_home, {"claudeAiOauth": {"accessToken": "a"}})
@@ -668,6 +669,38 @@ class HandoffLifecycleTests(RunnerTestCase):
         self.assertEqual(self.runner._attempt(attempt["id"])["status"], "active")
         self.assertEqual(self.task_state(), "blocked")
         self.assertNotIn("blocked", runner.reconcile(), "an already blocked task is not blocked again")
+
+    def test_a_failing_view_never_fails_a_recorded_session(self):
+        self.mode = "hang"
+
+        class BrokenView(sessions.HeadlessLauncher):
+            def attach_view(self, handle, *, env, log_path):
+                import sqlite3
+
+                raise sqlite3.OperationalError("database is locked")
+
+        runner = self.make_runner(launcher=BrokenView())
+        attempt = runner.start_attempt("TASK-1")
+        with mock.patch("sys.stderr"):
+            inv = runner.launch(attempt["id"], "worker")
+        self.assertEqual((inv["status"], inv["terminal_id"]), ("running", None))
+        handle = runner._handle(inv)
+        self.assertTrue(sessions.is_owned_alive(handle))
+        self.assertTrue((Path(inv["inbox"]) / "claude-config" / ".credentials.json").exists(),
+                        "the running session keeps its login")
+        self.assertEqual(self.task_state(), "running")
+        runner.shutdown_invocation(inv["id"])
+        self.assertFalse(sessions.is_owned_alive(handle))
+
+    def test_block_task_refreshes_the_reason_of_a_blocked_task(self):
+        self.assertTrue(self.runner.block_task("TASK-1", "first", decision="d1"))
+        self.assertFalse(self.runner.block_task("TASK-1", "session_failed_to_start", decision="d2"))
+        task = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((task["state"], task["blocked_reason"], task["blocked_decision"]),
+                         ("blocked", "session_failed_to_start", "d2"))
+        self.store.conn.execute("UPDATE tasks SET state = 'cancelled' WHERE task_id = 'TASK-1'")
+        self.assertFalse(self.runner.block_task("TASK-1", "x", decision="y"))
+        self.assertEqual(self.task_state(), "cancelled")
 
     def test_attached_view_is_recorded_as_the_terminal(self):
         self.mode = "hang"
@@ -1081,6 +1114,7 @@ class UnitTests(IsolatedTestCase):
         handle.terminal_id = launcher.attach_view(handle, env=env, log_path=log)
         self.assertEqual(handle.terminal_id, str(pidfile))
         self.assertIn("--proc-start", calls[0])
+        self.assertTrue("TZ=" in calls[0] or "-u TZ" in calls[0], "start times compare in the controller's time zone")
         self.assertIn("create window with default profile command", calls[0])
         self.assertIn("prism_factory.sessionview", calls[0])
         self.assertIn('set name to "task-1 worker INV-1"', calls[0])

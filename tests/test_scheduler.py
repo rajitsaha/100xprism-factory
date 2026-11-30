@@ -162,18 +162,43 @@ class LaunchFailureTests(SchedulerTestCase):
         # The next tick neither crashes nor relaunches a blocked task.
         self.assertEqual(self.sched.tick()["launched"], [])
 
-    def test_a_session_wide_refusal_requeues_and_holds_launches_until_fixed(self):
+    def test_a_refused_login_holds_launches_without_side_effects_until_fixed(self):
         from prism_factory import credentials
 
         refusal = Conflict("claude_login_expiring", "The Claude login expires soon; run `claude` and `/login`.")
         with mock.patch.object(credentials, "session_login", side_effect=refusal):
             out = self.sched.tick()
-        self.assertEqual(out["launched"], [])
-        self.assertEqual(out["skipped"], {self.A: "claude_login_expiring"}, "the tick stops after the refusal")
+        self.assertEqual((out["held"], out["launched"], out["skipped"]), ("claude_login_expiring", [], {}))
         self.assertEqual((self.gates.task(self.A)["state"], self.gates.task(self.B)["state"]), ("queued", "queued"))
-        self.assertEqual([r[0] for r in self.store.conn.execute("SELECT outcome FROM attempts")], ["launch_refused"])
+        self.assertIsNone(self.store.conn.execute("SELECT 1 FROM attempts").fetchone(), "no attempt rows pile up")
         self.mode = "hang"
         self.assertEqual(self.sched.tick()["launched"], [self.A, self.B], "the run resumes once the login is fixed")
+        for task_id in (self.A, self.B):
+            self.gates.cancel(task_id, reason="test cleanup")
+
+    def test_a_held_tick_keeps_review_leases_and_fix_budgets(self):
+        from prism_factory import credentials
+
+        self.mode = "hang"
+        self.sched.tick()
+        attempt = self.gates.current_attempt(self.gates.task(self.A))
+        self.store.conn.execute("UPDATE tasks SET state = 'reviewing' WHERE task_id = ?", (self.A,))
+        self.store.conn.execute("UPDATE attempts SET lease_expires_at = '2000-01-01T00:00:00.000000Z' WHERE id = ?",
+                                (self.gates.current_attempt(self.gates.task(self.B))["id"],))
+        before = attempt["lease_expires_at"]
+        refusal = Conflict("claude_login_missing", "No Claude login.")
+        time.sleep(0.01)
+        with mock.patch.object(credentials, "session_login", side_effect=refusal):
+            self.sched._launch_hold()
+            self.assertGreater(self.gates.current_attempt(self.gates.task(self.A))["lease_expires_at"], before)
+            task = self.gates.task(self.A)
+            with self.assertRaises(Conflict):
+                self.gates.schedule_fix(task, reason="ci_failed", notes="CI NOTES")
+        self.assertEqual(self.gates.task(self.A)["fix_attempts"], 0, "a refused fix spends no budget")
+        self.assertEqual(self.gates.current_attempt(self.gates.task(self.A))["status"], "active")
+        with mock.patch.object(self.runner, "preflight", side_effect=Conflict("boom", "unexpected")):
+            with self.assertRaises(Conflict):
+                self.sched._launch_hold()
         for task_id in (self.A, self.B):
             self.gates.cancel(task_id, reason="test cleanup")
 
@@ -191,6 +216,7 @@ class TickReportTests(SchedulerTestCase):
         summary = {"states": {"TASK-1": "running", "TASK-2": "queued", "TASK-3": "blocked"},
                    "launched": ["TASK-1"], "reconcile": {"accepted": ["INV-1"], "exited": ["INV-2"]},
                    "skipped": {"TASK-2": "no_worker_slot", "TASK-3": "session_failed_to_start"}}
+        self.assertIn("launches held: claude_login_expiring", tick_line(2, {"held": "claude_login_expiring"}, {}))
         line = tick_line(4, summary, {"TASK-1": "queued", "TASK-3": "blocked"})
         self.assertEqual(line, "factory: tick 4 · 1 blocked, 1 queued, 1 running · handoff accepted INV-1 · "
                                "session exited INV-2 · launched TASK-1 · TASK-1 queued→running · "

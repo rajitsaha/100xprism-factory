@@ -40,10 +40,10 @@ from .store import Store, utcnow
 
 WORKER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
 REVIEWER_TOOLS = "Read,Glob,Grep,Bash"
-# Session-wide refusals raised before any session starts. No task can launch until the
-# operator fixes the cause, so the attempt is requeued (not blocked) and the run holds launches.
-ENVIRONMENT_REFUSALS = frozenset({"sandbox_self_test_failed", "claude_login_expiring", "claude_login_missing",
-                                  "claude_login_unreadable"})
+# Session-wide refusals: the operator's Claude login is missing or about to expire. Every
+# launch path checks this first (Runner.preflight), before it changes anything, so a refusal
+# leaves attempts, fix budgets, and notes untouched and the next tick simply tries again.
+ENVIRONMENT_REFUSALS = frozenset({"claude_login_expiring", "claude_login_missing", "claude_login_unreadable"})
 
 
 def _parse_ts(value: str) -> _dt.datetime:
@@ -234,6 +234,7 @@ class Runner:
         if task["state"] not in allow_states:
             raise Conflict("task_not_ready", f"{task_id} is {task['state']}; it must be {'/'.join(allow_states)}.",
                            state=task["state"])
+        self.preflight()  # no attempt is reserved while the login is refused
         doc = load_revision(self.store, self.repo, task["epic_id"], int(task["approved_revision"]))
         spec = next((t for t in doc["tasks"] if t["id"] == task_id), None)
         if spec is None:
@@ -302,6 +303,14 @@ class Runner:
             conn.execute("UPDATE attempts SET lease_expires_at = ? WHERE id = ? AND lease_token = ?",
                          (expires, attempt_id, token))
         return expires
+
+    def preflight(self) -> dict | None:
+        """The login a session would carry, or a Conflict in ENVIRONMENT_REFUSALS. No side effects."""
+        if not self.carry_login:
+            return None
+        from . import credentials
+
+        return credentials.session_login(min_valid_seconds=self.session_timeout + 300)
 
     # ----------------------------------------------------------- launch
 
@@ -379,6 +388,7 @@ class Runner:
             "SELECT id FROM invocations WHERE attempt_id = ? AND status IN ('starting', 'running')", (attempt_id,)).fetchone()
         if running:
             raise Conflict("session_running", f"Invocation {running['id']} is still running for this attempt.")
+        login = self.preflight()  # a refused login changes nothing; the caller retries on a later tick
         inv_id = f"INV-{secrets.token_hex(6)}"
         inbox = worktrees.inboxes_root(self.repo) / task["task_id"] / f"attempt-{attempt['number']}" / role / inv_id
         inbox.mkdir(parents=True, mode=0o700)
@@ -390,29 +400,44 @@ class Runner:
         claude_home.mkdir(mode=0o700)
         setup: dict = {"tmpdir": None, "inserted": False, "handle": None}
         try:
-            return self._launch_session(task, attempt, wt, role, inv_id, inbox, brief_path, context, claude_home,
-                                        model, review_sha, setup)
+            handle, env, log_path = self._launch_session(task, attempt, wt, role, inv_id, inbox, brief_path, context,
+                                                         claude_home, model, review_sha, setup, login)
         except Exception as exc:
             self._clean_failed_launch(role, inbox, claude_home, setup)
-            if isinstance(exc, Conflict) and exc.code in ENVIRONMENT_REFUSALS:
-                # Nothing started. Requeue the worker so the task starts once the operator fixes the cause.
-                if role == "worker":
-                    self.end_attempt(int(attempt["id"]), status="failed", outcome="launch_refused",
-                                     task_state="queued")
-                raise
             error = redact_text(getattr(exc, "message", None) or str(exc) or type(exc).__name__)[:300]
             message = f"The {role} session for {task['task_id']} did not start: {error}"
+            reason = exc.code if isinstance(exc, Conflict) else "session_failed_to_start"
             with self.store.transaction() as conn:
                 if setup["inserted"]:
                     conn.execute("UPDATE invocations SET status = 'failed', ended_at = ?, cleanup_status = 'confirmed'"
                                  " WHERE id = ?", (self.clock(), inv_id))
                 self._event(conn, "session.failed_to_start", "task", task["task_id"],
-                            {"invocation_id": inv_id if setup["inserted"] else None, "role": role, "error": error})
+                            {"invocation_id": inv_id if setup["inserted"] else None, "role": role, "error": error,
+                             "reason": reason})
             if role == "worker":
                 self.end_attempt(int(attempt["id"]), status="failed", outcome="failed_to_start")
-            self.block_task(task["task_id"], "session_failed_to_start",
-                            decision=f"{message} Fix the cause, then retry or cancel the task.")
+            self.block_task(task["task_id"], reason, decision=f"{message} Fix the cause, then retry or cancel the task.")
+            if isinstance(exc, Conflict):
+                raise
             raise Conflict("session_failed_to_start", message, invocation_id=inv_id) from exc
+        # The session is recorded and owned by reconcile/shutdown from here on. Opening its
+        # window is best effort and can never mark it failed or remove what it is using.
+        self._attach_view(inv_id, handle, env, log_path)
+        return dict(self._invocation(inv_id))
+
+    def _attach_view(self, inv_id: str, handle, env: dict, log_path: Path) -> None:
+        attach_view = getattr(self.launcher, "attach_view", None)
+        if attach_view is None:
+            return
+        try:
+            terminal = attach_view(handle, env=env, log_path=log_path)
+            if terminal:
+                with self.store.transaction() as conn:
+                    conn.execute("UPDATE invocations SET terminal_id = ? WHERE id = ?", (terminal, inv_id))
+        except Exception as exc:  # noqa: BLE001 - a view must never fail a recorded session
+            import sys
+
+            print(f"factory: could not attach a view to {inv_id}: {redact_text(str(exc))[:200]}", file=sys.stderr)
 
     def _clean_failed_launch(self, role: str, inbox: Path, claude_home: Path, setup: dict) -> None:
         """Undo a launch that failed: stop a session that did start, then remove the carried login and temp dirs."""
@@ -427,12 +452,22 @@ class Runner:
             shutil.rmtree(inbox / "review", ignore_errors=True)  # a plain clone, not a registered worktree
 
     def block_task(self, task_id: str, reason: str, *, decision: str, action: str = "retry_or_cancel") -> bool:
-        """Block a task for its owner unless it already is blocked or finished. Returns whether it changed."""
+        """Block a task for its owner. Returns whether it newly became blocked.
+
+        A task that is already blocked keeps its state but shows the newest reason (for example a
+        `task retry` whose launch failed). Cancelled and verified tasks are left alone.
+        """
         task = self._task(task_id)
-        if task["state"] in ("blocked", "cancelled", "verified"):
+        if task["state"] in ("cancelled", "verified"):
             return False
         doc = load_revision(self.store, self.repo, task["epic_id"], int(task["approved_revision"]))
         with self.store.transaction() as conn:
+            if task["state"] == "blocked":
+                conn.execute("UPDATE tasks SET blocked_reason = ?, blocked_decision = ?, blocked_action = ?"
+                             " WHERE id = ?", (reason, decision, action, task["id"]))
+                self._event(conn, "task.blocked_reason", "task", task_id,
+                            {"blocked_reason": reason, "blocked_decision": decision, "blocked_action": action})
+                return False
             conn.execute("UPDATE tasks SET state = 'blocked', state_changed_at = ?, blocked_reason = ?,"
                          " blocked_decision = ?, blocked_action = ?, blocked_owner = ? WHERE id = ?",
                          (self.clock(), reason, decision, action, doc.get("owner"), task["id"]))
@@ -442,17 +477,15 @@ class Runner:
         return True
 
     def _launch_session(self, task, attempt, wt, role: str, inv_id: str, inbox: Path, brief_path: Path, context: dict,
-                        claude_home: Path, model: str | None, review_sha: str | None, setup: dict) -> dict:
+                        claude_home: Path, model: str | None, review_sha: str | None, setup: dict,
+                        login: dict | None) -> tuple:
         attempt_id = attempt["id"]
         sandbox = self.sandbox or default_sandbox()
         worktrees.use_sandbox(sandbox)
-        login = None
-        if self.carry_login:
+        if login is not None:
             from . import credentials
 
-            login = credentials.session_login(min_valid_seconds=self.session_timeout + 300)
-            if login is not None:
-                credentials.install(claude_home, login)
+            credentials.install(claude_home, login)
         workdir = Path(wt["path"])
         if role == "reviewer":
             # Never the worker's clone: a fresh checkout of exactly the pinned head.
@@ -502,13 +535,7 @@ class Runner:
             self._event(conn, "session.started", "task", task["task_id"],
                         {"invocation_id": inv_id, "role": role, "pid": handle.pid, "terminal": handle.terminal_id})
         setup["handle"] = None  # recorded: from here on reconcile and shutdown own the session
-        attach_view = getattr(self.launcher, "attach_view", None)
-        if attach_view is not None:  # a window is only a view; the session is already tracked
-            terminal = attach_view(handle, env=env, log_path=log_path)
-            if terminal:
-                with self.store.transaction() as conn:
-                    conn.execute("UPDATE invocations SET terminal_id = ? WHERE id = ?", (terminal, inv_id))
-        return dict(self._invocation(inv_id))
+        return handle, env, log_path
 
     # ----------------------------------------------------------- handoff
 

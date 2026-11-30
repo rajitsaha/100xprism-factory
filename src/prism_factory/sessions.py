@@ -142,7 +142,9 @@ class ITermLauncher(HeadlessLauncher):
         # Beside the inbox, not in it: the sandboxed session can write its inbox but not this directory.
         pidfile = log_path.parent.with_name(f"{log_path.parent.name}.viewer.pid")
         package_root = str(Path(__file__).resolve().parent.parent)
-        argv = ["/usr/bin/env", f"PYTHONPATH={package_root}", self.python, "-m", VIEWER_MODULE,
+        # `ps -o lstart` prints local time, so the viewer compares start times in the controller's time zone.
+        tz = [f"TZ={os.environ['TZ']}"] if "TZ" in os.environ else ["-u", "TZ"]
+        argv = ["/usr/bin/env", *tz, f"PYTHONPATH={package_root}", self.python, "-m", VIEWER_MODULE,
                 "--pid", str(handle.pid), "--pidfile", str(pidfile), "--title", title]
         if handle.proc_start:
             argv += ["--proc-start", handle.proc_start]

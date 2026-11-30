@@ -124,9 +124,33 @@ class Scheduler:
             reconcile_issues(self.store, self.gates.gh, self.lock, repo=self.repo, epic_id=self.epic_id)
         return report
 
+    def _launch_hold(self) -> str | None:
+        """The session-wide refusal that holds launches this tick, if any.
+
+        While held, attempts waiting for a reviewer keep their leases, so an outage does not
+        turn into a full worker redo.
+        """
+        try:
+            self.runner.preflight()
+        except Conflict as exc:
+            if exc.code not in ENVIRONMENT_REFUSALS:
+                raise
+            for row in self.store.conn.execute(
+                    "SELECT a.id, a.lease_token FROM attempts a JOIN tasks t ON t.id = a.task_pk"
+                    " WHERE t.epic_pk = ? AND a.status = 'active' AND t.state = 'reviewing'", (self.epic_pk,)).fetchall():
+                try:
+                    self.runner.renew_lease(int(row["id"]), row["lease_token"])
+                except Conflict:
+                    pass  # already expired; reconcile settles it
+            return exc.code
+        return None
+
     def tick(self) -> dict:
         self.lock.require()
+        hold = self._launch_hold()
         summary: dict = {"reconcile": self.reconcile(), "advanced": {}, "launched": [], "skipped": {}}
+        if hold:
+            summary["held"] = hold
         self.runner.enforce_timeouts()
         for row in self.tasks():
             if row["state"] in ("running", "reviewing", "waiting_ci", "awaiting_human_merge",
@@ -135,22 +159,19 @@ class Scheduler:
                     summary["advanced"][row["task_id"]] = self.gates.advance(row["task_id"])["state"]
                 except Conflict as exc:
                     summary["skipped"][row["task_id"]] = exc.code
-        for task_id in self.ready():
+        for task_id in [] if hold else self.ready():
             try:
                 attempt = self.runner.start_attempt(task_id, reserve=self._reserve)
             except Conflict as exc:
                 summary["skipped"][task_id] = exc.code
-                if exc.code == "no_worker_slot":
+                if exc.code == "no_worker_slot" or exc.code in ENVIRONMENT_REFUSALS:
                     break
                 continue
             try:
                 self.runner.launch(attempt["id"], "worker")
             except Conflict as exc:
-                # The runner has already settled the attempt: requeued after a session-wide
-                # refusal, blocked for the owner after a launch error.
+                # The runner has already ended the attempt and blocked the task for its owner.
                 summary["skipped"][task_id] = exc.code
-                if exc.code in ENVIRONMENT_REFUSALS:
-                    break  # no other task can start either until the operator fixes the cause
                 continue
             summary["launched"].append(task_id)
         summary["states"] = {r["task_id"]: r["state"] for r in self.tasks()}
