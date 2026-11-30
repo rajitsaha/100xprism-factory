@@ -1,6 +1,6 @@
 # 100xPrism Factory
 
-A reference implementation for engineering teams adopting AI-assisted delivery. Start with a feature request in Claude Code, turn it into an approved plan, and follow the work through review, CI, and release evidence.
+A design for how engineering teams can adopt AI-assisted delivery. Start with a feature request in Claude Code, turn it into an approved plan, and follow the work through review, CI, and release evidence.
 
 ## Why this repository exists
 
@@ -32,7 +32,7 @@ An **AI software factory** is the tooling that makes this lifecycle repeatable i
 
 ![Factory loops for plan review, code review, and release recovery](docs/diagrams/02-factory-loops.png)
 
-The proposed dashboard trace follows three loops.
+The dashboard design follows three loops.
 
 - **Plan review.** Turn the request into requirements and tasks. Pair-loop review sends unresolved findings back to the planner. A human approves the resulting plan PR before implementation.
 - **Code review.** Each worker uses a task branch and worktree. Its handoff records the current commit, test results, PR, and remaining work. The controller saves that handoff before closing the session. A changed PR head needs fresh review.
@@ -42,16 +42,16 @@ For checkout, a requirement ID can link the status-mapping unit test, the end-to
 
 ### One Factory task
 
-![One task follows a Claude worktree, local tests, a PR, independent review, and human merge. Dashed paths show planned CI feedback and the handoff to epic release.](docs/diagrams/05-one-factory-task.png)
+![One task follows a Claude worktree, local tests, a PR, independent review, and human merge. Solid paths show behavior from the earlier preview. Dashed paths show additions planned for the rebuild.](docs/diagrams/05-one-factory-task.png)
 
-- **Exists today.** A Claude worker implements and tests in its own worktree, opens a PR, and hands off the commit SHA. An independent reviewer can send changes back to that worker. Factory checks approval against the current head and waits for a human merge by default.
+- **Earlier preview.** A Claude worker implemented and tested in its own worktree, opened a PR, and handed off the commit SHA. An independent reviewer could request fixes. The controller checked that approval matched the current head and waited for a human merge by default.
 - **Planned.** Factory sends a failed CI result back to the worker, reruns CI on the new merge candidate, and requires fresh review for a changed head. Once a human merges, Factory passes the merged SHA and verification evidence to the epic release workflow.
 
 ### Several tasks in one epic
 
 ![The checkout API and UI tasks run in parallel. Both must merge before the end-to-end task starts. The planned epic release follows merged-commit regression.](docs/diagrams/06-parallel-epic-tasks.png)
 
-For checkout, **A** implements the API and **B** builds the UI against the agreed API contract. They can run at the same time because their worktrees and files are separate. **C** adds the end-to-end test after both PRs merge. The scheduler already supports dependencies and a parallelism limit. The proposed epic release waits for the required work to merge, runs regression on the final merged revision, then builds and verifies one artifact in staging.
+For checkout, **A** implements the API and **B** builds the UI against the agreed API contract. They can run at the same time because their worktrees and files are separate. **C** adds the end-to-end test after both PRs merge. The earlier scheduler supported dependencies and a parallelism limit. The proposed epic release waits for the required work to merge, runs regression on the final merged revision, then builds and verifies one artifact in staging.
 
 ## How the pieces fit together
 
@@ -83,32 +83,27 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 
 **Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
 
-## What you can try today
+## Planned setup and first run
 
-The preview has task scheduling, Git worktrees, separate worker and reviewer sessions, and a local dashboard. The [architecture](docs/ARCHITECTURE.md) describes the proposed intake skill, durable handoffs, and release gates.
-
-For a demo, use one feature and three tasks. Run A and B in parallel, with C waiting for both to merge. Fail one required check, fix it, and use the dashboard to walk through the result.
-
-## Run the preview
-
-Requires Python 3.10+, Git, and Claude Code on macOS or Linux. PR workflows also use an authenticated GitHub CLI.
+The rebuild starts from the architecture. The Factory installer and `/factory` command below are the proposed first increment.
 
 ```bash
-./bin/100xprism-factory init /tmp/my-epic --repo /absolute/path/to/demo-repo
+100xprism-factory install
+cd /path/to/project
+100xprism init
+claude
 ```
 
-Replace the example task in `/tmp/my-epic/factory.json`, then validate and review the plan.
+`100xprism-factory install` will set up the Factory runtime and its Claude Code skill once per machine. The existing `100xprism init` command configures the current repo for 100xPrism. The Factory skill will use that repo as the working context.
 
-```bash
-./bin/100xprism-factory check /tmp/my-epic
-./bin/100xprism-factory review-plan /tmp/my-epic
+Inside Claude Code, use any of these forms:
+
+```text
+/factory Show whether card payments are available on the checkout page
+/factory EPIC-42
+/factory TASK-107
 ```
 
-Approve the plan, then run these in separate terminals. The default merge policy requires a human to merge PRs.
+A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. If an ID is ambiguous or does not resolve, Factory asks for clarification before starting a worker.
 
-```bash
-./bin/100xprism-factory dashboard
-./bin/100xprism-factory run /tmp/my-epic
-```
-
-Use `dashboard --demo` for the offline rollout traces. See the [architecture](docs/ARCHITECTURE.md) for state, handoffs, and release gates and the [epic plan](docs/EPIC-PLAN.md) for implementation milestones.
+The first demo will use one feature and three tasks in one repository. See the [architecture](docs/ARCHITECTURE.md) for the install contract, handoff records, and release gates.

@@ -1,6 +1,6 @@
 # Factory architecture
 
-One repo, one Claude supervisor, Claude worker and reviewer sessions, and a controller that owns state. Claude Code or Codex can invoke the CLI. The demo uses human-approved merges and protected CI.
+Target design for the rebuild. Use one repo, Claude supervisor, worker, and reviewer sessions, and a controller that owns state. Start in Claude Code. The demo uses human-approved merges and protected CI.
 
 ## AI development lifecycle
 
@@ -77,20 +77,21 @@ Count each usage event once, even after a session resume or event replay. When a
 
 Distinguish provider-reported amounts, estimates from token rates, and unmetered subscription usage. Missing prices remain unknown. Show CI and infrastructure charges as separate line items. Compare spend with review wait, rework, and time to a healthy release.
 
-The preview can report tokens and available cost from task logs. PR, feature, and product attribution and billing reconciliation are additions to the design. [Current metrics code](../scripts/factory.py#L1456)
+## Install and invoke
 
-## Current preview and next step
+| Step | Responsibility |
+|---|---|
+| `100xprism-factory install` | Install the standalone Factory runtime and register its `/factory` Claude Code skill for the current user. Provide a bootstrap entry point for the first install. |
+| `100xprism init` | Set up the target repo with the existing 100xPrism workflow. Factory discovers the Git root and uses that repo's rules. |
+| `claude`, then `/factory <input>` | Parse a free-text feature request, an epic ID, or a task ID. Show which repo and item will be used. |
 
-The preview has task scheduling, worktrees, resumable sessions, separate reviewers, and a local dashboard. The first build increment is a Claude intake skill and a controller-owned handoff record. The proposed standalone `install` and bare repo `init` would expose that skill.
+For free text, open intake and draft a plan. Require approval before creating implementation work. For an epic ID, load the existing approved revision and resume its recorded state. For a task ID, load the parent epic and verify its approval and dependencies before launching that task. An unresolved ID or missing repo setup blocks execution with a specific reason.
 
-To show recovery locally, use the same fresh `PILOT_DIR` across the staging service, dashboard, and controller.
+## Build order
 
-```bash
-./bin/100xprism-factory stage-pilot "$PILOT_DIR"
-./bin/100xprism-factory dashboard --pilot "$PILOT_DIR"
-./bin/100xprism-factory run-pilot "$PILOT_DIR"
-```
+1. Implement the standalone installer, the Claude Code skill, and repo and input resolution.
+2. Run one approved task in a Claude worktree. Record checkpoints, independent review, CI feedback, and the human merge.
+3. Add dependent and parallel tasks, restart recovery, and spend attribution.
+4. Connect the epic release handoff to a protected staging pipeline, then verify alert delivery and rollback.
 
-To view a shared-staging run, start the dashboard on a fresh directory and run `python3 scripts/watch_shared_pilot.py "$RUN_ID" "$PILOT_DIR"` in another terminal. Use recorded deployment, alert, and recovery evidence when presenting the shared run.
-
-[Controller](../scripts/factory.py) · [Dashboard](../scripts/_factory_live.py) · [Shared staging workflow](../.github/workflows/shared-staging-pilot.yml) · [Epic plan](EPIC-PLAN.md)
+The README diagrams that distinguish earlier preview behavior from planned additions are reference designs for this rebuild. This branch contains the design and diagrams.
