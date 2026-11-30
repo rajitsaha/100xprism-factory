@@ -223,5 +223,18 @@ class AttributionTests(UsageTestCase):
                                     amount_usd="1", source="x")
 
 
+class HostileTelemetryTests(UsageTestCase):
+    def test_out_of_range_and_malformed_values_are_rejected(self):
+        self.fake_invocation("INV-h")
+        for bad in ({"input_tokens": "1e400"}, {"cost_usd": "9" * 40}, {"cost_usd": "1e-40"}):
+            with self.subTest(bad=bad), self.assertRaises(InvalidInput):
+                usage.report(self.store, "INV-h", kind="checkpoint", fields=bad)
+        with self.assertRaises(InvalidInput):
+            usage.normalize(["not", "a", "dict"])
+        self.assertIsNone(usage.parse_claude_result('{"type": "result", "usage": "nope"}') and None)
+        parsed = usage.parse_claude_result('{"type": "result", "usage": "nope", "total_cost_usd": 1}')
+        self.assertEqual(parsed["fields"], {"total_cost_usd": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

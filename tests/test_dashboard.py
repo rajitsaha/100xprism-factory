@@ -212,5 +212,21 @@ class ServerTests(DashboardTestCase):
         self.assertIn("#token=", err)
 
 
+class HostileSessionTelemetryTests(DashboardTestCase):
+    def test_bad_usage_never_breaks_a_handoff(self):
+        attempt = self.runner.start_attempt(self.T1)
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_handoffs(self.T1)
+        doc = {"usage": {"input_tokens": "1e999"}, "usage_seq": 2 ** 70}
+        self.runner._meter(inv["id"], "checkpoint", doc)
+        self.runner._meter(inv["id"], "checkpoint", {"usage": {"input_tokens": 5}, "usage_seq": True})
+        self.assertIn("usage.rejected", [e["type"] for e in self.store.events()])
+        with open(f"{inv['inbox']}/session.log", "a") as fh:
+            fh.write('{"type": "result", "total_cost_usd": "1e999", "modelUsage": {"x": 1}}\n')
+        out = self.runner.accept_handoff(inv["id"])
+        self.assertTrue(out["accepted"])
+        self.assertTrue(out["cleanup"]["confirmed"])
+
+
 if __name__ == "__main__":
     unittest.main()

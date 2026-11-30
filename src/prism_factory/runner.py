@@ -485,11 +485,12 @@ class Runner:
         fields = doc.get("usage") if isinstance(doc.get("usage"), dict) else None
         if not fields:
             return
-        seq = doc.get("usage_seq") if isinstance(doc.get("usage_seq"), int) else None
+        raw_seq = doc.get("usage_seq")
+        seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and 0 < raw_seq < 2 ** 62 else None
         try:
             usage.report(self.store, invocation_id, kind=kind, fields=fields, seq=seq,
                          cost_source=doc.get("cost_source") if doc.get("cost_source") in usage.COST_SOURCES else None)
-        except InvalidInput:
+        except Exception:  # untrusted telemetry must never break a handoff  # noqa: BLE001
             with self.store.transaction() as conn:
                 self._event(conn, "usage.rejected", "invocation", invocation_id, {"kind": kind})
 
@@ -503,14 +504,15 @@ class Runner:
             text = log.read_text(encoding="utf-8", errors="replace")[-200_000:] if log.is_file() else ""
         except OSError:
             text = ""
-        result = usage.parse_claude_result(text)
-        if result is None:
-            return  # the record stays partial with the latest checkpoint/handoff figures
         try:
+            result = usage.parse_claude_result(text)
+            if result is None:
+                return  # the record stays partial with the latest checkpoint/handoff figures
             usage.report(self.store, invocation_id, kind="exit", fields=result["fields"], cost_source="provider",
-                         model=result["model"])
-        except InvalidInput:
-            pass
+                         model=result["model"] if isinstance(result["model"], str) else None)
+        except Exception:  # noqa: BLE001 - a malformed result leaves the record partial
+            with self.store.transaction() as conn:
+                self._event(conn, "usage.rejected", "invocation", invocation_id, {"kind": "exit"})
 
     # ----------------------------------------------------------- shutdown
 

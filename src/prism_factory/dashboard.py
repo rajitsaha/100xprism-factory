@@ -185,7 +185,7 @@ def snapshot(store: Store, repo: str, epic_id: str) -> dict:
                 "plan_revision": revision, "approved": approved, "active_workers": live_total,
                 "max_parallel": doc["policy"]["max_parallel"],
                 "last_decision": {"type": last_decision["type"], "task": last_decision["entity_id"],
-                                  "at": last_decision["at"], "detail": json.loads(last_decision["payload"])}
+                                  "at": last_decision["at"], "detail": redact(json.loads(last_decision["payload"]))}
                 if last_decision else None,
                 "next_action": ("approve the plan PR" if not approved else
                                 (f"owner action on {', '.join(blocked)}" if blocked else

@@ -53,13 +53,17 @@ def _dec(value) -> Decimal:
         raise InvalidInput("invalid_usage", f"Not a number: {value!r}") from exc
     if number.is_nan() or number.is_infinite() or number < 0:
         raise InvalidInput("invalid_usage", f"Usage values must be finite and non-negative: {value!r}")
+    if number.adjusted() > 12 or (number != 0 and number.adjusted() < -12):
+        raise InvalidInput("invalid_usage", f"Usage value out of range: {value!r}")
     return number
 
 
 def normalize(report: dict) -> dict[str, str]:
     """Map a provider report onto Factory's cumulative fields (decimal strings)."""
+    if not isinstance(report, dict):
+        raise InvalidInput("invalid_usage", "A usage report must be an object.")
     flat: dict = {}
-    for key, value in (report or {}).items():
+    for key, value in report.items():
         if isinstance(value, dict) and key == "usage":
             flat.update(value)
         else:
@@ -306,7 +310,7 @@ def parse_claude_result(text: str) -> dict | None:
         except ValueError:
             continue
         if isinstance(doc, dict) and doc.get("type") == "result":
-            fields = dict(doc.get("usage") or {})
+            fields = dict(doc.get("usage") or {}) if isinstance(doc.get("usage"), dict) else {}
             if doc.get("total_cost_usd") is not None:
                 fields["total_cost_usd"] = doc["total_cost_usd"]
             if doc.get("duration_ms") is not None:
