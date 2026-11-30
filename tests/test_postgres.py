@@ -69,12 +69,15 @@ class AdapterTests(unittest.TestCase):
             cur = conn.execute("INSERT INTO repos (canonical) VALUES (?)", ("a",))
             conn.execute("SELECT * FROM events WHERE type NOT LIKE 'x.%' AND seq > ?", (1,))
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN")
             conn.execute("PRAGMA foreign_keys = ON")
         self.assertEqual(cur.lastrowid, 42)
         self.assertEqual(executed[0], ("INSERT INTO repos (canonical) VALUES (%s) RETURNING id", ("a",)))
         self.assertEqual(executed[1][0], "SELECT * FROM events WHERE type NOT LIKE 'x.%%' AND seq > %s")
-        self.assertEqual(executed[2], ("BEGIN", None))
-        self.assertEqual(len(executed), 3, "PRAGMA is a no-op on PostgreSQL")
+        self.assertEqual(len(executed), 2, "PRAGMA is a no-op on PostgreSQL")
+        raw_calls = [c.args for c in conn.raw.execute.call_args_list]
+        self.assertEqual(raw_calls, [("BEGIN",), ("SELECT pg_advisory_xact_lock(%s)", (pg.WRITER_LOCK_KEY,)), ("BEGIN",)],
+                         "writers serialize on an advisory lock; read views do not")
 
     def test_url_helpers(self):
         self.assertTrue(pg.is_url("postgresql://u:p@h/db"))
@@ -227,6 +230,31 @@ class ManagedPostgresTests(IsolatedTestCase):
         self.assertEqual((report["managed"], sorted(before)), (False, sorted(after)))
         self.assertFalse((other / "postgres").exists())
         self.assertIn("***", report["url"])
+
+    def test_concurrent_writers_serialize(self):
+        import threading
+
+        _reset_schema(self.url)
+        with store.Store(self.url) as s:
+            save_draft(s, repo=REPO, origin_url=ORIGIN, document=sample(), confirm_repo=REPO)
+        errors = []
+
+        def draft():
+            try:
+                with store.Store(self.url) as s:
+                    save_draft(s, repo=REPO, origin_url=ORIGIN, document=sample())
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=draft) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        with store.Store(self.url) as s:
+            ids = [r[0] for r in s.conn.execute("SELECT epic_id FROM epics ORDER BY number").fetchall()]
+        self.assertEqual(ids, [f"EPIC-{n}" for n in range(1, 8)], "repo-unique IDs without gaps or collisions")
 
     def test_account_without_write_permission(self):
         _reset_schema(self.url)

@@ -33,6 +33,7 @@ from . import paths
 from .errors import Conflict
 
 PG_IMAGE = "postgres:16-alpine"
+WRITER_LOCK_KEY = 0x100F_AC70  # one advisory lock key for all Factory writers
 DEFAULT_PORT = 55432
 _ID_COLUMNS = {
     "repos": "id", "epics": "id", "plan_revisions": "id", "tasks": "id", "events": "seq", "external_actions": "id",
@@ -136,7 +137,18 @@ class PgConnection:
         if upper.startswith("PRAGMA"):
             return PgCursor(self.raw.cursor())
         if upper.startswith("BEGIN"):
-            stripped = "BEGIN"
+            # SQLite's BEGIN IMMEDIATE serializes writers. Match it with a
+            # transaction-scoped advisory lock, so read-then-write sequences
+            # (next IDs, leases, slot counts, migrations) cannot interleave.
+            # A plain BEGIN (read views) takes no lock.
+            writer = "IMMEDIATE" in upper
+            try:
+                self.raw.execute("BEGIN")
+                if writer:
+                    self.raw.execute("SELECT pg_advisory_xact_lock(%s)", (WRITER_LOCK_KEY,))
+            except psycopg.Error as exc:
+                raise sqlite3.OperationalError(str(exc)) from exc
+            return PgCursor(self.raw.cursor())
         returning = None
         match = _INSERT.match(stripped)
         if match and "RETURNING" not in upper and match.group(1).lower() in _ID_COLUMNS:
