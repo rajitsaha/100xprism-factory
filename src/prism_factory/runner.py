@@ -80,7 +80,8 @@ class Runner:
     def __init__(self, store: Store, *, repo: str, root: Path, lock, sandbox: Sandbox | None = None,
                  launcher=None, command: Callable[[LaunchSpec], list[str]] | None = None,
                  lease_seconds: int = 3600, session_timeout: int = 3600, grace: float = 10.0,
-                 notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None):
+                 notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None,
+                 carry_login: bool = True):
         self.store = store
         self.repo = repo
         self.root = Path(root)
@@ -94,6 +95,7 @@ class Runner:
         self.session_timeout = session_timeout
         self.grace = grace
         self.notifier = notifier or (lambda event: None)
+        self.carry_login = carry_login  # sessions use the operator's Claude Code subscription login
         self.clock = clock or utcnow
         row = store.conn.execute("SELECT id FROM repos WHERE canonical = ?", (repo,)).fetchone()
         if row is None:
@@ -313,6 +315,13 @@ class Runner:
         worktrees.use_sandbox(sandbox)
         claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
         claude_home.mkdir(mode=0o700)
+        login = None
+        if self.carry_login:
+            from . import credentials
+
+            login = credentials.session_login(min_valid_seconds=self.session_timeout + 300)
+            if login is not None:
+                credentials.install(claude_home, login)
         workdir = Path(wt["path"])
         if role == "reviewer":
             # Never the worker's clone: a fresh checkout of exactly the pinned head.
@@ -329,6 +338,8 @@ class Runner:
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
         })
         context["sandbox"] = sandbox.name
+        context["login"] = ("operator_subscription" if login is not None else
+                            ("environment" if self.carry_login else "none"))
         context["launcher"] = getattr(self.launcher, "kind", "custom")
         with self.store.transaction() as conn:
             conn.execute(
@@ -545,6 +556,9 @@ class Runner:
                 conn.execute("UPDATE invocations SET cleanup_status = 'pending' WHERE id = ?", (invocation_id,))
                 self._event(conn, "session.cleanup_pending", "invocation", invocation_id, {"steps": outcome["steps"]})
         if exited:
+            from . import credentials
+
+            credentials.remove(Path(inv["inbox"]) / "claude-config")  # never leave a carried login behind
             self._meter_exit(invocation_id)
         return outcome
 
