@@ -3,10 +3,15 @@
 A Git worktree isolates files but enforces nothing. Before Factory launches a
 session it wraps the command in an OS sandbox whose write policy is:
 
-* allowed: the task worktree (workers only), the session's own inbox, the
-  Git metadata the worktree needs, the Claude config directory, and temp dirs;
-* denied: the Factory state root (controller database, locks, sibling
-  inboxes) and the operator's main checkout.
+* writes are denied by default;
+* allowed: the task worktree (workers only), the session's own inbox (which
+  also holds the session's private Claude config directory), temp dirs,
+  ``/dev``, and only the Git metadata a commit needs (``objects/``, the
+  ``factory/`` branch refs and reflogs, and this worktree's own git dir);
+* explicitly protected even inside allowed trees: ``$HOME`` (shell profiles,
+  ``~/.claude``), the Factory state root (controller database, locks,
+  sibling inboxes), the operator's main checkout, and the repo's Git config
+  and hooks.
 
 Every launch first runs ``self_test`` inside the same policy and refuses to
 start a session unless permitted writes succeed and protected writes fail.
@@ -134,8 +139,10 @@ class SeatbeltSandbox(Sandbox):
         return sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists()
 
     def profile(self, policy: Policy) -> str:
-        # Seatbelt applies the last matching rule, so emit general paths first.
-        lines = ["(version 1)", "(allow default)"]
+        # Deny every write, then apply rules from general to specific (Seatbelt
+        # uses the last matching rule), so nested allow/deny pairs resolve.
+        lines = ["(version 1)", "(allow default)", "(deny file-write*)",
+                 '(allow file-write* (subpath "/dev"))']
         for path, writable in policy.rules():
             verb = "allow" if writable else "deny"
             lines.append(f"({verb} file-write* (subpath {_sb_quote(path)}))")
@@ -160,7 +167,11 @@ class BubblewrapSandbox(Sandbox):
 
     def wrap(self, argv: list[str], policy: Policy) -> list[str]:
         # Later mounts shadow earlier ones, so bind general paths first.
-        args = [self.binary or "bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+        # The root is read-only; separate PID/IPC namespaces hide host
+        # processes (no /proc/<pid>/root escape) and --new-session blocks
+        # terminal input injection.
+        args = [self.binary or "bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
         for path, writable in policy.rules():
             if path.exists():
                 args += ["--bind" if writable else "--ro-bind", str(path), str(path)]
@@ -191,18 +202,27 @@ def default_sandbox() -> Sandbox:
 
 
 def build_policy(*, role: str, worktree: Path, inbox: Path, state_root: Path, main_checkout: Path,
-                 git_common_dir: Path | None, claude_config: Path | None = None) -> Policy:
+                 git_common_dir: Path | None, worktree_git_dir: Path | None = None, branch: str | None = None,
+                 home: Path | None = None) -> Policy:
     writable = [inbox, Path(tempfile.gettempdir())]
     if os.environ.get("TMPDIR"):
         writable.append(Path(os.environ["TMPDIR"]))
-    if claude_config:
-        writable.append(claude_config)
     protected = [state_root, main_checkout]
+    if home:
+        protected.append(home)
+    if git_common_dir:
+        protected.append(git_common_dir)  # config, hooks, other refs stay read-only
     readonly = None
     if role == "worker":
         writable.append(worktree)
         if git_common_dir:
-            writable.append(git_common_dir)  # commits from the worktree write objects and refs here
+            # Exactly what `git commit` in this worktree writes.
+            writable.append(git_common_dir / "objects")
+            if branch and branch.startswith("factory/"):
+                writable.append(git_common_dir / "refs" / "heads" / "factory")
+                writable.append(git_common_dir / "logs" / "refs" / "heads" / "factory")
+            if worktree_git_dir:
+                writable.append(worktree_git_dir)
     else:
         readonly = worktree
     return Policy(writable=writable, protected=protected, readonly_worktree=readonly)

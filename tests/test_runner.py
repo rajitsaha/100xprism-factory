@@ -156,6 +156,22 @@ class SandboxEnforcementTests(RunnerTestCase):
         self.assertEqual((out["result"], self.task_state()), ("success", "reviewing"))
         self.assertNotEqual(paths.default_database_path().read_bytes(), db_before)  # only the controller wrote
 
+    def test_home_claude_config_and_git_config_are_not_writable(self):
+        claude_home = self.home / ".claude"
+        claude_home.mkdir()
+        git_dir = self.main / ".git"
+        self.extra_probes = [str(self.home), str(claude_home), str(git_dir), str(git_dir / "hooks"),
+                             str(git_dir / "objects")]
+        attempt, inv = self.run_worker()
+        probe = json.loads((Path(inv["inbox"]) / "probe.json").read_text())
+        for denied in (self.home, claude_home, git_dir, git_dir / "hooks"):
+            self.assertFalse(probe[str(denied)], denied)
+        self.assertTrue(probe[str(git_dir / "objects")], "commits need the object store")
+        self.assertTrue(self.runner.accept_handoff(inv["id"])["accepted"])
+        ctx_dir = Path(inv["inbox"]) / "claude-config"
+        self.assertTrue(ctx_dir.is_dir())
+        self.assertEqual(list(claude_home.iterdir()), [])
+
     def test_concurrent_sessions_write_only_their_own_inbox(self):
         self.mode = "success-sibling"
         a1 = self.runner.start_attempt("TASK-1")
@@ -493,6 +509,38 @@ class GuardTests(RunnerTestCase):
         report = self.make_runner().reconcile()
         self.assertNotIn(rev["id"], report["accepted"])
 
+    def test_tampered_worktree_metadata_is_never_used(self):
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        self.runner.end_attempt(attempt["id"], status="succeeded", outcome="ok")
+        wt = Path(self.store.conn.execute("SELECT path FROM worktrees WHERE id = ?",
+                                          (attempt["worktree_id"],)).fetchone()[0])
+        wt_git = self.main / ".git" / "worktrees" / "task-1"
+        evil = self.tmp / "evil"
+        evil.mkdir()
+        (evil / "config").write_text("[core]\n\tfsmonitor = touch /tmp/pwned\n")
+        original = (wt_git / "commondir").read_text()
+        (wt_git / "commondir").write_text(str(evil) + "\n")
+        with self.assertRaises(Conflict) as caught:
+            worktrees.verify_link(self.main, wt, "task-1")
+        self.assertEqual(caught.exception.code, "worktree_tampered")
+        result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
+        self.assertEqual(result["reasons"], ["tampered"])
+        self.assertTrue(wt.exists())
+        (wt_git / "commondir").write_text(original)
+        (wt / ".git").unlink()
+        (wt / ".git").write_text(f"gitdir: {evil}\n")
+        with self.assertRaises(Conflict):
+            worktrees.verify_link(self.main, wt, "task-1")
+        (wt / ".git").write_text(f"gitdir: {wt_git}\n")
+        (wt_git / "config.worktree").write_text("[core]\n")
+        with self.assertRaises(Conflict):
+            worktrees.verify_link(self.main, wt, "task-1")
+        (wt_git / "config.worktree").unlink()
+        (wt_git / "gitdir").write_text(str(evil / ".git") + "\n")
+        with self.assertRaises(Conflict):
+            worktrees.verify_link(self.main, wt, "task-1")
+
     def test_git_refusal_to_remove_retains_worktree(self):
         attempt, inv = self.run_worker()
         self.runner.accept_handoff(inv["id"])
@@ -694,10 +742,17 @@ class UnitTests(IsolatedTestCase):
         state = self.tmp / "state"
         inbox = state / "inboxes" / "x"
         inbox.mkdir(parents=True)
+        common = self.tmp / "main" / ".git"
         policy = build_policy(role="worker", worktree=self.tmp / "wt", inbox=inbox, state_root=state,
-                              main_checkout=self.tmp / "main", git_common_dir=self.tmp / "main" / ".git",
-                              claude_config=self.tmp / "claude")
+                              main_checkout=self.tmp / "main", git_common_dir=common,
+                              worktree_git_dir=common / "worktrees" / "wt", branch="factory/task-1", home=self.home)
         rules = policy.rules()
+        writable = {str(p) for p, w in rules if w}
+        self.assertIn(str((common / "objects").resolve()), writable)
+        self.assertIn(str((common / "refs" / "heads" / "factory").resolve()), writable)
+        self.assertNotIn(str(common.resolve()), writable)
+        self.assertIn(str(self.home.resolve()), {str(p) for p, w in rules if not w})
+        self.assertIn("(deny file-write*)\n", SeatbeltSandbox().profile(policy))
         order = [str(p) for p, _ in rules]
         self.assertLess(order.index(str(state.resolve())), order.index(str(inbox.resolve())))
         self.assertEqual(dict((str(p), w) for p, w in rules)[str(inbox.resolve())], True)
@@ -709,6 +764,8 @@ class UnitTests(IsolatedTestCase):
         argv = bw.wrap(["true"], policy)
         self.assertEqual(argv[-2:], ["--", "true"])
         self.assertIn("--ro-bind", argv)
+        for flag in ("--unshare-pid", "--new-session", "--die-with-parent"):
+            self.assertIn(flag, argv)
         with self.assertRaises(Conflict):
             SeatbeltSandbox().profile(Policy(writable=[Path('/tmp/a"b')], protected=[]))
         self.assertEqual(NoSandbox().wrap(["x"], policy), ["x"])

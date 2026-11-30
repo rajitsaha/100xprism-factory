@@ -22,10 +22,18 @@ HANDOFF_SUFFIX = ".handoff.json"
 CHECKPOINT_SUFFIX = ".checkpoint.json"
 
 
+# Controller-side Git never runs hooks or an fsmonitor and ignores the
+# untracked cache, so nothing a session could plant is executed by Factory.
+HARDENED = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
+            "-c", "protocol.ext.allow=never")
+
+
 def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
-    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, timeout=120,
-                          check=False, stdin=subprocess.DEVNULL)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1"}
+    for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS"):
+        env.pop(var, None)
+    proc = subprocess.run(["git", *HARDENED, "-C", str(cwd), *args], capture_output=True, text=True, env=env,
+                          timeout=120, check=False, stdin=subprocess.DEVNULL)
     if check and proc.returncode != 0:
         raise FactoryError("git_error", f"git {args[0]} failed: {proc.stderr.strip()[:400]}")
     return proc
@@ -52,7 +60,47 @@ def head_sha(path: Path) -> str:
     return git(path, "rev-parse", "HEAD").stdout.strip()
 
 
-def is_dirty(path: Path) -> bool:
+def branch_head(main_root: Path, branch: str) -> str:
+    """Read a task branch from the main repo, never through worktree metadata."""
+    return git(main_root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}").stdout.strip()
+
+
+def verify_link(main_root: Path, wt_path: Path, name: str) -> Path:
+    """Confirm the worktree still points at this repo's own worktree git dir.
+
+    A session can write its worktree and its ``worktrees/<name>`` git dir, so
+    before Factory runs Git *inside* a worktree it checks that ``.git``,
+    ``gitdir`` and ``commondir`` were not redirected to attacker-controlled
+    metadata (which could carry config that executes commands).
+    """
+    common = Path(git(main_root, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()).resolve()
+    expected = common / "worktrees" / name
+    dotgit = Path(wt_path) / ".git"
+    problems = []
+    if dotgit.is_symlink() or not dotgit.is_file():
+        problems.append(".git is not a regular file")
+    else:
+        text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+        if not text.startswith("gitdir: ") or Path(text[len("gitdir: "):]).resolve() != expected:
+            problems.append(".git points elsewhere")
+    commondir = expected / "commondir"
+    if commondir.is_symlink() or not commondir.is_file() or (expected / commondir.read_text().strip()).resolve() != common:
+        problems.append("commondir was changed")
+    gitdir = expected / "gitdir"
+    if gitdir.is_symlink() or not gitdir.is_file() or Path(gitdir.read_text().strip()).resolve() != dotgit.resolve():
+        problems.append("gitdir was changed")
+    config_wt = expected / "config.worktree"
+    if config_wt.exists():
+        problems.append("config.worktree present")
+    if problems:
+        raise Conflict("worktree_tampered", f"Worktree {name} metadata was modified ({'; '.join(problems)}); "
+                       "Factory will not run Git in it.", problems=problems)
+    return expected
+
+
+def is_dirty(path: Path, *, main_root: Path | None = None, name: str | None = None) -> bool:
+    if main_root is not None and name is not None:
+        verify_link(main_root, path, name)
     return bool(git(path, "status", "--porcelain", "--untracked-files=all").stdout.strip())
 
 
@@ -89,7 +137,7 @@ def create_worktree(store: Store, *, repo: str, repo_id: int, task_pk: int, task
         cur = conn.execute(
             "INSERT INTO worktrees (repo_id, task_pk, name, path, branch, base_sha, head_sha, status, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)",
-            (repo_id, task_pk, name, str(path), branch, base_sha, head_sha(path), utcnow()))
+            (repo_id, task_pk, name, str(path), branch, base_sha, branch_head(main_root, branch), utcnow()))
         wt_id = int(cur.lastrowid)
         Store.append_event(conn, "worktree.created", repo_id=repo_id, entity_type="worktree", entity_id=f"W{wt_id}",
                            payload={"task_id": task_id, "name": name, "branch": branch, "base_sha": base_sha})
@@ -106,7 +154,7 @@ def handoff_files(store: Store, worktree_id: int) -> list[Path]:
     return files
 
 
-def removal_blockers(store: Store, wt: dict, *, now: str | None = None) -> list[str]:
+def removal_blockers(store: Store, wt: dict, *, main_root: Path, now: str | None = None) -> list[str]:
     now = now or utcnow()
     reasons = []
     if wt["reserved_for"] is not None:
@@ -121,8 +169,12 @@ def removal_blockers(store: Store, wt: dict, *, now: str | None = None) -> list[
         " OR cleanup_status = 'pending')", (wt["id"],)).fetchone()[0]
     if running:
         reasons.append("session_not_exited")
-    if Path(wt["path"]).exists() and is_dirty(Path(wt["path"])):
-        reasons.append("dirty")
+    if Path(wt["path"]).exists():
+        try:
+            if is_dirty(Path(wt["path"]), main_root=main_root, name=wt["name"]):
+                reasons.append("dirty")
+        except Conflict:
+            reasons.append("tampered")
     return reasons
 
 
@@ -135,18 +187,18 @@ def remove_worktree(store: Store, worktree_id: int, *, main_root: Path, reason: 
         _unlink_files(store, worktree_id)
         return {"worktree_id": worktree_id, "removed": True, "already": True}
     if wt["status"] != "removal_pending":
-        blockers = removal_blockers(store, wt)
+        blockers = removal_blockers(store, wt, main_root=main_root)
         if blockers:
             with store.transaction() as conn:
                 conn.execute("UPDATE worktrees SET status = CASE WHEN ? THEN 'retained' ELSE status END,"
                              " cleanup_note = ? WHERE id = ?",
-                             ("dirty" in blockers, ",".join(blockers), worktree_id))
+                             ("dirty" in blockers or "tampered" in blockers, ",".join(blockers), worktree_id))
                 Store.append_event(conn, "worktree.cleanup_refused", repo_id=wt["repo_id"], entity_type="worktree",
                                    entity_id=f"W{worktree_id}", payload={"path": str(path), "reasons": blockers})
             return {"worktree_id": worktree_id, "removed": False, "reasons": blockers, "path": str(path)}
         with store.transaction() as conn:
             conn.execute("UPDATE worktrees SET status = 'removal_pending', cleanup_note = ?, head_sha = ? WHERE id = ?",
-                         (reason, head_sha(path) if path.exists() else wt["head_sha"], worktree_id))
+                         (reason, branch_head(main_root, wt["branch"]), worktree_id))
     if path.exists() or _registered(main_root, path):
         proc = git(main_root, "worktree", "remove", str(path), check=False)
         if proc.returncode != 0:

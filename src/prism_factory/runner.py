@@ -237,7 +237,7 @@ class Runner:
                       "`summary`, `checks` ([{id, result}]), `blockers` ([]), `next_action`, and `usage` if known. "
                       "Then stop."]
         else:
-            diff = worktrees.git(Path(wt["path"]), "diff", f"{attempt['base_sha']}..{review_sha}").stdout
+            diff = worktrees.git(self.root, "diff", f"{attempt['base_sha']}..{review_sha}").stdout
             lines += ["", f"## Review the exact diff `{attempt['base_sha'][:12]}..{review_sha[:12]}`",
                       "You are an independent reviewer. The worktree is read-only to you.", "",
                       "```diff", redact_text(diff)[:200_000], "```", "",
@@ -278,16 +278,19 @@ class Runner:
         brief_path = inbox / "brief.md"
         brief_path.write_text(brief, encoding="utf-8")
         sandbox = self.sandbox or default_sandbox()
+        wt_git_dir = worktrees.verify_link(self.root, Path(wt["path"]), wt["name"])
+        claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
+        claude_home.mkdir(mode=0o700)
         policy = build_policy(role=role, worktree=Path(wt["path"]), inbox=inbox, state_root=paths.state_root(),
-                              main_checkout=self.root, git_common_dir=worktrees.git_common_dir(Path(wt["path"])),
-                              claude_config=paths.claude_config_dir())
+                              main_checkout=self.root, git_common_dir=worktrees.git_common_dir(self.root),
+                              worktree_git_dir=wt_git_dir, branch=wt["branch"], home=paths.home())
         sandbox.self_test(policy)  # refuse to launch unless the policy is enforced
         spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
                           Path(wt["path"]), wt["name"], inbox, brief_path, model)
         argv = sandbox.wrap(self.command(spec), policy)
         env = session_env({
             "FACTORY_INBOX": str(inbox), "FACTORY_INVOCATION_ID": inv_id, "FACTORY_ATTEMPT_ID": str(attempt_id),
-            "FACTORY_WORKTREE_NAME": wt["name"], "FACTORY_ROLE": role,
+            "FACTORY_WORKTREE_NAME": wt["name"], "FACTORY_ROLE": role, "CLAUDE_CONFIG_DIR": str(claude_home),
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
         })
         context["sandbox"] = sandbox.name
@@ -359,7 +362,9 @@ class Runner:
                            "the result was not applied.", attempt_status=attempt["status"])
         sha = doc.get("sha")
         if inv["role"] == "worker" and sha:
-            head = worktrees.head_sha(Path(inv["worktree_path"]))
+            branch = self.store.conn.execute("SELECT branch FROM worktrees WHERE id = ?",
+                                             (inv["worktree_id"],)).fetchone()[0]
+            head = worktrees.branch_head(self.root, branch)
             if head != sha:
                 raise Conflict("handoff_sha_mismatch", f"Handoff SHA {sha[:12]} is not the worktree HEAD {head[:12]}.")
         if inv["role"] == "reviewer":
