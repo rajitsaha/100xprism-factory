@@ -18,6 +18,12 @@ claude
 - `100xprism init` remains the existing project setup command. Factory resolves the Git root and GitHub `origin`. `doctor` reports any repo-level Claude guidance and tracked-projects entry it finds. Claude-only setup can leave that registry empty and can preserve existing repo instructions. On first use, the skill shows the resolved repo and asks the operator to confirm it before saving a plan.
 - `100xprism-factory doctor --repo . --json` reports the repo, CLI and skill versions, GitHub identity, and any detectable 100xPrism project setup. Missing prerequisites produce an actionable status. Authentication for GitHub writes is checked when that capability is introduced.
 
+### SETUP-02 · Run from a checkout
+
+A contributor clones this repo, runs `100xprism init` with Claude Code selected, and starts Claude Code at the repo root. The checked-in `.claude/skills/factory-dev/SKILL.md` invokes `python3 scripts/dev_factory.py`. That launcher loads `src/` from the same checkout and points the shared CLI at the checkout's ignored `.factory-dev/` state directory. The checkout remains the code source when a Factory binary is already on `PATH`. The skill reports development mode and the source root.
+
+Use `/factory-dev` because an installed personal `/factory` can take precedence over a same-named project skill. Both skills share the same CLI and input contracts. Test the released installer separately in a temporary home. [Claude Code skill precedence](https://code.claude.com/docs/en/skills#resolve-skills-that-share-a-name)
+
 ## INTAKE-01 · Resolve the request
 
 ```text

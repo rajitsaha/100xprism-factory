@@ -111,3 +111,7 @@ The first demo will use one feature and three tasks in one repository.
 - [Architecture](docs/ARCHITECTURE.md) covers component responsibilities, state, handoffs, cost, and release gates.
 - [Design specification](docs/DESIGN.md) defines install behavior, CLI results, and the three `/factory` input routes.
 - [Implementation plan](docs/IMPLEMENTATION-PLAN.md) orders the build, from installing the skill to proving staging recovery.
+
+## Contribute
+
+The first milestone includes a checkout-to-Claude workflow. Clone this repo, run `100xprism init`, open Claude Code, and use `/factory-dev` to test the checkout. The [contributor guide](CONTRIBUTING.md) covers setup, automated tests, and the Claude smoke test.

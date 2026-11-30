@@ -17,13 +17,14 @@
 
 ## M1 · Install and intake
 
-### T01 · Package and install the skill
+### T01 · Package the skill and run from a checkout
 
-Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.py`, `src/prism_factory/resources/SKILL.md`, and `tests/test_install.py`. Expose `100xprism-factory` via the package entry point. Keep the skill source in this repo and the generated copy under the user's Claude configuration.
+Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.py`, `src/prism_factory/resources/SKILL.md`, and `tests/test_install.py`. Expose `100xprism-factory` via the package entry point. Keep the installed skill source in this repo and the generated copy under the user's Claude configuration. Add `.claude/skills/factory-dev/SKILL.md`, `scripts/dev_factory.py`, and a `.gitignore` entry for `.factory-dev/`.
 
 - [ ] Test first install in an isolated home, a byte-identical second install, upgrade of an unchanged Factory-owned file, and a conflict for a user-authored or locally modified file. Assert the conflicting bytes remain intact.
 - [ ] Implement a staged write followed by atomic replacement under an installer lock. Reject conflicting or symlinked destinations. Keep unrelated settings byte-identical.
-- [ ] Run `python -m unittest discover -s tests -p test_install.py -v`. In a fresh environment, run `pipx install .`, then `100xprism-factory install`. Verify the generated skill path and version.
+- [ ] Test that the dev launcher loads the checkout even if an installed Factory binary is on `PATH`. Assert that the development state stays under the checkout and the output identifies the source root.
+- [ ] Run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_install.py -v`. In a fresh environment, run `pipx install .`, then `100xprism-factory install`. Verify the generated skill path and version.
 
 ### T02 · Resolve repo and input
 
@@ -41,7 +42,7 @@ Create `src/prism_factory/store.py`, `src/prism_factory/plan.py`, `src/prism_fac
 - [ ] Persist the confirmed repo, plan, and initial event in one transaction. Remap proposed task references to unique task IDs. Store later revisions immutably and show the current revision in lookups.
 - [ ] Run all local tests. From Claude Code, demonstrate free text, the saved epic ID, and one saved task ID. Record stdout and the local draft evidence with credentials excluded.
 
-**M1 exit.** A second person can install the skill from a checkout and reproduce all three input routes. GitHub issues, PRs, and workers remain untouched during this milestone.
+**M1 exit.** A second person can clone the repo, run `100xprism init`, open Claude Code, and test all three routes with `/factory-dev`. The installed `/factory` passes the same smoke test in a separate profile. Drafts persist locally in both modes. [Contributor guide](../CONTRIBUTING.md)
 
 ## M2 · One verified PR
 
@@ -101,4 +102,4 @@ Create `src/prism_factory/release.py` and `tests/test_release.py`. Add the provi
 
 ## Verification for each implementation PR
 
-Run focused tests during development and the complete suite with `python -m unittest discover -s tests -p 'test_*.py' -v` before requesting review. Verify protected CI on the merge candidate and regression on the actual merged SHA where applicable. Capture links or local evidence for each milestone. Start with the expected-failure test for each state transition above and review the change independently before human merge.
+Run focused tests during development and the complete suite with `PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py' -v` before requesting review. Verify protected CI on the merge candidate and regression on the actual merged SHA where applicable. Capture links or local evidence for each milestone. Start with the expected-failure test for each state transition above and review the change independently before human merge.
