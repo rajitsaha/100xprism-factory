@@ -20,7 +20,7 @@ claude
 
 ### Database setup
 
-Require the Docker CLI, a reachable Docker Engine, and a usable database backend before Factory accepts work. Both install and `doctor` check Docker readiness. A missing CLI or unreachable engine blocks setup and states how to install or start Docker. Docker is a Factory walkthrough prerequisite for all setups. SQLite runs in Python and configured PostgreSQL uses its server directly. Only the managed PostgreSQL path starts a container.
+Require the Docker CLI, a reachable Docker Engine, and a usable database backend before Factory accepts work. Both install and `doctor` check Docker readiness. A missing CLI or unreachable engine blocks setup and states how to install or start Docker. Docker is a Factory walkthrough prerequisite for all setups. SQLite runs in Python and configured PostgreSQL uses its server directly. Only the managed PostgreSQL path starts a container. Checking Docker during initial setup surfaces engine issues before contributors reach that track.
 
 | Selection | Install behavior |
 |---|---|
@@ -121,12 +121,12 @@ Use independent Claude sessions for implementation and review. Pin the approved 
 |---|---|
 | `queued` | The approved task waits until its dependencies are verified and a worker slot is available. Then the controller can launch one active attempt. |
 | `running` | A valid checkpoint or handoff identifies the current attempt and SHA. |
-| `reviewing` / `waiting_ci` | Track independent review and CI separately. Blocking findings or failed required CI return a bounded fix attempt. |
+| `reviewing` / `waiting_ci` | Track independent review and CI separately. Blocking findings or failed required CI schedule a fix while the retry budget allows it. When the budget is exhausted, move to `blocked` and require owner authorization for a retry. |
 | `awaiting_human_merge` | Current review and candidate checks pass for the intended target. A changed PR head returns to `reviewing` with CI pending for the new candidate. A candidate-only change returns to `waiting_ci` and keeps review of the unchanged head. |
 | `merged_waiting_regression` | Observe the exact approved PR merged to the target, then run or observe regression on its resulting SHA. Failed regression moves the task to `blocked` and holds dependents and release. |
 | `verified` | Required regression passes. Dependents and epic release can evaluate readiness. |
 | `blocked` | Record the failed decision, reason, expected action, and owner. An authorized retry before merge starts from the current PR head and uses its current merge candidate for CI. A post-merge regression retry uses the observed merged SHA. |
-| `paused` | The owner can pause a queued, running, reviewing, waiting, or blocked task. Persist the request and stop scheduling. Save the latest available checkpoint, revoke the attempt lease, and confirm exit of any owned session before committing `paused`. On owner resume, reconcile current evidence and SHAs, then return to the applicable gate or queue a fresh attempt. A paused task never unlocks dependents. |
+| `paused` | The owner can pause a task in `queued`, `running`, `reviewing`, `waiting_ci`, `awaiting_human_merge`, `merged_waiting_regression`, or `blocked`. Persist the request and stop scheduling. Save the latest available checkpoint, revoke the attempt lease, and confirm exit of any owned session before committing `paused`. On owner resume, reconcile GitHub state, current evidence, and SHAs before scheduling anything. If GitHub shows a merge during the pause, record the resulting SHA. Verify the intended target, approval, and candidate evidence before entering `merged_waiting_regression` on that SHA. If verification fails, enter `blocked` and hold dependents and release. If the PR is still open, return to the applicable gate or queue a fresh attempt using the current head and candidate. If the task has no PR yet, return it to the queue. A paused task never unlocks dependents. |
 | `cancelled` | An owner can cancel an unfinished task. Persist a terminal outcome, release the owned lease and process, and retain work and evidence. The task stays cancelled. Continuing the work requires a successor task with a new ID in an approved plan revision. A task is superseded when that revision replaces it with a successor. Record the successor ID in the cancellation and update dependency edges in the same revision. |
 
 ### EXEC-02 · Close completed sessions

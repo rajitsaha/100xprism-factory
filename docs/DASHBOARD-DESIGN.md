@@ -15,7 +15,7 @@ The task graph is the primary epic view. It starts at the orchestrator, shows wh
 | **Selected evidence** | Exact gate, PR head and candidate SHAs, requirement, session state, reported tokens, active and waiting time, and next action. |
 | **Activity and spend** | Latest committed changes, PR spend, shared epic costs, and model usage still pending. |
 
-In the example, Checkout API passed and Checkout UI failed required CI on its second attempt. End-to-end checkout waits on Checkout UI. A separate task runs in the remaining graph branch. Stopped and retired tasks remain visible alongside the graph with their reasons.
+In the example, Checkout API passed and Checkout UI failed required CI on attempt 2, exhausted its fix budget, and is `blocked` until the owner authorizes a retry. End-to-end checkout waits on Checkout UI. A separate task runs in the remaining graph branch. Stopped and retired tasks remain visible alongside the graph with their reasons.
 
 ### Task states
 
@@ -48,7 +48,7 @@ Use a light canvas with the graph taking most of the width and the evidence pane
 
 ## Implementation acceptance
 
-- [ ] The fixture shows the orchestrator root, all six task states, the failed candidate SHA, and the downstream dependency waiting on the failed task.
-- [ ] Replay the state-to-label mapping, including a live reviewer, a handoff waiting on CI, an owner pause after confirmed exit, a retry, a successful gate, and cancellation with a successor. Updates preserve selection and focus.
+- [ ] The fixture shows the orchestrator root, all six task states, the failed candidate SHA, the exhausted fix budget, and the downstream dependency waiting on the failed task.
+- [ ] Replay the state-to-label mapping, including a live reviewer, a handoff waiting on CI, a failed check with retry budget remaining, a failure after budget exhaustion, an owner pause after confirmed exit, a retry, a successful gate, and cancellation with a successor. Updates preserve selection and focus.
 - [ ] Worktree history remains available after cleanup. Unknown amounts and replayed usage remain correctly counted.
 - [ ] Keyboard and narrow-screen layouts keep the graph, blocker, and evidence usable.

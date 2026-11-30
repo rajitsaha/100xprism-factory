@@ -72,8 +72,9 @@ Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tes
 
 Create `src/prism_factory/gates.py` and `tests/test_gates.py`. Use GitHub and runner interfaces from T04–T05.
 
-- [ ] Test a failed gate, wrong PR base, invalidated approval after a head change, a candidate-only change, denied human approval, duplicated CI failure, retry against the current PR head before merge, an owner pause with confirmed shutdown, resume after a head change, terminal cancellation with a new task ID for successor work, and failed post-merge regression that blocks dependents.
-- [ ] Publish only a locally checked head. Maintain separate review and CI evidence, return one retry per new failed check, and require fresh checks after changes. Observe the human merge and verify its true target SHA before marking the task `verified`.
+- [ ] Test a failed gate, wrong PR base, invalidated approval after a head change, a candidate-only change, denied human approval, duplicated CI failure, retry against the current PR head before merge, exhausted fix attempts that block the task, terminal cancellation with a new task ID for successor work, and failed post-merge regression that blocks dependents.
+- [ ] Test pause from each eligible state and confirm owned sessions exit before the state changes. Resume after a PR head change or a human merge during the pause. Verify regression uses the observed merge SHA and an unverified merge blocks dependents.
+- [ ] Publish only a locally checked head. Maintain separate review and CI evidence, schedule at most one retry per new failed check while the retry budget allows, and require fresh checks after changes. Observe the human merge and verify its true target SHA before marking the task `verified`.
 - [ ] In the demo repo, fail one required CI check, fix it in the same task, get a fresh approval, and show that the task becomes `verified` after the human merge and regression. Confirm that the task leaves no owned Claude process or terminal running.
 
 ## M3 · Parallel epic and live evidence
