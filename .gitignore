@@ -1,6 +1,0 @@
-__pycache__/
-*.py[cod]
-.coverage*
-.env
-.venv/
-.DS_Store

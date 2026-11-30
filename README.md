@@ -1,93 +1,109 @@
 # 100xPrism Factory
 
-An experimental, self-hosted runtime for software epics. The preview runs a task DAG across headless coding agents in Git worktrees, records independent reviews, and shows the work in a live local console.
+A design for how engineering teams can adopt AI-assisted delivery. Start with a feature request in Claude Code, turn it into an approved plan, and follow the work through review, CI, and release evidence.
 
-The [epic plan](docs/EPIC-PLAN.md) defines production deployment, monitoring, and rollback as required parts of the same epic. The runtime covers planning through PR delivery and includes a local staging pilot. The rollout demos exercise the proposed completion behavior with simulated deployments and health samples.
+## Why this repository exists
 
-## Get started
+When engineers start using coding agents, they can each develop a different way to write specs, run tests, and ask for review. That makes it hard for a team to tell whether AI helped ship the feature sooner or moved the work into review and rework. This repo demonstrates a shared workflow that starts with a product outcome and ends with evidence that the change is ready to ship and healthy after release.
 
-Requirements are Python 3.10+ and Git on macOS or Linux. A real coding run also needs the configured agent CLI and its credentials. GitHub PR workflows use `gh`.
+The leadership question is how to make that workflow easy for many engineers to adopt and how to measure its effect on delivery. Start with one feature and one repository. Measure time to an approved plan, time waiting for review or CI, rework, and time to a healthy release. Compare those measures with a baseline before drawing conclusions about team velocity.
+
+## Who this is for
+
+- **Engineering leaders and platform teams** designing a common way for teams to use coding agents while keeping their existing repository policies and CI.
+- **Product managers and tech leads** who need to turn a feature request into scope, acceptance criteria, and a plan the team can approve.
+- **Engineers, reviewers, and release owners** who want to see who owns each decision, which checks apply, and what happens when a gate fails.
+
+## What is AI-DLC?
+
+The **AI-driven development life cycle (AI-DLC)** is a way for people and AI to work together through planning, construction, and operations. AI helps clarify requests, drafts plans and tests, and carries the agreed context into implementation and release. People supply product and technical judgment and approve consequential decisions. Requirements, design choices, and test evidence live in shared project artifacts so the next session can pick up the work. [AI-DLC methodology](https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle/)
+
+![AI development lifecycle from intake and plan review through build, merge, release, monitoring, and recovery](docs/diagrams/01-ai-development-lifecycle.png)
+
+| Phase | Example |
+|---|---|
+| **Inception** | A product manager asks to show whether checkout supports card payments. The team agrees when the status appears, how keyboard and screen-reader users get the same information, and what is in scope. The approved plan records those criteria. |
+| **Construction** | Claude workers implement the payment status and verify its behavior in separate worktrees. A reviewer checks the exact PR head, and CI runs the required checks on the merge candidate. |
+| **Operations** | The release workflow checks the built artifact in staging, monitors it after rollout, and verifies that recovery restored the baseline if health fails. A breach becomes a remediation task with its own evidence. |
+
+## What is an AI software factory?
+
+An **AI software factory** is the tooling that makes this lifecycle repeatable in a repository. In this design, the team starts in Claude Code. A Claude supervisor proposes the plan and coordinates decisions. The Factory controller schedules tasks, applies repository policy, and records state. Claude workers and independent reviewers run in separate sessions with the team's approved 100xPrism skills, hooks, and workflows.
+
+![Factory loops for plan review, code review, and release recovery](docs/diagrams/02-factory-loops.png)
+
+The dashboard design follows three loops.
+
+- **Plan review.** Turn the request into requirements and tasks. Pair-loop review sends unresolved findings back to the planner. A human approves the resulting plan PR before implementation.
+- **Code review.** Each worker uses a task branch and worktree. Its handoff records the current commit, test results, PR, and remaining work. The controller saves that handoff before closing the session. A changed PR head needs fresh review.
+- **Release and recovery.** Required CI checks decide whether a reviewed change can merge. Regression runs on the actual merged commit. Staging then checks the artifact that would be promoted. Health monitoring can stop a rollout, trigger approved rollback, and verify recovery.
+
+For checkout, a requirement ID can link the status-mapping unit test, the end-to-end checkout test, and the UI and accessibility review. The repo policy also specifies coverage and security checks, plus a performance test when the change warrants one. The dashboard should show which evidence cleared each gate and why a missing, failing, or stale check stopped progress.
+
+### One Factory task
+
+![One task follows a Claude worktree, local tests, a PR, independent review, and human merge. Solid paths show behavior from the earlier preview. Dashed paths show additions planned for the rebuild.](docs/diagrams/05-one-factory-task.png)
+
+- **Earlier preview.** A Claude worker implemented and tested in its own worktree, opened a PR, and handed off the commit SHA. An independent reviewer could request fixes. The controller checked that approval matched the current head and waited for a human merge by default.
+- **Planned.** Factory sends a failed CI result back to the worker, reruns CI on the new merge candidate, and requires fresh review for a changed head. Once a human merges, Factory passes the merged SHA and verification evidence to the epic release workflow.
+
+### Several tasks in one epic
+
+![The checkout API and UI tasks run in parallel. Both must merge before the end-to-end task starts. The planned epic release follows merged-commit regression.](docs/diagrams/06-parallel-epic-tasks.png)
+
+For checkout, **A** implements the API and **B** builds the UI against the agreed API contract. They can run at the same time because their worktrees and files are separate. **C** adds the end-to-end test after both PRs merge. The earlier scheduler supported dependencies and a parallelism limit. The proposed epic release waits for the required work to merge, runs regression on the final merged revision, then builds and verifies one artifact in staging.
+
+## How the pieces fit together
+
+AI-DLC describes how the team develops and delivers software. The Factory coordinates that work across sessions and GitHub. Inside each session, a coding agent uses a model, a harness, context, and tools to complete its assignment.
+
+| Concept | What it does in the Factory |
+|---|---|
+| **Model** | Claude interprets the brief, proposes changes, and decides which available tools to call. Factory can configure different models for planning, implementation, and review. |
+| **Harness** | Claude Code runs the session around the model. It supplies context, executes tool calls, applies permissions and hooks, and returns results to the model. |
+| **Coding agent** | A running session with an assignment, a model, and access to specified tools. A worker implements a task in its worktree. A separate reviewer evaluates the resulting change against the same requirements. |
+| **Tools and MCP** | Git, file search, test runners, and GitHub provide actions and evidence. The Model Context Protocol (MCP) can connect a session to an approved source such as an issue tracker or design system. |
+| **Context engineering** | Decide what each role sees and when. A worker gets the approved requirement, relevant files, repo rules, and acceptance checks. A reviewer gets the requirement, diff, and test evidence. A resumed session gets the last checkpoint and next action. |
+| **Retrieval-augmented generation (RAG)** | Find relevant information and include it in the model's context. A worker can look up an API contract or design decision before editing. For this demo, start with pinned files and repo search. An indexed retriever can help later if the relevant material spans many repos or systems. |
+| **Loop engineering** | Define what repeats, what counts as success, and when to stop. Here that means implementing a change, checking it, reviewing the exact commit, fixing blocking findings, and repeating within a limit before handing the decision to a human. |
+
+Context engineering prepares the information a session needs. Retrieval is one way to supply that information. The harness runs the session, and the Factory applies the rules that span sessions, such as verifying a handoff, releasing a dependent task, or waiting for CI on a new commit. [Context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents) · [Agent harnesses](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents) · [RAG paper](https://arxiv.org/abs/2005.11401)
+
+**Checkout example.** The worker receives the approved card-payment requirement and its test IDs. Claude Code lets it find the checkout contract, edit the worktree, and run tests. An independent review sends a missing keyboard interaction back to the worker. After a fix, the Factory records the new commit and waits for a fresh review and CI results. When the task hands off, the dashboard can show the requirement, commits, review rounds, and evidence that cleared the gate. [Agent feedback loops](https://www.anthropic.com/research/building-effective-agents)
+
+## What does it cost to ship with AI?
+
+The Factory should show **AI spend per PR, per feature, and per product** alongside delivery time and quality. Include planning, implementation, review, and retries. A rejected attempt still consumes resources.
+
+| Level | What to count |
+|---|---|
+| **PR** | Model spend attributable to that PR, including implementation, review, and rework. |
+| **Feature or epic** | Its PR spend plus shared planning, failed attempts that never reached a PR, and any model-assisted release or recovery work. |
+| **Product** | Feature spend plus product-wide work such as maintenance, incidents, and shared tooling, over a stated period. |
+
+**Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
+
+## Planned setup and first run
+
+The rebuild starts from the architecture. The Factory installer and `/factory` command below are the proposed first increment.
 
 ```bash
-git clone https://github.com/rajitsaha/100xprism-factory.git
-cd 100xprism-factory
-./bin/100xprism-factory --version
-./bin/100xprism-factory init /tmp/my-epic --repo /absolute/path/to/project
-./bin/100xprism-factory check /tmp/my-epic
-./bin/100xprism-factory dashboard
+100xprism-factory install
+cd /path/to/project
+100xprism init
+claude
 ```
 
-Replace the example task in `factory.json` with your approved plan. Run `review-plan <dir>` before `run <dir>`. Use a disposable repository for the preview and keep the default manual PR merge policy for shared branches. The console binds to loopback and displays status, dependencies, agent activity, reviews, CI, and PRs.
+`100xprism-factory install` will set up the Factory runtime and its Claude Code skill once per machine. The existing `100xprism init` command configures the current repo for 100xPrism. The Factory skill will use that repo as the working context.
 
-Add this checkout's `bin` directory to your PATH to invoke `100xprism-factory` from other directories. 100xPrism users may use `/factory` or `/100x factory` to invoke the same CLI when the optional integration is installed.
+Inside Claude Code, use any of these forms:
 
-## Live staging pilot
-
-Create a fresh state directory and run the three commands in separate terminals, using
-the same absolute path for `PILOT_DIR` in each terminal. Start the staging service
-and the dashboard before running the controller.
-
-```bash
-PILOT_DIR=$(mktemp -d)
-printf '%s\n' "$PILOT_DIR"
-./bin/100xprism-factory stage-pilot "$PILOT_DIR"
-./bin/100xprism-factory dashboard --pilot "$PILOT_DIR"
-./bin/100xprism-factory run-pilot "$PILOT_DIR"
+```text
+/factory Show whether card payments are available on the checkout page
+/factory EPIC-42
+/factory TASK-107
 ```
 
-The local staging service serves a digest-verified checkout release over loopback
-HTTP. The controller records intake and the plan revision, deploys the baseline
-and candidate, verifies the candidate response, then injects a checkout dependency
-failure. A measured HTTP 503 triggers rollback. Three fresh HTTP 200 responses
-from the baseline verify recovery, and the epic stays open. The dashboard shows
-each event as it is recorded and reloads the evidence when reopened.
+A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. If an ID is ambiguous or does not resolve, Factory asks for clarification before starting a worker.
 
-The command above uses a local staging service. The shared staging drill is
-defined in `.github/workflows/shared-staging-pilot.yml`. It uses the factory's
-dedicated GitHub Pages site and the `github-pages` review gate. The authorized
-pilot branch is `codex/factory-shared-staging`.
-
-The workflow publishes the candidate checkout, then withdraws its checkout
-endpoint to produce HTTP 404 while the candidate release marker remains live.
-After reading back the drill's GitHub issue, the workflow restores the baseline
-checkout bytes and verifies their digest in three fresh HTTP 200 responses.
-The `factory-pilot-trace-<attempt>` workflow artifact contains the recorded
-plan and observations. To follow a GitHub Actions run in the local dashboard, use
-a fresh `PILOT_DIR` and start these commands in separate terminals.
-
-```bash
-./bin/100xprism-factory dashboard --pilot "$PILOT_DIR"
-python3 scripts/watch_shared_pilot.py "$RUN_ID" "$PILOT_DIR"
-```
-
-Controller restart recovery remains a future milestone.
-
-## Offline rollout demos
-
-```bash
-./bin/100xprism-factory demo healthy
-./bin/100xprism-factory demo rollback
-./bin/100xprism-factory dashboard --demo
-```
-
-The healthy run stages one artifact, deploys it to a simulated canary, checks production health, promotes the same artifact, and closes the epic after the observation window. The rollback run breaches the error threshold, restores the previous artifact, verifies recovery, and leaves the epic open. Both demos run without agent, GitHub, or cloud credentials.
-
-The synthetic task fixture also demonstrates the live board and its task states.
-
-```bash
-factory_demo_dir=$(mktemp -d)
-export FACTORY_REGISTRY="$factory_demo_dir/registry.json"
-export FACTORY_LIVE_PR_FIXTURE="$factory_demo_dir/epic/prs.json"
-python3 scripts/fixtures/factory_demo.py "$factory_demo_dir/epic" --once --register
-./bin/100xprism-factory dashboard
-```
-
-## Development
-
-```bash
-python3 -m unittest discover -s scripts -p 'test_*.py'
-```
-
-The runtime originated in [100xPrism PR #120](https://github.com/rajitsaha/100xprism/pull/120). The factory console lives here alongside the runtime. The 100xPrism analytics dashboard serves its existing token history workflow.
-
-[MIT license](LICENSE)
+The first demo will use one feature and three tasks in one repository. See the [architecture](docs/ARCHITECTURE.md) for the install contract, handoff records, and release gates.
