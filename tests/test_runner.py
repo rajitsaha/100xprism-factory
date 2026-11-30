@@ -294,6 +294,8 @@ class SandboxEnforcementTests(RunnerTestCase):
             runner.launch(attempt["id"], "worker")
         self.assertEqual(caught.exception.code, "sandbox_self_test_failed")
         self.assertIsNone(self.store.conn.execute("SELECT 1 FROM invocations").fetchone())
+        # The login was carried before the self-test ran; the refusal removed it.
+        self.assertEqual(list(paths.state_root().rglob(".credentials.json")), [])
 
 
 class HandoffLifecycleTests(RunnerTestCase):
@@ -561,13 +563,44 @@ class HandoffLifecycleTests(RunnerTestCase):
         self.assertEqual(report["still_running"], [inv["id"]])
         self.runner.shutdown_invocation(inv["id"])
 
-    def test_launch_failure_is_recorded(self):
+    def test_launch_failure_is_recorded_and_cleaned_up(self):
         attempt = self.runner.start_attempt("TASK-1")
         runner = self.make_runner(command=lambda spec: [str(self.tmp / "no-such-binary")])
-        with self.assertRaises(OSError):
+        with self.assertRaises(Conflict) as caught:
             runner.launch(attempt["id"], "worker")
-        row = self.store.conn.execute("SELECT status, cleanup_status FROM invocations").fetchone()
-        self.assertEqual(tuple(row), ("failed", "confirmed"))
+        self.assertEqual(caught.exception.code, "session_failed_to_start")
+        row = self.store.conn.execute("SELECT id, status, cleanup_status, inbox FROM invocations").fetchone()
+        self.assertEqual((row["status"], row["cleanup_status"]), ("failed", "confirmed"))
+        self.assertFalse((Path(row["inbox"]) / "claude-config" / ".credentials.json").exists(),
+                         "a launcher failure must not leave the carried login behind")
+        from prism_factory.runner import session_tmpdir
+
+        self.assertFalse(session_tmpdir(row["id"]).exists())
+        # Restart recovery settles the failed launch like a session that exited without a handoff.
+        report = runner.reconcile()
+        self.assertEqual(report["exited"], [])
+        self.assertEqual(self.store.conn.execute("SELECT outcome FROM attempts").fetchone()[0], "exited_without_handoff")
+        self.assertEqual(self.store.conn.execute("SELECT state FROM tasks WHERE task_id = 'TASK-1'").fetchone()[0],
+                         "queued")
+
+    def test_setup_failure_after_login_is_carried_removes_it(self):
+        attempt = self.runner.start_attempt("TASK-1")
+        runner = self.make_runner()
+        with mock.patch.object(Runner, "_launch_session", autospec=True) as launch_session:
+            def install_then_fail(self_, task, attempt_, wt, role, inv_id, inbox, brief_path, context, claude_home,
+                                  model, review_sha, setup):
+                from prism_factory import credentials
+
+                credentials.install(claude_home, {"claudeAiOauth": {"accessToken": "a"}})
+                raise OSError("disk full")
+
+            launch_session.side_effect = install_then_fail
+            with self.assertRaises(Conflict) as caught:
+                runner.launch(attempt["id"], "worker")
+        self.assertEqual(caught.exception.code, "session_failed_to_start")
+        self.assertIn("disk full", caught.exception.message)
+        self.assertEqual(list(paths.state_root().rglob(".credentials.json")), [])
+        self.assertIsNone(self.store.conn.execute("SELECT 1 FROM invocations").fetchone())
 
 
 class GuardTests(RunnerTestCase):
@@ -949,37 +982,81 @@ class UnitTests(IsolatedTestCase):
             broken.self_test(Policy(writable=[self.tmp], protected=[]))
         self.assertEqual(caught.exception.code, "sandbox_self_test_failed")
 
-    def test_iterm_launcher_scripts(self):
+    def test_iterm_launcher_runs_headless_and_opens_a_viewer(self):
         calls = []
-        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"))
-
-        def fake_script(source):
-            calls.append(source)
-            if "create window" in source:
-                cmd = source.split("write text ", 1)[1].rsplit("\n  return", 1)[0]
-                self.assertIn("exec env -i", cmd)
-                pidfile = self.tmp / "log.pid"
-                proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
-                self.addCleanup(proc.kill)
-                pidfile.write_text(str(proc.pid))
-                return "4242"
-            return ""
-
-        launcher._script = fake_script
-        handle = launcher.start(["echo", "hi"], cwd=self.tmp, env={"A": "b"}, log_path=self.tmp / "log.log")
-        self.assertEqual(handle.terminal_id, "4242")
+        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"), python=sys.executable)
+        launcher._script = lambda source: calls.append(source) or ""
+        log = self.tmp / "inbox" / "session.log"
+        log.parent.mkdir()
+        env = {"FACTORY_WORKTREE_NAME": "task-1", "FACTORY_ROLE": "worker", "FACTORY_INVOCATION_ID": "INV-1",
+               "SOME_SECRET": "s3cret-value", "PATH": os.environ["PATH"]}
+        handle = launcher.start([sys.executable, "-c", "import time; print('hi', flush=True); time.sleep(30)"],
+                                cwd=self.tmp, env=env, log_path=log)
+        self.addCleanup(lambda: sessions.shutdown(handle, launcher=launcher, grace=1))
+        # The session is an ordinary headless process group; the window only runs the viewer.
+        self.assertEqual(handle.pgid, handle.pid)
         self.assertIsNone(launcher.poll(handle))
+        pidfile = log.with_name("viewer.pid")
+        self.assertEqual(handle.terminal_id, str(pidfile))
+        self.assertIn("create window with default profile command", calls[0])
+        self.assertIn("prism_factory.sessionview", calls[0])
+        self.assertIn('set name to "task-1 worker INV-1"', calls[0])
+        self.assertNotIn("s3cret-value", calls[0], "the environment never passes through the terminal")
+        self.assertNotIn("write text", calls[0], "nothing is typed into a shell")
+        # Run the viewer the way the window would, then let shutdown close it.
+        viewer = subprocess.Popen(
+            [sys.executable, "-m", "prism_factory.sessionview", "--pid", str(handle.pid), "--pidfile", str(pidfile),
+             "--title", "task-1 worker INV-1", "--linger", "0", str(log)],
+            env={**os.environ, "PYTHONPATH": str(Path(sessions.__file__).resolve().parent.parent)},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: viewer.poll() is None and viewer.kill())
+        deadline = time.monotonic() + 10
+        while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.05)
         out = sessions.shutdown(handle, launcher=launcher, grace=1)
         self.assertTrue(out["confirmed"])
-        self.assertIn("close (first window whose id is 4242)", calls[-1])
-        self.assertFalse(launcher.close_terminal("not-a-number"))
+        self.assertIn("terminal_closed", out["steps"])
+        output, _ = viewer.communicate(timeout=15)
+        self.assertEqual(viewer.returncode, 0, output)
+        self.assertIn("Factory session · task-1 worker INV-1", output)
+        self.assertIn("hi", output)
+        self.assertFalse(pidfile.exists())
+
+    def test_iterm_close_terminal_only_signals_its_own_viewer(self):
+        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"))
+        self.assertTrue(launcher.close_terminal("758"))  # an old-style window ID: nothing to do
+        pidfile = self.tmp / "viewer.pid"
+        self.assertTrue(launcher.close_terminal(str(pidfile)))  # the viewer never started
+        pidfile.write_text("not a pid")
+        self.assertTrue(launcher.close_terminal(str(pidfile)))
+        pidfile.write_text(str(os.getpid()))  # a live pid that is not our viewer is left alone
+        self.assertTrue(launcher.close_terminal(str(pidfile)))
+
+    def test_iterm_window_failure_does_not_fail_the_session(self):
+        launcher = sessions.ITermLauncher(osascript=str(self.tmp / "osascript"))
+
+        def broken(source):
+            raise RuntimeError("iTerm got an error")
+
+        launcher._script = broken
+        log = self.tmp / "session.log"
+        handle = launcher.start([sys.executable, "-c", "import time; time.sleep(30)"], cwd=self.tmp,
+                                env={"PATH": os.environ["PATH"]}, log_path=log)
+        self.assertIsNone(handle.terminal_id)
+        self.assertIsNone(launcher.poll(handle))
+        self.assertTrue(sessions.shutdown(handle, launcher=launcher, grace=1)["confirmed"])
+
+    def test_iterm_osascript_errors_and_quoting(self):
         write = self.tmp / "osascript"
         write.write_text("#!/bin/sh\necho err >&2; exit 1\n")
         write.chmod(0o755)
         with self.assertRaises(RuntimeError):
             sessions.ITermLauncher(osascript=str(write))._script("x")
+        ok = self.tmp / "osascript-ok"
+        ok.write_text("#!/bin/sh\necho 42\n")
+        ok.chmod(0o755)
+        self.assertEqual(sessions.ITermLauncher(osascript=str(ok))._script("x"), "42")
         self.assertEqual(sessions._applescript_string('a"b\\c'), '"a\\"b\\\\c"')
-
 
 if __name__ == "__main__":
     unittest.main()

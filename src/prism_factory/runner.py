@@ -40,6 +40,8 @@ from .store import Store, utcnow
 
 WORKER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
 REVIEWER_TOOLS = "Read,Glob,Grep,Bash"
+# Launch refusals that need the owner: retrying on the next tick would fail the same way.
+LAUNCH_FAILURES = frozenset({"session_failed_to_start", "sandbox_self_test_failed", "claude_login_expiring"})
 
 
 def _parse_ts(value: str) -> _dt.datetime:
@@ -70,7 +72,10 @@ def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[s
     """Headless Claude Code invocation for a worker or reviewer."""
     binary = claude_bin or os.environ.get("FACTORY_CLAUDE_BIN", "claude")
     tools = WORKER_TOOLS if spec.role == "worker" else REVIEWER_TOOLS
-    argv = [binary, "-p", f"Read {spec.brief_path} and follow it exactly.", "--output-format", "json",
+    # stream-json writes one event per line as the session works, so session.log (and the
+    # iTerm2 view that follows it) shows progress live; the final line is the same `result`.
+    argv = [binary, "-p", f"Read {spec.brief_path} and follow it exactly.", "--output-format", "stream-json",
+            "--verbose",
             "--permission-mode", "acceptEdits", "--allowedTools", tools,
             "--disallowedTools", "WebFetch,WebSearch", "--add-dir", str(spec.inbox)]
     if spec.model:
@@ -111,7 +116,7 @@ def _session_result(log_path: Path, limit: int = 600) -> str | None:
             doc = json.loads(line)
         except ValueError:
             continue
-        if isinstance(doc, dict) and isinstance(doc.get("result"), str):
+        if isinstance(doc, dict) and doc.get("type", "result") == "result" and isinstance(doc.get("result"), str):
             return redact_text(doc["result"])[:limit]
     return None
 
@@ -374,10 +379,36 @@ class Runner:
         context["notes"] = bool(notes)
         brief_path = inbox / "brief.md"
         brief_path.write_text(brief, encoding="utf-8")
-        sandbox = self.sandbox or default_sandbox()
-        worktrees.use_sandbox(sandbox)
         claude_home = inbox / "claude-config"  # private per-session Claude config; ~/.claude stays read-only
         claude_home.mkdir(mode=0o700)
+        setup: dict = {"tmpdir": None, "inserted": False}
+        try:
+            return self._launch_session(task, attempt, wt, role, inv_id, inbox, brief_path, context, claude_home,
+                                        model, review_sha, setup)
+        except Exception as exc:
+            # Every failure path removes what this launch set up: the carried login first.
+            from . import credentials
+
+            credentials.remove(claude_home)
+            if setup["tmpdir"] is not None:
+                shutil.rmtree(setup["tmpdir"], ignore_errors=True)
+            if setup["inserted"]:
+                with self.store.transaction() as conn:
+                    conn.execute("UPDATE invocations SET status = 'failed', ended_at = ?, cleanup_status = 'confirmed'"
+                                 " WHERE id = ?", (self.clock(), inv_id))
+                    self._event(conn, "session.failed_to_start", "task", task["task_id"],
+                                {"invocation_id": inv_id, "error": redact_text(str(exc))[:300]})
+            if isinstance(exc, (Conflict, InvalidInput, NotFound)):
+                raise
+            raise Conflict("session_failed_to_start",
+                           f"The {role} session for {task['task_id']} did not start: {redact_text(str(exc))[:200]}",
+                           invocation_id=inv_id) from exc
+
+    def _launch_session(self, task, attempt, wt, role: str, inv_id: str, inbox: Path, brief_path: Path, context: dict,
+                        claude_home: Path, model: str | None, review_sha: str | None, setup: dict) -> dict:
+        attempt_id = attempt["id"]
+        sandbox = self.sandbox or default_sandbox()
+        worktrees.use_sandbox(sandbox)
         login = None
         if self.carry_login:
             from . import credentials
@@ -397,6 +428,7 @@ class Runner:
         # A short path under the (writable) system temp dir keeps socket paths valid.
         session_tmp = session_tmpdir(inv_id)
         session_tmp.mkdir(mode=0o700)
+        setup["tmpdir"] = session_tmp
         context["tmpdir"] = str(session_tmp)
         spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
                           workdir, wt["name"], inbox, brief_path, model)
@@ -423,15 +455,8 @@ class Runner:
                          ("await_worker_handoff" if role == "worker" else "await_review", attempt_id))
             self._event(conn, "session.starting", "task", task["task_id"],
                         {"invocation_id": inv_id, "role": role, "attempt_id": attempt_id, "worktree_id": wt["id"]})
-        try:
-            handle = self.launcher.start(argv, cwd=workdir, env=env, log_path=inbox / "session.log")
-        except Exception as exc:
-            with self.store.transaction() as conn:
-                conn.execute("UPDATE invocations SET status = 'failed', ended_at = ?, cleanup_status = 'confirmed'"
-                             " WHERE id = ?", (self.clock(), inv_id))
-                self._event(conn, "session.failed_to_start", "task", task["task_id"],
-                            {"invocation_id": inv_id, "error": redact_text(str(exc))[:300]})
-            raise
+        setup["inserted"] = True
+        handle = self.launcher.start(argv, cwd=workdir, env=env, log_path=inbox / "session.log")
         with self.store.transaction() as conn:
             conn.execute("UPDATE invocations SET status = 'running', pid = ?, pgid = ?, proc_start = ?, terminal_id = ?"
                          " WHERE id = ?", (handle.pid, handle.pgid, handle.proc_start, handle.terminal_id, inv_id))
@@ -753,7 +778,7 @@ class Runner:
         for row in self.store.conn.execute(
                 "SELECT i.id FROM attempts a JOIN tasks t ON t.id = a.task_pk JOIN invocations i ON i.id ="
                 " (SELECT id FROM invocations WHERE attempt_id = a.id ORDER BY started_at DESC LIMIT 1)"
-                " WHERE t.repo_id = ? AND a.status = 'active' AND i.status = 'exited' AND i.cleanup_status = 'confirmed'"
+                " WHERE t.repo_id = ? AND a.status = 'active' AND i.status IN ('exited', 'failed') AND i.cleanup_status = 'confirmed'"
                 " AND NOT EXISTS (SELECT 1 FROM handoffs h WHERE h.invocation_id = i.id)"
                 " AND NOT EXISTS (SELECT 1 FROM events e WHERE e.type = 'session.no_handoff' AND e.entity_id = i.id)",
                 (self.repo_id,)).fetchall():

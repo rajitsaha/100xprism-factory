@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import unittest
+from unittest import mock
 
 from fakes import FakeGitHub
 from support import make_repo
@@ -140,6 +141,61 @@ class SlotTests(SchedulerTestCase):
             self.runner.start_attempt(self.A)
 
 
+class LaunchFailureTests(SchedulerTestCase):
+    def test_a_worker_that_cannot_start_blocks_its_task_and_the_run_continues(self):
+        from prism_factory import paths
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("iTerm got an error")
+
+        with mock.patch.object(self.runner.launcher, "start", side_effect=broken):
+            out = self.sched.tick()
+        self.assertEqual(out["launched"], [])
+        self.assertEqual(out["skipped"], {self.A: "session_failed_to_start", self.B: "session_failed_to_start"})
+        for task_id in (self.A, self.B):
+            task = self.gates.task(task_id)
+            self.assertEqual((task["state"], task["blocked_reason"], task["blocked_action"]),
+                             ("blocked", "session_failed_to_start", "retry_or_cancel"))
+            self.assertIn("iTerm got an error", task["blocked_decision"])
+        self.assertEqual({r[0] for r in self.store.conn.execute("SELECT outcome FROM attempts")}, {"failed_to_start"})
+        self.assertEqual(list(paths.state_root().rglob(".credentials.json")), [])
+        # The next tick neither crashes nor relaunches a blocked task.
+        self.assertEqual(self.sched.tick()["launched"], [])
+
+    def test_a_reviewer_that_cannot_start_blocks_its_task(self):
+        self.mode = "hang"
+        self.assertEqual(self.sched.tick()["launched"], [self.A, self.B])
+        failure = Conflict("session_failed_to_start", "The reviewer session for TASK-x did not start: boom")
+        with mock.patch.object(self.gates, "advance", side_effect=failure):
+            out = self.sched.tick()
+        self.assertEqual(out["skipped"][self.A], "session_failed_to_start")
+        self.assertEqual(self.gates.task(self.A)["state"], "blocked")
+        self.sched._block_launch_failure(self.A, failure)  # already blocked: unchanged, no error
+        self.assertEqual(self.gates.task(self.A)["blocked_reason"], "session_failed_to_start")
+        for task_id in (self.A, self.B):
+            self.gates.cancel(task_id, reason="test cleanup")
+
+
+class TickReportTests(SchedulerTestCase):
+    def test_run_reports_every_tick(self):
+        self.store.conn.execute("UPDATE tasks SET state = 'verified' WHERE epic_pk = ?", (self.sched.epic_pk,))
+        seen = []
+        self.sched.run(interval=0, max_ticks=3, sleep=lambda s: None, on_tick=lambda n, s: seen.append(n))
+        self.assertEqual(seen, [1])
+
+    def test_tick_line(self):
+        from prism_factory.cli import tick_line
+
+        summary = {"states": {"TASK-1": "running", "TASK-2": "queued", "TASK-3": "blocked"},
+                   "launched": ["TASK-1"], "reconcile": {"accepted": ["INV-1"], "exited": ["INV-2"]},
+                   "skipped": {"TASK-2": "no_worker_slot", "TASK-3": "session_failed_to_start"}}
+        line = tick_line(4, summary, {"TASK-1": "queued", "TASK-3": "blocked"})
+        self.assertEqual(line, "factory: tick 4 · 1 blocked, 1 queued, 1 running · handoff accepted INV-1 · "
+                               "session exited INV-2 · launched TASK-1 · TASK-1 queued→running · "
+                               "held TASK-3 session_failed_to_start")
+        self.assertEqual(tick_line(1, {}, {}), "factory: tick 1 · no tasks")
+
+
 class OverlapTests(GatesTestCase):
     policy = {"required_checks": ["test"], "regression_checks": ["test"], "max_parallel": 3}
 
@@ -214,6 +270,7 @@ class CliTests(SchedulerTestCase):
         code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--max-ticks", "1", "--interval", "0"],
                                 ctx=self.ctx())
         self.assertEqual((code, out["code"]), (0, "epic_in_progress"), _)
+        self.assertIn("factory: tick 1 · ", _)
         self.assertEqual(sorted(out["launched"]), [self.A, self.B])
         for argv, expected in ((["task", "pause", self.A], "task_paused"),
                                (["task", "resume", self.A], "task_resumed"),

@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from typing import Callable
 
 from .errors import Conflict
 from .plan import load_revision
+from .runner import LAUNCH_FAILURES
 from .store import Store
 
 BUSY_STATES = ("running", "reviewing")
@@ -133,6 +135,8 @@ class Scheduler:
                     summary["advanced"][row["task_id"]] = self.gates.advance(row["task_id"])["state"]
                 except Conflict as exc:
                     summary["skipped"][row["task_id"]] = exc.code
+                    if exc.code in LAUNCH_FAILURES:  # e.g. a reviewer that could not start
+                        self._block_launch_failure(row["task_id"], exc)
         for task_id in self.ready():
             try:
                 attempt = self.runner.start_attempt(task_id, reserve=self._reserve)
@@ -141,22 +145,39 @@ class Scheduler:
                 if exc.code == "no_worker_slot":
                     break
                 continue
-            self.runner.launch(attempt["id"], "worker")
+            try:
+                self.runner.launch(attempt["id"], "worker")
+            except Conflict as exc:
+                summary["skipped"][task_id] = exc.code
+                self.runner.end_attempt(attempt["id"], status="failed", outcome="failed_to_start")
+                self._block_launch_failure(task_id, exc)
+                continue
             summary["launched"].append(task_id)
         summary["states"] = {r["task_id"]: r["state"] for r in self.tasks()}
         summary["blockers"] = self.blockers()
         return summary
 
+    def _block_launch_failure(self, task_id: str, exc: Conflict) -> None:
+        """A session that cannot start blocks its task for the owner instead of stopping the run."""
+        task = self.gates.task(task_id)
+        if task["state"] in ("blocked", "cancelled", "verified"):
+            return
+        self.gates.block(task, exc.code, decision=f"{exc.message} Fix the cause, then retry or cancel the task.",
+                         action="retry_or_cancel")
+
     def done(self) -> bool:
         return all(r["state"] in ("verified", "cancelled") for r in self.tasks())
 
-    def run(self, *, interval: float = 30.0, max_ticks: int | None = None, sleep=time.sleep) -> dict:
+    def run(self, *, interval: float = 30.0, max_ticks: int | None = None, sleep=time.sleep,
+            on_tick: Callable[[int, dict], None] | None = None) -> dict:
         """Tick until every task is verified or cancelled (or ``max_ticks``)."""
         ticks = 0
         last: dict = {}
         while True:
             last = self.tick()
             ticks += 1
+            if on_tick is not None:
+                on_tick(ticks, last)
             if self.done() or (max_ticks is not None and ticks >= max_ticks):
                 break
             sleep(interval)

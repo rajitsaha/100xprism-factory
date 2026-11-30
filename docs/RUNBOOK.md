@@ -56,6 +56,16 @@ Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) 
 100xprism-factory status EPIC-1 --repo .                     # the same snapshot as JSON
 ```
 
+`run` prints one line per tick: task counts by state, then launches, state changes, accepted handoffs, and holds. Stop it with Ctrl-C. Running sessions keep going in their own process groups, and the next `run` picks them up. Don't stop the controller by killing its whole process tree, because that also stops the sessions it started.
+
+To watch sessions on macOS, add `--launcher iterm`. Each worker and reviewer gets its own iTerm2 window named after the task, role, and invocation. The window shows the session's messages, tool calls, results, and final cost as they happen. The session itself runs the same way as with the default `headless` launcher, and the window only reads its `session.log` (Claude Code `stream-json` events). Closing a window does not stop its session. A window closes itself 60 seconds after its session ends. To keep the controller in a window too, start `run` from a new iTerm2 window:
+
+```bash
+osascript -e 'tell application "iTerm" to create window with default profile command "/bin/sh -c \"cd /path/to/project && 100xprism-factory run EPIC-1 --repo . --interval 30 --launcher iterm; exec $SHELL\""'
+```
+
+A session that cannot start blocks its task with `session_failed_to_start` and the reason, and the run continues with other tasks. A failing sandbox self-test or an expiring login blocks the task the same way. Fix the cause, then run `task retry`. The carried login and the session's temp directory are removed on every failure path.
+
 Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A task becomes `verified` only after a human merges the approved head into the target and regression passes on the merged SHA.
 
 Owner controls:

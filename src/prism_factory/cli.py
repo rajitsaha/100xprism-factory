@@ -289,7 +289,7 @@ def _run(ctx: Context, args) -> dict:
     with _open_controller(ctx, args) as c:
         scheduler = c.scheduler(args.epic_id)
         out = scheduler.run(interval=args.interval, max_ticks=args.max_ticks,
-                            sleep=_sleeper(args.interval))
+                            sleep=_sleeper(args.interval), on_tick=_tick_reporter())
         code = "epic_verified" if out["done"] else "epic_in_progress"
         return envelope(ctx, "ok", code, repo=c.repo.canonical, epic_id=args.epic_id, ticks=out["ticks"],
                         states=out["states"], blockers=out["blockers"], launched=out["launched"])
@@ -366,6 +366,41 @@ def _cleanup(ctx: Context, args) -> dict:
         out = cleanup.cleanup_after_release(c.store, repo=c.repo.canonical, epic_id=args.epic_id, main_root=root,
                                             target=args.target)
         return envelope(ctx, "ok", "release_cleanup", repo=c.repo.canonical, **out)
+
+
+def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
+    """One human line per controller tick: state counts, then what changed."""
+    states: dict[str, str] = summary.get("states") or {}
+    counts: dict[str, int] = {}
+    for state in states.values():
+        counts[state] = counts.get(state, 0) + 1
+    parts = [f"tick {number}", ", ".join(f"{n} {state}" for state, n in sorted(counts.items())) or "no tasks"]
+    reconcile = summary.get("reconcile") or {}
+    for key, label in (("accepted", "handoff accepted"), ("exited", "session exited")):
+        if reconcile.get(key):
+            parts.append(f"{label} {', '.join(reconcile[key])}")
+    if summary.get("launched"):
+        parts.append("launched " + ", ".join(summary["launched"]))
+    changes = [f"{task} {previous[task]}→{state}" for task, state in states.items()
+               if task in previous and previous[task] != state]
+    if changes:
+        parts.append(", ".join(changes))
+    skipped = [f"{task} {code}" for task, code in (summary.get("skipped") or {}).items()
+               if code not in ("no_worker_slot", "task_not_ready")]
+    if skipped:
+        parts.append("held " + ", ".join(skipped))
+    return "factory: " + " · ".join(parts)
+
+
+def _tick_reporter():
+    previous: dict[str, str] = {}
+
+    def report(number: int, summary: dict) -> None:
+        diag(tick_line(number, summary, previous))
+        previous.clear()
+        previous.update(summary.get("states") or {})
+
+    return report
 
 
 def _sleeper(interval: float):
