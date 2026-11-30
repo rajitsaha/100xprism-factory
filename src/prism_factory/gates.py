@@ -268,7 +268,8 @@ class Gates:
         if pr.mergeable == "CONFLICTING":
             # GitHub builds no merge candidate (and runs no CI) for a conflicted PR.
             return self._conflict(task, pr, doc)
-        candidate, runs = self.gh.candidate_checks(pr.number)
+        # Only a candidate built from the head observed above is evidence for it.
+        candidate, runs = self.gh.candidate_checks(pr.number, head_sha=pr.head_sha)
         if candidate != task["candidate_sha"]:
             with self.store.transaction() as conn:
                 self._stale(conn, task, kind="ci", sha=task["candidate_sha"])
@@ -288,7 +289,8 @@ class Gates:
         if review == "fail":
             return self.schedule_fix(task, reason="review_changes_requested",
                                      notes=self._review_notes(task, pr.head_sha))
-        ci = self._ci(task, candidate, runs, doc["policy"]["required_checks"], app=doc["policy"].get("check_app"))
+        ci = self._ci(task, candidate, runs, doc["policy"]["required_checks"], app=doc["policy"].get("check_app"),
+                      head=pr.head_sha)
         if ci["status"] == "fail":
             new = ci["new_failures"]
             if not new:
@@ -304,19 +306,32 @@ class Gates:
             return {"task_id": task_id, "state": "waiting_ci", "candidate": candidate}
         if task["state"] != "awaiting_human_merge" or task["approved_head_sha"] != pr.head_sha:
             with self.store.transaction() as conn:
+                # The approval binds the head and the candidate (``candidate_sha``) its CI passed on.
                 conn.execute("UPDATE tasks SET approved_head_sha = ? WHERE id = ?", (pr.head_sha, task["id"]))
                 self._transition(conn, task, "awaiting_human_merge", "review_and_ci_passed",
-                                 approved_head_sha=pr.head_sha)
+                                 approved_head_sha=pr.head_sha, candidate_sha=candidate)
         return {"task_id": task_id, "state": "awaiting_human_merge", "head": pr.head_sha, "candidate": candidate}
 
-    def _ci(self, task, candidate: str | None, runs, required: list[str], *, app: str | None = None) -> dict:
+    def _ci(self, task, candidate: str | None, runs, required: list[str], *, app: str | None = None,
+            head: str | None = None) -> dict:
+        """Status of the required checks for exactly ``candidate``.
+
+        A run reported on the candidate SHA is bound to it exactly. A run
+        reported on the PR head (``pull_request`` workflows) counts only if it
+        started after Factory first saw this candidate for an unchanged head
+        (``candidate_since``). With ``head`` given, runs on any other SHA are
+        ignored.
+        """
         since = _ts(task["candidate_since"]) if "candidate_since" in task.keys() else None
         by_name: dict[str, list] = {}
         for run in runs:
             if app and run.app != app:
                 continue  # only the pinned producer counts
+            on_candidate = bool(candidate) and run.head_sha == candidate
+            if head and not on_candidate and run.head_sha != head:
+                continue  # reported for some other commit
             started = _ts(run.started_at)
-            if since and (started is None or started < since):
+            if since and not on_candidate and (started is None or started < since):
                 continue  # ran against an earlier candidate
             by_name.setdefault(run.name, []).append(run)
         names = required or sorted(by_name)
@@ -421,6 +436,9 @@ class Gates:
             elif not self._has_evidence(task, kind="review", sha=pr.head_sha) or \
                     not (task["candidate_sha"] and self._has_evidence(task, kind="ci", sha=task["candidate_sha"])):
                 problems.append("review or candidate CI evidence is missing")
+            elif not self._merged_matches_candidate(pr.merge_commit, task["candidate_sha"]):
+                problems.append(f"the merged result does not match the approved candidate {task['candidate_sha'][:12]}"
+                                " (the target moved after CI passed)")
             if not pr.merge_commit or not self.gh.commit_in_branch(pr.merge_commit, doc["target_branch"]):
                 problems.append("the merge commit is not on the target branch")
             if problems:
@@ -434,6 +452,18 @@ class Gates:
                                  merge_sha=pr.merge_commit)
             task = self.task(task_id)
         return self.check_regression(task)
+
+    def _merged_matches_candidate(self, merged: str | None, candidate: str) -> bool:
+        """The merge produced exactly the tree CI passed on (merge, squash, or rebase alike).
+
+        If the target moved between the approval and the human merge (even
+        between two polling ticks), the merged tree differs from the approved
+        candidate's and the merge is not verified.
+        """
+        if not merged:
+            return False
+        got, want = self.gh.commit(merged), self.gh.commit(candidate)
+        return got is not None and want is not None and got.tree == want.tree
 
     def check_regression(self, task) -> dict:
         merge_sha = task["merge_sha"]
