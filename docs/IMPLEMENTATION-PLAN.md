@@ -36,10 +36,11 @@ Create `src/prism_factory/repo.py`, `src/prism_factory/intake.py`, and `tests/te
 
 ### T03 · Persist and reload draft plans
 
-Create `src/prism_factory/store.py`, `src/prism_factory/plan.py`, `src/prism_factory/schema.sql`, and `tests/test_plan.py`. Expose `plan draft --repo . --stdin --json`. Route live epic and task lookups through the repo-scoped store.
+Create `src/prism_factory/store.py`, `src/prism_factory/plan.py`, `src/prism_factory/migrations/sqlite/0001_initial.sql`, and `tests/test_plan.py`. Extend `install.py` to provision SQLite and report readiness. Expose `plan draft --repo . --stdin --json`. Route live epic and task lookups through the repo-scoped store.
 
 - [ ] Test the checkout sample, stable IDs, a duplicate or cyclic dependency, unknown requirement references, missing or unknown acceptance check IDs, and an interrupted save. A failed validation leaves no partial revision.
-- [ ] Persist the confirmed repo, plan, and initial event in one transaction. Remap proposed task references to unique task IDs. Store later revisions immutably and show the current revision in lookups.
+- [ ] Test a missing SQLite file, repeat install, an older schema, a failed migration, a read-only connection, and a fresh development checkout with its own SQLite store. Verify the runtime write probe rolls back its test data.
+- [ ] Create and migrate the default database before installation reports readiness. Persist the confirmed repo, plan, and initial event in one transaction. Remap proposed task references to unique task IDs. Store later revisions immutably and show the current revision in lookups.
 - [ ] Run all local tests. From Claude Code, demonstrate free text, the saved epic ID, and one saved task ID. Record stdout and the local draft evidence with credentials excluded.
 
 **M1 exit.** A second person can clone the repo, run `100xprism init`, open Claude Code, and test all three routes with `/factory-dev`. The installed `/factory` passes the same smoke test in a separate profile. Drafts persist locally in both modes. [Contributor guide](../CONTRIBUTING.md)
@@ -104,6 +105,16 @@ Create `src/prism_factory/release.py` and `tests/test_release.py`. Add the provi
 - [ ] Test a verified release with two clean owned worktrees, a dirty worktree, and an unrelated worktree. Remove only the clean owned worktrees and their matching temporary handoff files after persisting release evidence. Verify removed worktrees still show their telemetry in the dashboard. Test replay after an interrupted cleanup and retain worktrees during the rollback drill.
 
 **Production follow-up.** Select a service owner, release thresholds, and recovery procedure before adding canary and post-promotion windows. Use the attested staging artifact and the same evidence contract.
+
+## Optional database track
+
+### T10 · Configure or provision PostgreSQL
+
+After M1, add a PostgreSQL store and migrations behind the same database contract. Add the optional Docker Compose template and a fixture for the managed local service. The local demo stays on SQLite by default.
+
+- [ ] Test reuse of a configured server, fresh local provisioning, repeat install with the existing volume, Docker absent or stopped, a name conflict, an unavailable configured server, and an account without write permissions.
+- [ ] On explicit PostgreSQL selection with no configured server, start only the Factory-owned Compose service. Wait for health, apply migrations, and check runtime writes through a rolled-back probe.
+- [ ] Run the same schema and draft tests against both backends. Stop and restart the managed service and verify previously saved drafts remain readable.
 
 ## Verification for each implementation PR
 

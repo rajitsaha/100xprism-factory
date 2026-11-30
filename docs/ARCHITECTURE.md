@@ -30,6 +30,14 @@ A Git worktree isolates checkout files. Enforced access needs a sandbox that kee
 
 ![Plan review, code review, and release feedback loops](diagrams/02-factory-loops.png)
 
+## Database provisioning
+
+The local demo uses SQLite through Python. Factory install creates the database outside the checkout and applies bundled, versioned migrations. The first Factory invocation checks schema compatibility and write access before saving work. Core `100xprism init` continues to configure the project.
+
+The optional PostgreSQL backend uses the same logical records and its own migrations. When the operator selects PostgreSQL without an existing connection, Factory provisions a local, owned Docker Compose service with a persistent volume and a loopback endpoint. A configured server or container must pass readiness, schema, and application-write checks before the controller uses it. Backend choice persists and an unavailable store blocks writes. [SQLite](https://docs.python.org/3/library/sqlite3.html) · [PostgreSQL in Docker Compose](https://docs.docker.com/compose/how-tos/startup-order/)
+
+Run migrations under a database-specific lock and record successful versions. Create required tables, constraints, and indexes before testing a representative write with the runtime identity in a rolled-back transaction. Keep migrations separate from normal worker activity. The local controller lock continues to govern a single host. A shared PostgreSQL deployment requires a database-backed repo lease before enabling writes from multiple hosts.
+
 ## Scheduling, state, and recovery
 
 ![Lease, checkpoints, durable handoff, and restart recovery](diagrams/03-state-and-handoff.png)

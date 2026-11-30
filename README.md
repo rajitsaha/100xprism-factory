@@ -94,7 +94,7 @@ cd /path/to/project
 claude
 ```
 
-`100xprism-factory install` will set up the Factory runtime and its Claude Code skill once per machine. The existing `100xprism init` command configures the current repo for 100xPrism. The Factory skill will use that repo as the working context.
+`100xprism-factory install` will set up the Factory runtime and its Claude Code skill once per machine. The existing `100xprism init` command configures the current repo for 100xPrism. The Factory skill will use that repo as the working context. Factory install will create and verify the local SQLite schema. The optional PostgreSQL setup will reuse a configured database or provision a local container when selected. [Database setup](docs/DESIGN.md#database-setup)
 
 Inside Claude Code, use any of these forms:
 
