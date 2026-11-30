@@ -12,7 +12,7 @@ from unittest import mock
 from support import IsolatedTestCase
 from test_runner import PassThroughSandbox, RunnerTestCase
 
-from prism_factory import credentials
+from prism_factory import credentials, paths, worktrees
 from prism_factory.errors import Conflict
 
 
@@ -106,6 +106,131 @@ class SessionCarryTests(RunnerTestCase):
             self.assertEqual(build(None), [sys.executable, "-c", "print(1)"])
             runner = Runner(self.store, repo="github.com/example/checkout", root=self.main, lock=self.lock)
             self.assertIs(runner.command.__class__, build.__class__)
+
+    def carried_logins(self):
+        return list(paths.state_root().rglob(credentials.FILENAME))
+
+    def test_setup_failure_removes_the_carried_login(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        installed = []
+        real_install = credentials.install
+
+        def install(config_dir, login):
+            installed.append(real_install(config_dir, login))
+            return installed[-1]
+
+        # Fails after the login is installed, before the invocation is recorded.
+        with mock.patch.object(credentials, "install", side_effect=install), \
+                mock.patch.object(PassThroughSandbox, "self_test", side_effect=RuntimeError("policy not enforced")):
+            with self.assertRaises(Conflict) as caught:
+                self.runner.launch(attempt["id"], "worker")
+        self.assertEqual(caught.exception.code, "session_failed_to_start")
+        self.assertEqual(len(installed), 1, "the login was carried before setup failed")
+        self.assertEqual(self.carried_logins(), [])
+
+    def test_interrupted_launch_removes_the_carried_login(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        with mock.patch.object(PassThroughSandbox, "self_test", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.runner.launch(attempt["id"], "worker")
+        self.assertEqual(self.carried_logins(), [])
+
+    def test_launcher_failure_removes_the_carried_login(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        with mock.patch.object(self.launcher, "start", side_effect=OSError("no terminal")):
+            with self.assertRaises(Conflict) as caught:
+                self.runner.launch(attempt["id"], "worker")
+        self.assertEqual(caught.exception.code, "session_failed_to_start")
+        self.assertEqual(self.inv_row(caught.exception.details["invocation_id"])["status"], "failed")
+        self.assertEqual(self.carried_logins(), [])
+
+    def test_login_is_removed_even_if_stopping_an_unrecorded_session_fails(self):
+        from prism_factory import sessions
+        from prism_factory.runner import Runner
+
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        started = []
+        real_start = self.launcher.start
+
+        def start(*args, **kwargs):
+            started.append(real_start(*args, **kwargs))
+            return started[-1]
+
+        real_event = Runner._event
+
+        def event(runner_self, conn, kind, *args, **kwargs):
+            if kind == "session.started":
+                raise RuntimeError("database is locked")
+            return real_event(runner_self, conn, kind, *args, **kwargs)
+
+        try:
+            with mock.patch.object(self.launcher, "start", side_effect=start), \
+                    mock.patch.object(Runner, "_event", autospec=True, side_effect=event), \
+                    mock.patch.object(sessions, "shutdown", side_effect=RuntimeError("kill failed")):
+                with self.assertRaises(RuntimeError):
+                    self.runner.launch(attempt["id"], "worker")
+            self.assertEqual(self.carried_logins(), [])
+        finally:
+            for handle in started:
+                sessions.shutdown(handle, launcher=self.launcher, grace=1.0)
+
+    def test_restart_between_session_exit_and_deletion_removes_the_login(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        inv = self.runner.launch(attempt["id"], "worker")
+        carried = Path(inv["inbox"]) / "claude-config" / credentials.FILENAME
+        self.assertTrue(carried.is_file())
+
+        class Crash(BaseException):
+            pass
+
+        # The controller dies right after the session's exit is confirmed, before deleting the login.
+        with mock.patch.object(credentials, "remove", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.runner.shutdown_invocation(inv["id"])
+        self.assertTrue(carried.is_file())
+        self.assertNotEqual(self.inv_row(inv["id"])["cleanup_status"], "confirmed",
+                            "the exit is not recorded as confirmed while the login still exists")
+        restarted = self.make_runner()
+        report = restarted.reconcile()
+        self.assertIn(inv["id"], report["exited"])
+        self.assertFalse(carried.exists())
+        self.assertEqual(self.inv_row(inv["id"])["cleanup_status"], "confirmed")
+
+    def test_reconcile_sweeps_logins_no_live_session_owns(self):
+        self.mode = "hang"
+        attempt = self.runner.start_attempt("TASK-1")
+        live = self.runner.launch(attempt["id"], "worker")
+        live_login = Path(live["inbox"]) / "claude-config" / credentials.FILENAME
+        root = worktrees.inboxes_root(self.runner.repo)
+        # A crash between installing the login and recording the invocation leaves no row.
+        orphan = root / "TASK-1" / "attempt-1" / "worker" / "INV-crashed" / "claude-config"
+        orphan.mkdir(parents=True)
+        credentials.install(orphan, {"claudeAiOauth": {"accessToken": "a"}})
+        # An older controller confirmed the exit, then died before deleting the login.
+        self.runner.shutdown_invocation(live["id"])
+        credentials.install(live_login.parent, {"claudeAiOauth": {"accessToken": "a"}})
+        attempt2 = self.runner.start_attempt("TASK-2")
+        running = self.runner.launch(attempt2["id"], "worker")
+        running_login = Path(running["inbox"]) / "claude-config" / credentials.FILENAME
+
+        from prism_factory import runner as runner_mod
+
+        # Pin the running session as alive: proc_start is not observable on every host.
+        with mock.patch.object(runner_mod.sessions, "is_owned_alive", return_value=True):
+            report = self.make_runner().reconcile()
+            self.assertIn(running["id"], report["still_running"])
+            self.assertEqual(sorted(report["credentials_removed"]), sorted(["INV-crashed", live["id"]]))
+            self.assertFalse((orphan / credentials.FILENAME).exists())
+            self.assertFalse(live_login.exists())
+            self.assertTrue(running_login.is_file(), "a running session keeps its login")
+            self.assertNotIn("credentials_removed", self.make_runner().reconcile(), "swept once")
+        self.runner.shutdown_invocation(running["id"])
+        self.assertEqual(self.carried_logins(), [])
 
     def test_carry_can_be_disabled(self):
         runner = self.make_runner(carry_login=False)

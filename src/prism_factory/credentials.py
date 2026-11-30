@@ -7,7 +7,9 @@ Keychain item ``Claude Code-credentials``, or ``.credentials.json`` in the
 Claude config directory) and writes a session copy that holds **only the
 access token** — never the refresh token, so a session cannot rotate the
 operator's login. The copy is 0600, lives in the session inbox, and is
-deleted once the session's exit is confirmed. A token that would expire
+deleted on every launch outcome: when setup or the launcher fails, before the
+session's exit is recorded as confirmed, and by restart recovery for any copy
+a crash left behind. A token that would expire
 during the session is refused with an instruction to refresh it.
 
 ``ANTHROPIC_API_KEY`` or ``CLAUDE_CODE_OAUTH_TOKEN`` in the environment take
@@ -79,3 +81,18 @@ def remove(config_dir: Path) -> bool:
         return True
     except FileNotFoundError:
         return False
+
+
+def carried(inboxes_root: Path) -> list[tuple[str, Path]]:
+    """Every carried login under an inboxes root, as (invocation id, its claude-config dir).
+
+    Inboxes are laid out ``<task>/attempt-<n>/<role>/<invocation>/claude-config``.
+    """
+    root = Path(inboxes_root)
+    if not root.is_dir():
+        return []
+    found = []
+    for path in root.glob(f"*/*/*/*/claude-config/{FILENAME}"):
+        if path.is_file() or path.is_symlink():
+            found.append((path.parent.parent.name, path.parent))
+    return found
