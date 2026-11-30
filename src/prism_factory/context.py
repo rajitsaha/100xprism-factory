@@ -30,6 +30,8 @@ class Context:
     state_dir: Path = field(default_factory=paths.state_root)
     lookup: Any = None  # tests may inject an intake Lookup
     github: Any = None  # tests may inject a GitHub adapter
+    sandbox: Any = None  # tests may inject a sandbox
+    command: Any = None  # tests may inject a session command builder
 
     @property
     def database_path(self) -> Path:

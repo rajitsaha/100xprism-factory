@@ -211,9 +211,89 @@ def _not_yet(ctx: Context, what: str) -> dict:
     raise Conflict("not_available", f"{what} is not available in this build.")
 
 
-@command("task.run", capability=WORKER_LAUNCH)
-def _task_run(ctx: Context, args) -> dict:
-    return _not_yet(ctx, "Worker launch")
+def _task_id(value: str) -> str:
+    import re
+
+    if not re.fullmatch(r"(?i)TASK-[1-9][0-9]*", value, flags=re.ASCII):
+        raise InvalidInput("invalid_input", f"{value!r} is not a valid task ID.")
+    return value.upper()
+
+
+def _open_controller(ctx: Context, args):
+    from .controller import open_controller
+
+    return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "headless"), open_store=_open_store)
+
+
+@command("task.start", capability=WORKER_LAUNCH)
+def _task_start(ctx: Context, args) -> dict:
+    ctx.require(GITHUB_WRITE)
+    with _open_controller(ctx, args) as c:
+        attempt = c.runner.start_attempt(args.task_id)
+        inv = c.runner.launch(attempt["id"], "worker", model=args.model)
+        return envelope(ctx, "ok", "worker_launched", repo=c.repo.canonical, task_id=args.task_id,
+                        attempt=attempt["number"], invocation_id=inv["id"], inbox=inv["inbox"])
+
+
+@command("task.advance", capability=WORKER_LAUNCH)
+def _task_advance(ctx: Context, args) -> dict:
+    ctx.require(GITHUB_WRITE)
+    with _open_controller(ctx, args) as c:
+        out = c.gates.advance(args.task_id)
+        return envelope(ctx, "ok", "task_advanced", repo=c.repo.canonical, **out)
+
+
+@command("task.pause", capability=WORKER_LAUNCH)
+def _task_pause(ctx: Context, args) -> dict:
+    with _open_controller(ctx, args) as c:
+        return envelope(ctx, "ok", "task_paused", repo=c.repo.canonical, **c.gates.pause(args.task_id, owner=args.owner))
+
+
+@command("task.resume", capability=WORKER_LAUNCH)
+def _task_resume(ctx: Context, args) -> dict:
+    ctx.require(GITHUB_WRITE)
+    with _open_controller(ctx, args) as c:
+        return envelope(ctx, "ok", "task_resumed", repo=c.repo.canonical, **c.gates.resume(args.task_id))
+
+
+@command("task.cancel", capability=WORKER_LAUNCH)
+def _task_cancel(ctx: Context, args) -> dict:
+    with _open_controller(ctx, args) as c:
+        out = c.gates.cancel(args.task_id, reason=args.reason, successor=args.successor, owner=args.owner)
+        return envelope(ctx, "ok", "task_cancelled", repo=c.repo.canonical, **out)
+
+
+@command("task.retry", capability=WORKER_LAUNCH)
+def _task_retry(ctx: Context, args) -> dict:
+    ctx.require(GITHUB_WRITE)
+    with _open_controller(ctx, args) as c:
+        import getpass
+
+        out = c.gates.authorize_retry(args.task_id, owner=args.owner or getpass.getuser())
+        return envelope(ctx, "ok", "retry_authorized", repo=c.repo.canonical, **out)
+
+
+@command("run", capability=WORKER_LAUNCH)
+def _run(ctx: Context, args) -> dict:
+    """Drive an approved epic: reconcile, advance, and schedule until done."""
+    ctx.require(GITHUB_WRITE)
+    with _open_controller(ctx, args) as c:
+        scheduler = c.scheduler(args.epic_id)
+        out = scheduler.run(interval=args.interval, max_ticks=args.max_ticks,
+                            sleep=_sleeper(args.interval))
+        code = "epic_verified" if out["done"] else "epic_in_progress"
+        return envelope(ctx, "ok", code, repo=c.repo.canonical, epic_id=args.epic_id, ticks=out["ticks"],
+                        states=out["states"], blockers=out["blockers"], launched=out["launched"])
+
+
+def _sleeper(interval: float):
+    import time
+
+    def sleep(seconds: float) -> None:
+        diag(f"factory: next tick in {seconds:.0f}s")
+        time.sleep(seconds)
+
+    return sleep
 
 
 def _github(ctx: Context, repo):
@@ -307,10 +387,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(handler="intake")
 
     task = sub.add_parser("task", help="Task execution").add_subparsers(dest="task_cmd", required=True, parser_class=_Parser)
-    p = task.add_parser("run", help="Launch a worker for an approved task")
-    p.add_argument("task_id")
+    for name, helptext in (("start", "Start an attempt and launch a sandboxed worker"),
+                           ("run", "Alias of start"),
+                           ("advance", "Take the next gate step for a task"),
+                           ("pause", "Pause a task after its sessions exit"),
+                           ("resume", "Resume a paused task after reconciling GitHub"),
+                           ("cancel", "Cancel a task (terminal)"),
+                           ("retry", "Owner-authorize a retry of a blocked task")):
+        p = task.add_parser(name, help=helptext)
+        p.add_argument("task_id", type=_task_id)
+        p.add_argument("--repo", default=".")
+        p.add_argument("--json", action="store_true", help="JSON output (always on)")
+        p.add_argument("--launcher", choices=["headless", "iterm"], default="headless")
+        p.add_argument("--owner", default=None)
+        if name in ("start", "run"):
+            p.add_argument("--model", default=None)
+        if name == "cancel":
+            p.add_argument("--reason", required=True)
+            p.add_argument("--successor", type=_task_id, default=None)
+        if name == "retry":
+            p.set_defaults(owner_required=True)
+        p.set_defaults(handler="task.start" if name == "run" else f"task.{name}")
+
+    p = sub.add_parser("run", help="Drive an approved epic until every task is verified")
+    p.add_argument("epic_id", type=_epic_arg)
     p.add_argument("--repo", default=".")
-    p.set_defaults(handler="task.run")
+    p.add_argument("--interval", type=float, default=30.0)
+    p.add_argument("--max-ticks", type=int, default=None)
+    p.add_argument("--launcher", choices=["headless", "iterm"], default="headless")
+    p.add_argument("--json", action="store_true", help="JSON output (always on)")
+    p.set_defaults(handler="run")
 
     plan = sub.add_parser("plan", help="Plans").add_subparsers(dest="plan_cmd", required=True, parser_class=_Parser)
     p = plan.add_parser("draft", help="Validate and save a draft plan read from stdin")
