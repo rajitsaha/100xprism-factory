@@ -1,0 +1,380 @@
+"""T10 · protected staging release and recovery drill."""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import shutil
+import socket
+import subprocess
+import unittest
+from pathlib import Path
+
+from support import IsolatedTestCase, git, make_repo
+from test_plan import ORIGIN, REPO, sample
+
+from prism_factory import dashboard
+from prism_factory.errors import Conflict, InvalidInput, NotFound
+from prism_factory.plan import save_draft
+from prism_factory.release import (DockerProvider, ReleaseController, ReleasePolicy, file_alert, release_summary,
+                                   verify_file_receipt)
+from prism_factory.store import ControllerLock, Store, provision_sqlite, utcnow
+
+
+def policy_doc(tmp: Path, **changes) -> dict:
+    doc = {"target": "staging", "health_endpoint": "http://127.0.0.1:{port}/health", "max_error_rate": 0.2,
+           "sample_floor": 5, "sample_interval": 0, "alert_destination": f"file:{tmp / 'alerts.jsonl'}",
+           "receipt_criteria": "alert line present in the sink", "recovery": "rollback_to_baseline",
+           "migration_recovery": "none", "approved_by": "release-owner", "approved_at": utcnow(),
+           "valid_for_seconds": 3600}
+    doc.update(changes)
+    return doc
+
+
+class FakeProvider:
+    def __init__(self):
+        self.running: dict[str, str | None] = {"staging": None}
+        self.builds: list[str] = []
+        self.deploys: list[tuple[str, str]] = []
+        self.health: list[bool | None] = []
+        self.faulty = False
+        self.rollback_works = True
+        self.wrong_digest = False
+        self.alerts: dict[str, str] = {}
+        self.deliver = True
+
+    def current_digest(self, target):
+        return self.running.get(target)
+
+    def build(self, sha):
+        self.builds.append(sha)
+        return f"sha256:{sha[:12]}"
+
+    def deploy(self, target, digest):
+        self.deploys.append((target, digest))
+        if self.wrong_digest:
+            self.running[target] = "sha256:imposter"
+        elif digest == self.baseline_target and not self.rollback_works:
+            pass  # the rollback silently fails to take effect
+        else:
+            self.running[target] = digest
+            self.faulty = False if digest == self.baseline_target else self.faulty
+        return f"deploy-{len(self.deploys)}"
+
+    baseline_target = None
+
+    def sample(self, target, endpoint):
+        if self.health:
+            return self.health.pop(0)
+        return not self.faulty
+
+    def inject_fault(self, target):
+        self.faulty = True
+
+    def alert(self, destination, message):
+        receipt = f"r{len(self.alerts) + 1}"
+        if self.deliver:
+            self.alerts[receipt] = message
+        return receipt
+
+    def verify_receipt(self, destination, receipt):
+        return receipt in self.alerts
+
+
+class ReleaseTestCase(IsolatedTestCase):
+    def setUp(self):
+        super().setUp()
+        self.db = self.tmp / "f.sqlite3"
+        provision_sqlite(self.db)
+        self.store = Store(self.db)
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(), confirm_repo=REPO)
+        self.store.conn.execute("UPDATE epics SET status = 'approved', approved_revision = 1")
+        for i, tid in enumerate(("TASK-1", "TASK-2", "TASK-3"), start=1):
+            self.store.conn.execute("UPDATE tasks SET state = 'verified', merge_sha = ? WHERE task_id = ?",
+                                    (f"{i}" * 40, tid))
+        self.lock = ControllerLock(REPO).acquire()
+        self.provider = FakeProvider()
+        self.ctl = ReleaseController(self.store, self.provider, repo=REPO, lock=self.lock, sleep=lambda s: None)
+        self.policy = ReleasePolicy.parse(policy_doc(self.tmp))
+
+    def tearDown(self):
+        self.lock.release()
+        self.store.close()
+        super().tearDown()
+
+    def baseline(self):
+        rel = self.ctl.establish_baseline("EPIC-1", self.policy, sha="0" * 40)
+        self.assertEqual(rel["status"], "verified")
+        self.provider.baseline_target = rel["artifact_digest"]
+        return rel
+
+    def evidence(self, rel):
+        return json.loads(rel["evidence"])
+
+
+class StageTests(ReleaseTestCase):
+    def test_verified_release_pins_builds_once_and_checks_the_digest(self):
+        self.baseline()
+        rel = self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(rel["status"], "verified")
+        self.assertEqual(rel["sha"], "3" * 40, "the pinned merged SHA")
+        self.assertEqual(self.provider.builds, ["0" * 40, "3" * 40])
+        self.assertEqual(self.provider.running["staging"], rel["artifact_digest"])
+        ev = self.evidence(rel)
+        self.assertEqual((ev["observed"]["samples"], ev["observed"]["failures"]), (5, 0))
+        self.assertIn("release.verified", [e["type"] for e in self.store.events()])
+
+    def test_drill_measures_breach_alerts_and_restores_baseline(self):
+        base = self.baseline()
+        rel = self.ctl.stage("EPIC-1", self.policy, drill=True)
+        self.assertEqual(rel["status"], "rolled_back")
+        ev = self.evidence(rel)
+        self.assertEqual(ev["breach"]["error_rate"], 1.0)
+        self.assertTrue(ev["receipt_verified"])
+        self.assertIn(ev["alerted"]["receipt"], self.provider.alerts)
+        self.assertEqual(ev["restored_digest"], base["artifact_digest"])
+        self.assertEqual(self.provider.running["staging"], base["artifact_digest"])
+        self.assertEqual(ev["recovered"]["failures"], 0)
+        self.assertIn("epic.remediation_required", [e["type"] for e in self.store.events()])
+        summary = release_summary(self.store, rel["epic_pk"])
+        self.assertEqual((summary["status"], summary["deployment_id"]), ("rolled_back", rel["deployment_id"]))
+
+    def test_wrong_digest_fails(self):
+        self.baseline()
+        self.provider.wrong_digest = True
+        rel = self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(rel["status"], "failed")
+        self.assertEqual(self.evidence(rel)["wrong_digest"]["running"], "sha256:imposter")
+
+    def test_missing_observations_and_insufficient_samples_never_verify(self):
+        self.baseline()
+        self.provider.health = [True, None, None, True, None]
+        rel = self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(rel["status"], "in_progress")
+        self.assertEqual(self.evidence(rel)["insufficient_samples"], {"have": 2, "floor": 5})
+        rel = self.ctl.run(rel["id"], self.policy)  # more observations arrive
+        self.assertEqual(rel["status"], "verified")
+        self.assertEqual(self.provider.builds.count("3" * 40), 1, "built once")
+
+    def test_stale_approval(self):
+        old = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=3)).isoformat()
+        stale = ReleasePolicy.parse(policy_doc(self.tmp, approved_at=old))
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.stage("EPIC-1", stale)
+        self.assertEqual(caught.exception.code, "stale_release_approval")
+        future = ReleasePolicy.parse(policy_doc(self.tmp, approved_at="2999-01-01T00:00:00Z"))
+        with self.assertRaises(Conflict):
+            self.ctl.stage("EPIC-1", future)
+        self.baseline()
+        self.provider.health = [None] * 5
+        rel = self.ctl.stage("EPIC-1", self.policy)
+        changed = ReleasePolicy.parse(policy_doc(self.tmp, max_error_rate=0.5))
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.begin("EPIC-1", changed)
+        self.assertEqual(caught.exception.code, "stale_release_approval")
+        self.assertEqual(self.ctl.begin("EPIC-1", self.policy)["id"], rel["id"], "resumes the open release")
+
+    def test_failed_rollback_needs_a_human(self):
+        self.baseline()
+        self.provider.rollback_works = False
+        rel = self.ctl.stage("EPIC-1", self.policy, drill=True)
+        self.assertEqual(rel["status"], "failed")
+        self.assertIn("Human owner required", self.evidence(rel)["decision"])
+
+    def test_unverified_alert_receipt_fails_even_after_recovery(self):
+        self.baseline()
+        self.provider.deliver = False
+        rel = self.ctl.stage("EPIC-1", self.policy, drill=True)
+        self.assertEqual(rel["status"], "failed")
+        self.assertFalse(self.evidence(rel)["receipt_verified"])
+
+    def test_unhealthy_baseline_after_rollback(self):
+        self.baseline()
+        self.provider.health = [False] * 5 + [False] * 5
+        rel = self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(rel["status"], "failed")
+        self.assertIn("unhealthy", self.evidence(rel)["decision"])
+
+    def test_controller_restart_during_deployment_does_not_redeploy(self):
+        self.baseline()
+        calls = {"n": 0}
+        original = self.provider.sample
+
+        def crash_once(target, endpoint):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise KeyboardInterrupt("controller died after deploying")
+            return original(target, endpoint)
+
+        self.provider.sample = crash_once
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy)
+        deploys = len(self.provider.deploys)
+        restarted = ReleaseController(self.store, self.provider, repo=REPO, lock=self.lock, sleep=lambda s: None)
+        rel = restarted.stage("EPIC-1", self.policy)  # resumes the in-progress release
+        self.assertEqual(rel["status"], "verified")
+        self.assertEqual(len(self.provider.deploys), deploys, "no second deployment")
+        self.assertEqual(self.provider.builds.count("3" * 40), 1)
+        self.assertEqual(restarted.run(rel["id"], self.policy)["status"], "verified", "completed releases are final")
+
+    def test_preconditions(self):
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(caught.exception.code, "no_eligible_baseline")
+        self.store.conn.execute("UPDATE tasks SET state = 'blocked' WHERE task_id = 'TASK-2'")
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1")
+        self.assertEqual(caught.exception.code, "tasks_not_verified")
+        self.store.conn.execute("UPDATE tasks SET state = 'verified', merge_sha = NULL")
+        with self.assertRaises(Conflict):
+            self.ctl.pin("EPIC-1")
+        with self.assertRaises(NotFound):
+            self.ctl.pin("EPIC-9")
+        with self.assertRaises(NotFound):
+            ReleaseController(self.store, self.provider, repo="github.com/x/y", lock=self.lock)
+
+    def test_pin_must_be_on_target_and_contain_every_merge(self):
+        class Gh:
+            def __init__(self, ok):
+                self.ok = ok
+
+            def commit_in_branch(self, sha, branch):
+                return self.ok
+
+        self.ctl.gh = Gh(False)
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1")
+        self.assertEqual(caught.exception.code, "pin_not_on_target")
+        self.ctl.gh = Gh(True)
+        self.provider.contains = lambda pinned, merge: merge != "1" * 40
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1")
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+
+    def test_dashboard_shows_the_release_trace(self):
+        self.baseline()
+        self.ctl.stage("EPIC-1", self.policy, drill=True)
+        snap = dashboard.snapshot(self.store, REPO, "EPIC-1")
+        staging = next(p for p in snap["progress"] if p["phase"] == "Staging")
+        self.assertEqual(staging["state"], "blocked")
+        self.assertIn("remediation", staging["blocker"])
+        self.assertEqual(snap["release"]["status"], "rolled_back")
+        self.assertTrue(snap["release"]["receipt_verified"])
+
+
+class PolicyTests(unittest.TestCase):
+    def test_policy_validation(self):
+        tmp = Path("/tmp")
+        for bad in ({"recovery": "pray"}, {"max_error_rate": 2}, {"sample_floor": 0}, {"alert_destination": "smtp:x"},
+                    {"approved_by": ""}, {"health_endpoint": "file:///etc/passwd"}):
+            with self.subTest(bad=bad), self.assertRaises(InvalidInput):
+                ReleasePolicy.parse(policy_doc(tmp, **bad))
+        p = ReleasePolicy.parse(policy_doc(tmp, base_image="x:y"))
+        self.assertEqual(p.extra["base_image"], "x:y")
+        self.assertEqual(len(p.digest()), 64)
+
+
+class FileAlertTests(IsolatedTestCase):
+    def test_receipts_are_verified_independently(self):
+        dest = f"file:{self.tmp / 'sink' / 'alerts.jsonl'}"
+        receipt = file_alert(dest, "breach")
+        self.assertTrue(verify_file_receipt(dest, receipt))
+        self.assertFalse(verify_file_receipt(dest, "0" * 64))
+        self.assertFalse(verify_file_receipt(f"file:{self.tmp / 'none'}", receipt))
+
+
+def _docker_ready() -> bool:
+    if not shutil.which("docker"):
+        return False
+    proc = subprocess.run(["docker", "image", "inspect", "postgres:16-alpine"], capture_output=True, timeout=30)
+    return proc.returncode == 0
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class ReleaseCliTests(IsolatedTestCase):
+    def test_release_commands(self):
+        from prism_factory import paths
+        from prism_factory.context import Context
+
+        repo = make_repo(self.tmp / "checkout")
+        provision_sqlite(paths.default_database_path())
+        with Store(paths.default_database_path()) as store:
+            save_draft(store, repo=REPO, origin_url=ORIGIN, document=sample(), confirm_repo=REPO)
+            store.conn.execute("UPDATE epics SET status = 'approved', approved_revision = 1")
+            store.conn.execute("UPDATE tasks SET state = 'verified', merge_sha = ?", ("3" * 40,))
+        provider = FakeProvider()
+        policy = self.tmp / "policy.json"
+        policy.write_text(json.dumps(policy_doc(self.tmp)))
+        ctx = Context(state_dir=paths.state_root(), provider=provider, github=type("G", (), {
+            "commit_in_branch": lambda self, sha, branch: True})())
+        base = ["--repo", str(repo), "--policy", str(policy)]
+        code, out, _ = self.cli(["release", "stage", "EPIC-1", *base], ctx=ctx)
+        self.assertEqual((code, out["code"]), (3, "no_eligible_baseline"))
+        code, out, _ = self.cli(["release", "baseline", "EPIC-1", *base], ctx=ctx)
+        self.assertEqual((code, out["code"]), (2, "invalid_arguments"))
+        code, out, _ = self.cli(["release", "baseline", "EPIC-1", *base, "--sha", "0" * 40], ctx=ctx)
+        self.assertEqual((code, out["code"]), (0, "release_verified"))
+        provider.baseline_target = out["release"]["artifact_digest"]
+        code, out, _ = self.cli(["release", "drill", "EPIC-1", *base], ctx=ctx)
+        self.assertEqual((code, out["code"], out["release"]["receipt_verified"]), (0, "release_rolled_back", True))
+        code, out, _ = self.cli(["release", "stage", "EPIC-1", *base], ctx=ctx)
+        self.assertEqual((code, out["code"]), (0, "release_verified"))
+        self.assertIn("cleanup", out)
+        code, out, _ = self.cli(["release", "status", "EPIC-1", "--repo", str(repo)], ctx=ctx)
+        self.assertEqual((code, out["release"]["status"]), (0, "verified"))
+        code, out, _ = self.cli(["release", "status", "EPIC-7", "--repo", str(repo)], ctx=ctx)
+        self.assertEqual(code, 4)
+        code, out, _ = self.cli(["release", "stage", "EPIC-1", "--repo", str(repo), "--policy",
+                                 str(self.tmp / "missing.json")], ctx=ctx)
+        self.assertEqual((code, out["code"]), (2, "invalid_release_policy"))
+
+
+@unittest.skipUnless(_docker_ready(), "needs Docker and the local postgres:16-alpine image")
+class DockerDrillTests(ReleaseTestCase):
+    def setUp(self):
+        super().setUp()
+        self.repo = make_repo(self.tmp / "service")
+        self.base_sha = git(self.repo, "rev-parse", "HEAD")
+        (self.repo / "VERSION").write_text("2\n")
+        git(self.repo, "add", "VERSION")
+        git(self.repo, "commit", "-qm", "v2")
+        self.release_sha = git(self.repo, "rev-parse", "HEAD")
+        self.store.conn.execute("UPDATE tasks SET merge_sha = ?", (self.release_sha,))
+        self.port = _free_port()
+        self.docker = DockerProvider(repo_root=self.repo, name_prefix=f"factory-test-{self.port}", port=self.port,
+                                     docker=shutil.which("docker"))
+        self.ctl = ReleaseController(self.store, self.docker, repo=REPO, lock=self.lock)
+        self.policy = ReleasePolicy.parse(policy_doc(self.tmp, sample_floor=3, sample_interval=0.3))
+
+    def tearDown(self):
+        self.docker.teardown("staging")
+        for sha in (self.base_sha, self.release_sha):
+            ids = subprocess.run(["docker", "images", "-q", "--filter", f"label=org.factory.sha={sha}"],
+                                 capture_output=True, text=True).stdout.split()
+            if ids:
+                subprocess.run(["docker", "rmi", "-f", *ids], capture_output=True)
+        super().tearDown()
+
+    def test_real_drill_restores_the_baseline_container(self):
+        import time
+
+        base = self.ctl.establish_baseline("EPIC-1", self.policy, sha=self.base_sha)
+        self.assertEqual(base["status"], "verified", base["evidence"])
+        rel = self.ctl.stage("EPIC-1", self.policy, drill=True)
+        ev = json.loads(rel["evidence"])
+        self.assertEqual(rel["status"], "rolled_back", ev)
+        self.assertGreater(ev["breach"]["error_rate"], 0.2)
+        self.assertTrue(ev["receipt_verified"])
+        self.assertEqual(self.docker.current_digest("staging"), base["artifact_digest"])
+        self.assertNotEqual(rel["artifact_digest"], base["artifact_digest"])
+        time.sleep(0.5)
+        self.assertTrue(self.docker.sample("staging", self.policy.health_endpoint))
+
+
+if __name__ == "__main__":
+    unittest.main()

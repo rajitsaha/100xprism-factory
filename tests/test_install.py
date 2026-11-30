@@ -183,7 +183,7 @@ class DevLauncherTests(IsolatedTestCase):
         self.assertFalse(paths.is_within(dirs[0], ROOT))
 
     def test_dev_mode_rejects_workers_github_and_deploys(self):
-        for argv in (["task", "run", "TASK-1"], ["plan", "publish", "EPIC-1"], ["release", "stage", "EPIC-1"]):
+        for argv in (["task", "run", "TASK-1"], ["plan", "publish", "EPIC-1"], ["release", "stage", "EPIC-1", "--policy", "p.json"]):
             code, out, _ = self.launch(*argv)
             self.assertEqual(code, 3, argv)
             self.assertEqual(out["code"], "capability_denied", argv)
@@ -232,7 +232,7 @@ class InvalidArgumentsTests(IsolatedTestCase):
         self.assertIn("ZeroDivisionError", err)
 
     def test_installed_mode_allows_guarded_commands_past_capability_check(self):
-        for argv in (["task", "run", "TASK-1"], ["plan", "publish", "EPIC-1"], ["release", "stage", "EPIC-1"]):
+        for argv in (["task", "run", "TASK-1"], ["plan", "publish", "EPIC-1"], ["release", "stage", "EPIC-1", "--policy", "p.json"]):
             code, out, _ = self.cli(argv)
             self.assertNotEqual(out["code"], "capability_denied", argv)
 
