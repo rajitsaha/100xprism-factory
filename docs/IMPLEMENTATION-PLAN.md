@@ -19,13 +19,13 @@
 
 ### T01 · Package the skill and run from a checkout
 
-Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.py`, `src/prism_factory/resources/SKILL.md`, and `tests/test_install.py`. Expose `100xprism-factory` via the package entry point. Keep the installed skill source in this repo and the generated copy under the user's Claude configuration. Add `.claude/skills/factory-dev/SKILL.md`, `scripts/dev_factory.py`, and an external development state path under `<Factory state root>/dev/<checkout key>/`.
+Create `pyproject.toml`, `src/prism_factory/cli.py`, `src/prism_factory/install.py`, `src/prism_factory/resources/SKILL.md`, and `tests/test_install.py`. Expose `100xprism-factory` via the package entry point. Declare the skill and SQLite migration files as package data in `pyproject.toml`. Keep the installed skill source in this repo and the generated copy under the user's Claude configuration. Add `.claude/skills/factory-dev/SKILL.md`, `scripts/dev_factory.py`, and an external development state path under `<Factory state root>/dev/<checkout key>/`.
 
 - [ ] Test first install in an isolated home, a byte-identical second install, upgrade of an unchanged Factory-owned file, and a conflict for a user-authored or locally modified file. Assert the conflicting bytes remain intact.
 - [ ] Test missing Docker CLI and an unreachable engine for both installation and the checkout launcher. Assert that these failures surface a specific setup error before creating any Factory database or replacing the skill. Stub Docker in offline tests.
 - [ ] Verify Docker readiness before setup writes. Implement a staged write followed by atomic replacement under an installer lock. Reject conflicting or symlinked destinations. Keep unrelated settings byte-identical.
 - [ ] Test that the dev launcher loads the checkout even if an installed Factory binary is on `PATH`. Assert that the state stays outside the checkout, output identifies the source root, and dev mode rejects worker launches, GitHub mutations, and deployments.
-- [ ] Run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_install.py -v`. In a fresh environment with Docker running, run `pipx install .`, then `100xprism-factory install`. Verify the generated skill path and version.
+- [ ] Run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_install.py -v`. In a fresh environment with Docker running, run `pipx install .`, then `100xprism-factory install`. Verify the generated skill path and version. When T03 lands, verify that the installed package can find its bundled migration and initialize an empty SQLite database from outside the checkout.
 
 ### T02 · Resolve repo and input
 
@@ -40,7 +40,7 @@ Create `src/prism_factory/repo.py`, `src/prism_factory/intake.py`, and `tests/te
 Create `src/prism_factory/store.py`, `src/prism_factory/plan.py`, `src/prism_factory/migrations/sqlite/0001_initial.sql`, and `tests/test_plan.py`. Extend `install.py` to provision SQLite and report readiness. Expose `plan draft --repo . --stdin --json`. Route live epic and task lookups through the repo-scoped store.
 
 - [ ] Test the checkout sample, stable IDs, a duplicate or cyclic dependency, unknown requirement references, missing or unknown acceptance check IDs, and an interrupted save. A failed validation leaves no partial revision.
-- [ ] Test a missing SQLite file, repeat install, an older schema, a failed migration, a read-only connection, and a fresh development checkout with its own SQLite store. Verify the runtime write probe rolls back its test data.
+- [ ] Test a missing SQLite file, repeat install, an older schema, a failed migration, absence of the expected migration in a built package, a read-only connection, and a fresh development checkout with its own SQLite store. Verify the runtime write probe rolls back its test data.
 - [ ] Create and migrate the default database before installation reports readiness. Persist the confirmed repo, plan, and initial event in one transaction. Remap proposed task references to unique task IDs. Store later revisions immutably and show the current revision in lookups.
 - [ ] Run all local tests. From Claude Code, demonstrate free text, the saved epic ID, and one saved task ID. Record stdout and the local draft evidence with credentials excluded.
 
@@ -72,7 +72,7 @@ Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tes
 
 Create `src/prism_factory/gates.py` and `tests/test_gates.py`. Use GitHub and runner interfaces from T04–T05.
 
-- [ ] Test a failed gate, wrong PR base, invalidated approval after a head change, a candidate-only change, denied human approval, duplicated CI failure, retry against the current PR head before merge, terminal cancellation with a new task ID for successor work, and failed post-merge regression that blocks dependents.
+- [ ] Test a failed gate, wrong PR base, invalidated approval after a head change, a candidate-only change, denied human approval, duplicated CI failure, retry against the current PR head before merge, an owner pause with confirmed shutdown, resume after a head change, terminal cancellation with a new task ID for successor work, and failed post-merge regression that blocks dependents.
 - [ ] Publish only a locally checked head. Maintain separate review and CI evidence, return one retry per new failed check, and require fresh checks after changes. Observe the human merge and verify its true target SHA before marking the task `verified`.
 - [ ] In the demo repo, fail one required CI check, fix it in the same task, get a fresh approval, and show that the task becomes `verified` after the human merge and regression. Confirm that the task leaves no owned Claude process or terminal running.
 
@@ -88,9 +88,10 @@ Create `src/prism_factory/scheduler.py` and `tests/test_scheduler.py`.
 
 ### T08 · Add event replay and cost attribution
 
-Create `src/prism_factory/dashboard.py`, `src/prism_factory/usage.py`, and `tests/test_dashboard.py` and `tests/test_usage.py`. Use the [dashboard layout](DASHBOARD-DESIGN.md) and its graph fixture. Render the orchestrator as the root and update task states and dependency blockers from committed events.
+Create `src/prism_factory/dashboard.py`, `src/prism_factory/usage.py`, and `tests/test_dashboard.py` and `tests/test_usage.py`. Use the [dashboard layout](DASHBOARD-DESIGN.md) and its graph fixture. Render the orchestrator as the root and update task states and dependency blockers from committed events using the EXEC-01 mapping in the dashboard design.
 
 - [ ] Test event ordering, replay from a snapshot cursor, redaction, an unknown cost source, unattributed intake later assigned to a feature, fractional cost precision, duplicate metering, and a $6 shared PR split equally across two features.
+- [ ] Report 100 cumulative tokens at checkpoint, 200 at handoff, and 250 at session exit for one invocation. Verify the total is 250 after duplicate and out-of-order replay. Cover omitted exit fields, a missing exit report, and a conflicting duplicate. Verify snapshot and replay agree.
 - [ ] Serve authenticated loopback status and events. Add a per-worktree view with context, invocation history, input, output, and cache tokens, active and waiting times, and spend. Include removed worktrees and distinguish unavailable values. Attach evidence links to each gate. Record each invocation once. Allocate shared PR spend by approved weights. Attribute unshared spend at the most specific verified scope and keep unknown costs and unattributed ownership visible.
 - [ ] In the three-task demo, confirm changes appear in the dashboard and that totals can be traced to individual invocations and rolled up without duplication.
 
@@ -103,7 +104,7 @@ Create `src/prism_factory/release.py` and `tests/test_release.py`. Add the provi
 - [ ] Test wrong digests, missing observations, insufficient samples, stale approvals, a failed rollback, and controller restart during deployment.
 - [ ] Pin the verified merged SHA, build one artifact, and register the deployment with protected CI. Record threshold breaches and delivered alert receipts. Restore the prior eligible digest under the approved policy and gather fresh samples.
 - [ ] Run the drill and independently verify the alert receipt and restored digest. The dashboard shows the full trace with the epic open for remediation.
-- [ ] Test a verified release with two clean owned worktrees, a dirty worktree, and an unrelated worktree. Remove only the clean owned worktrees and their matching temporary handoff files after persisting release evidence. Verify removed worktrees still show their telemetry in the dashboard. Test replay after an interrupted cleanup and retain worktrees during the rollback drill.
+- [ ] Test a verified release with two clean owned worktrees, a dirty worktree, and an unrelated worktree. Remove only the clean owned worktrees and their matching temporary handoff files after persisting release evidence. Verify removed worktrees still show their telemetry in the dashboard. Test replay after an interrupted cleanup and retain worktrees during the rollback drill. Test owner-requested cleanup of a cancelled task and of an abandoned attempt with no handoff. Preserve history and refuse removal of a dirty worktree, live lease, or worktree scheduled for reuse.
 
 **Production follow-up.** Select a service owner, release thresholds, and recovery procedure before adding canary and post-promotion windows. Use the attested staging artifact and the same evidence contract.
 

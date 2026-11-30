@@ -32,7 +32,7 @@ A Git worktree isolates checkout files. Enforced access needs a sandbox that kee
 
 ## Database provisioning
 
-Factory requires a reachable Docker Engine and one usable database backend. The local demo uses SQLite through Python. Docker readiness applies to either backend. Docker Compose is required for a Factory-managed PostgreSQL service. Factory install creates the database outside the checkout and applies bundled, versioned migrations. The first Factory invocation checks schema compatibility and write access before saving work. Core `100xprism init` continues to configure the project.
+Factory requires a reachable Docker Engine and one usable database backend. The local demo uses SQLite through Python. The project requires a running Docker Engine as a shared setup prerequisite for the Factory walkthrough, including M1. SQLite itself runs in Python. M1 starts no containers. This prerequisite means a SQLite-only demo still needs Docker running. Docker Compose is required for a Factory-managed PostgreSQL service. Factory install creates the database outside the checkout and applies bundled, versioned migrations. The first Factory invocation checks schema compatibility and write access before saving work. Core `100xprism init` continues to configure the project.
 
 The optional PostgreSQL backend uses the same logical records and its own migrations. When the operator selects PostgreSQL without an existing connection, Factory provisions a local, owned Docker Compose service with a persistent volume and a loopback endpoint. A configured server or container must pass readiness, schema, and application-write checks before the controller uses it. Backend choice persists and an unavailable store blocks writes. [SQLite](https://docs.python.org/3/library/sqlite3.html) · [PostgreSQL in Docker Compose](https://docs.docker.com/compose/how-tos/startup-order/)
 
@@ -79,20 +79,20 @@ Use the candidate supplied by GitHub for protected checks. If a project enables 
 
 Before rollout, record the eligible prior digest, alert destination, receipt criteria, health thresholds, sample floor, observation windows, and migration recovery policy. A breach blocks promotion. Protected CI restores the eligible baseline when policy permits and checks the restored digest plus fresh health samples. A failed recovery requires a human owner. A successful recovery leaves the epic open.
 
-After the approved target release passes its observation window, persist the verified release outcome, then schedule worktree cleanup for that epic. Remove each clean Factory-owned worktree with no active lease and a saved handoff. Delete its temporary handoff files after confirming worktree removal. Preserve dirty or disputed worktrees and show skipped or pending cleanup in the dashboard. A breach, rollback, or blocked release keeps the epic's remaining worktrees available for remediation.
+After the approved target release passes its observation window, persist the verified release outcome, then schedule worktree cleanup for that epic. Remove each clean Factory-owned worktree with no active lease and a saved handoff. Delete its temporary handoff files after confirming worktree removal. Preserve dirty or disputed worktrees and show skipped or pending cleanup in the dashboard. A breach, rollback, or blocked release keeps the epic's remaining worktrees available for remediation. An owner can explicitly close out an abandoned attempt and request cleanup under [REL-02](DESIGN.md#rel-02--clean-up-after-a-verified-release).
 
 ### Worktree history
 
 Keep each worktree's history in local SQLite, keyed by its stable ID. A new worktree receives a new ID even if its name or path is reused. Reusing a worktree for a retry adds a new attempt or invocation to its existing history. The controller records the approved brief, policy and source revisions, skill versions, redacted checkpoint summaries, session outcome, timing, token usage, and cost source. Capture provider-reported input, output, and cache counts when available.
 
-Separate active session time from elapsed wall time and time spent waiting for review, CI, or approval. Capture observed start and end times and preserve unknown usage or durations as unknown. Record available telemetry before acknowledging a handoff. Attach usage reported at session exit to the same invocation. On restart, reconcile incomplete invocations with available session results. Worktree removal records a cleanup event and timestamp. The history remains queryable for monitoring and later work.
+Separate active session time from elapsed wall time and time spent waiting for review, CI, or approval. Capture observed start and end times and preserve unknown usage or durations as unknown. Record available telemetry before acknowledging a handoff. Apply the same cumulative usage contract to checkpoint, handoff, and session-exit reports. On restart, reconcile incomplete invocations with available session results. Worktree removal records a cleanup event and timestamp. The history remains queryable for monitoring and later work.
 
 ## Dashboard
 
 ![Claude and GitHub send task and check updates to the Factory controller. The controller commits state, usage, and ordered events to SQLite. The dashboard API reads snapshots and later events to update task status, worktree telemetry, and spend.](diagrams/07-dashboard-metrics-flow.png)
 
 1. Claude sessions report checkpoints, timing, and available token usage. The controller polls GitHub for PR, CI, and deployment evidence.
-2. The controller validates and redacts each update. It commits the state change, any usage record, and an ordered event in one SQLite transaction. Event and invocation IDs prevent a repeated delivery from adding spend twice.
+2. The controller validates and redacts each update. It commits the state change, any updated invocation usage, and an ordered event in one SQLite transaction. Dashboard events carry usage revisions for upsert by invocation ID.
 3. The authenticated dashboard API reads the snapshot and its event cursor from the same database view. It groups usage by worktree, PR, feature, and product and derives wait times from state changes. The browser polls for committed events after that cursor. On reconnect, it resumes from the last sequence it applied.
 4. The dashboard shows current tasks, blockers, review and CI evidence, and elapsed time. It reads per-worktree context and usage from SQLite and shows spend per PR, feature, and product. Removed worktrees stay queryable.
 
@@ -100,13 +100,13 @@ The CLI and dashboard use the same committed state. Enforce repo-scoped access b
 
 ## Cost accounting
 
-Record one usage event per invocation with a dedupe key, timestamp, model, role, token counts, and cost source. Link the task attempt, PR, feature, and product when known. Keep provider-reported amounts, estimated costs, and unknown costs distinct. Store and sum at source precision, then round for display. Keep known spend with unresolved ownership visible as unattributed, including intake before a feature exists. Move its attribution to the feature when resolved without ingesting the event again. Record CI and infrastructure separately.
+Keep one metered usage record per invocation ID with a timestamp, model, role, token counts, and cost source. The runner normalizes provider reports to cumulative totals and assigns a durable report sequence per invocation. Each report replaces the previous value for each field it supplies. Keep the last known value for omitted fields, keyed by the latest accepted sequence for that field. Replayed or older values leave totals unchanged. If the same sequence supplies a conflicting value, retain the first value and record the conflict. An exit report supersedes earlier values for the fields it supplies. If it never arrives, retain the latest checkpoint figures and mark the record partial. Rollups sum invocation records. Link the task attempt, PR, feature, and product when known. Keep provider-reported amounts, estimated costs, and unknown costs distinct. Store and sum at source precision, then round for display. Keep known spend with unresolved ownership visible as unattributed, including intake before a feature exists. Move its attribution to the feature when resolved without ingesting the event again. Record CI and infrastructure separately.
 
 - **PR spend** includes implementation, review, and rework attributed to that PR.
 - **Feature spend** includes the feature's PR allocations and shared planning, abandoned work, and rollout activity. The epic is its delivery record.
 - **Product spend** includes feature allocations and product-wide work in a stated period.
 
-A shared PR uses allocation weights totaling 100%. Replayed usage events add no spend. Compare delivery time, review wait, rework, quality, and measured cost to a pre-Factory baseline.
+A shared PR uses allocation weights totaling 100%. Replaying a usage revision leaves spend unchanged. Compare delivery time, review wait, rework, quality, and measured cost to a pre-Factory baseline.
 
 ## Build sequence
 

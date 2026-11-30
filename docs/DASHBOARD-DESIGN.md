@@ -19,16 +19,18 @@ In the example, Checkout API passed and Checkout UI failed required CI on its se
 
 ### Task states
 
-| Label | Color | What it means |
-|---|---|---|
-| **Running** | Blue | A current attempt has an active, owned session. Show its role and active time. |
-| **Stopped** | Slate | A resumable attempt stopped and its process exit is confirmed. Show the stop reason and whether a retry is authorized. |
-| **Passed** | Green | The task is verified, including required regression on the merged commit. It can satisfy dependencies. |
-| **Failed** | Red | Required CI, review, regression, or the attempt failed and blocks progress. Show the failing evidence. |
-| **Retired** | Purple | The task was cancelled or superseded by an approved plan revision. Keep its evidence and successor link when present. |
-| **Waiting** | Amber | A dependency, worker slot, required check, or human approval is pending. Show the blocker. |
+Map the committed [EXEC-01](DESIGN.md#exec-01--one-task-through-a-human-merge) state and owned session activity to the graph.
 
-A retry gets a new attempt label. Its node shows the current state while earlier attempts stay in history. Only verified dependencies unlock waiting tasks.
+| Label | Color | Controller state and what to show |
+|---|---|---|
+| **Running** | Blue | `running` or `reviewing` with an active owned session. Show its role and active time. |
+| **Stopped** | Slate | `paused`. Show the owner pause and the action needed to resume. |
+| **Passed** | Green | `verified`. Show the required regression result for the merged commit. |
+| **Failed** | Red | `blocked`. Show the decision and failing evidence. |
+| **Retired** | Purple | `cancelled`. Show the cancellation reason and successor link when superseded. |
+| **Waiting** | Amber | `queued`, `running` or `reviewing` between sessions, `waiting_ci`, `awaiting_human_merge`, or `merged_waiting_regression`. Show the dependency, worker slot, review, check, approval, or recovery action that is pending. |
+
+A normal handoff can exit a session while the task stays Waiting for CI. A pending owner pause keeps the current label with a shutdown reason until the controller commits `paused`. A retry gets a new attempt label. Its node shows the current state while earlier attempts stay in history. Only verified dependencies unlock waiting tasks.
 
 ## Other views
 
@@ -47,6 +49,6 @@ Use a light canvas with the graph taking most of the width and the evidence pane
 ## Implementation acceptance
 
 - [ ] The fixture shows the orchestrator root, all six task states, the failed candidate SHA, and the downstream dependency waiting on the failed task.
-- [ ] A retry, successful gate, or stopped session updates the affected node and dependency edges while preserving selection and focus.
+- [ ] Replay the state-to-label mapping, including a live reviewer, a handoff waiting on CI, an owner pause after confirmed exit, a retry, a successful gate, and cancellation with a successor. Updates preserve selection and focus.
 - [ ] Worktree history remains available after cleanup. Unknown amounts and replayed usage remain correctly counted.
 - [ ] Keyboard and narrow-screen layouts keep the graph, blocker, and evidence usable.
