@@ -187,6 +187,39 @@ class ApprovalTests(ApprovalTestCase):
         self.assertEqual(len(self.gh.issues), 3, "the timed-out issue is adopted, not duplicated")
         self.assertEqual(sorted(out["issues"].values()), sorted(self.gh.issues))
 
+    def test_marker_is_not_searched_on_first_attempt(self):
+        self.publish()
+        self.gh.merge(1)
+        self.sync()
+        searches = [c for c in self.gh.calls if c[0] in ("find_issue_by_marker", "find_pr_by_head")]
+        self.assertEqual(searches, [], "a first attempt never adopts a pre-existing remote item")
+
+    def test_issue_planted_by_someone_else_is_never_adopted(self):
+        self.publish()
+        self.gh.merge(1)
+        self.gh.timeout_after_create.add("create_issue")
+        with self.assertRaises(GitHubTimeout):
+            self.sync()
+        planted = next(iter(self.gh.issues.values()))
+        self.gh.issues[planted.number] = replace(planted, author="attacker")
+        with self.assertRaises(Conflict) as caught:
+            self.sync()
+        self.assertEqual(caught.exception.code, "untrusted_issue")
+        linked = self.store.conn.execute("SELECT COUNT(*) FROM tasks WHERE issue_number IS NOT NULL").fetchone()[0]
+        self.assertEqual(linked, 0)
+
+    def test_foreign_or_fork_plan_pr_is_never_adopted(self):
+        self.gh.timeout_after_create.add("create_pr")
+        with self.assertRaises(GitHubTimeout):
+            self.publish()
+        self.gh.prs[1] = replace(self.gh.prs[1], author="attacker")
+        with self.assertRaises(Conflict) as caught:
+            self.publish()
+        self.assertEqual(caught.exception.code, "untrusted_pr")
+        self.gh.prs[1] = replace(self.gh.prs[1], author="factory-bot", cross_repository=True)
+        out = self.publish()  # the fork PR is ignored and Factory opens its own
+        self.assertNotEqual(out["plan_pr"], 1)
+
     def test_issues_only_after_approval(self):
         with self.assertRaises(Conflict) as caught:
             reconcile_issues(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-1")
@@ -280,10 +313,12 @@ class GhCliTests(IsolatedTestCase):
         log = self.tmp / "log.json"
         self.fake_gh(
             "import json, sys\n"
-            f"json.dump({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}, open({str(log)!r}, 'w'))\n"
+            "a = sys.argv[1:]\n"
+            "if a[:2] == ['api', 'user']:\n    print('factory-bot'); sys.exit(0)\n"
+            f"json.dump({{'argv': a, 'stdin': sys.stdin.read()}}, open({str(log)!r}, 'w'))\n"
             "print('https://github.com/example/checkout/issues/42')\n")
         issue = GhCli("example/checkout").create_issue("T $(x)", "body `rm -rf`", labels=["factory"])
-        self.assertEqual(issue.number, 42)
+        self.assertEqual((issue.number, issue.author), (42, "factory-bot"))
         call = json.loads(log.read_text())
         self.assertEqual(call["argv"][:6], ["issue", "create", "--repo", "example/checkout", "--title", "T $(x)"])
         self.assertIn("--label", call["argv"])
@@ -334,7 +369,7 @@ class GhCliTests(IsolatedTestCase):
         with self.assertRaises(GitHubTimeout):
             GhCli("example/checkout", timeout=0.5).get_pr(1)
 
-    def test_publish_file_uses_a_temporary_worktree(self):
+    def test_publish_file_never_touches_a_working_tree(self):
         from support import git
 
         remote = self.tmp / "remote.git"
@@ -342,14 +377,30 @@ class GhCliTests(IsolatedTestCase):
         repo = make_repo(self.tmp / "checkout", origin=str(remote))
         git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         (repo / "dirty.txt").write_text("operator's uncommitted work\n")
+        # A symlinked directory at the target path must not redirect the write.
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (repo / ".factory").symlink_to(outside, target_is_directory=True)
+        git(repo, "add", ".factory")
+        git(repo, "commit", "-qm", "symlink")
+        git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         gh = GhCli("example/checkout")
+        for bad in ("/etc/passwd", "../x", "a/../../x", ".git/config", "a//b", "a/", "a/./b"):
+            with self.subTest(path=bad), self.assertRaises(Conflict):
+                gh.publish_file(root=repo, base="main", branch="b", path=bad, content="x", message="m")
+        (repo / ".factory").unlink()
+        git(repo, "rm", "-q", "--cached", ".factory")
+        git(repo, "commit", "-qm", "drop symlink")
+        git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         sha = gh.publish_file(root=repo, base="main", branch="factory/plan/epic-1-r1",
                               path=".factory/plans/EPIC-1.json", content="{}\n", message="plan: EPIC-1 revision 1")
         self.assertEqual(git(remote, "rev-parse", "factory/plan/epic-1-r1"), sha)
         self.assertEqual(git(remote, "show", f"{sha}:.factory/plans/EPIC-1.json"), "{}")
         self.assertEqual((repo / "dirty.txt").read_text(), "operator's uncommitted work\n")
         self.assertFalse((repo / ".factory").exists())
+        self.assertEqual(list(outside.iterdir()), [], "nothing written through the old symlink")
         self.assertEqual(git(repo, "worktree", "list").count("\n"), 0)
+        self.assertEqual(git(repo, "status", "--porcelain"), "?? dirty.txt")
         gh.push_branch(root=repo, sha=sha, branch="copy")
         self.assertEqual(git(remote, "rev-parse", "copy"), sha)
         with self.assertRaises(FactoryError):

@@ -17,8 +17,9 @@ def fake_sha(*parts: object) -> str:
 class FakeGitHub:
     """Enough of GitHub for plan approval, task PRs, checks, and merges."""
 
-    def __init__(self, repo: str = "github.com/example/checkout"):
+    def __init__(self, repo: str = "github.com/example/checkout", viewer: str = "factory-bot"):
         self.repo = repo
+        self.login = viewer
         self.slug = repo.split("/", 1)[1]
         self._numbers = itertools.count(1)
         self.issues: dict[int, Issue] = {}
@@ -41,6 +42,9 @@ class FakeGitHub:
     def _url(self, kind: str, number: int) -> str:
         return f"https://github.com/{self.slug}/{kind}/{number}"
 
+    def viewer(self) -> str:
+        return self.login
+
     # issues
     def find_issue_by_marker(self, op_key: str) -> Issue | None:
         self._maybe_fail("find_issue_by_marker")
@@ -52,7 +56,7 @@ class FakeGitHub:
     def create_issue(self, title: str, body: str, labels=None) -> Issue:
         self._maybe_fail("create_issue")
         number = next(self._numbers)
-        issue = Issue(number, title, body, self._url("issues", number))
+        issue = Issue(number, title, body, self._url("issues", number), author=self.login)
         self.issues[number] = issue
         if "create_issue" in self.timeout_after_create:
             self.timeout_after_create.discard("create_issue")
@@ -75,7 +79,7 @@ class FakeGitHub:
         self._maybe_fail("create_pr")
         number = next(self._numbers)
         pr = PullRequest(number, "OPEN", base, head, self.branches.get(head, fake_sha(head)), None,
-                         self._url("pull", number), self.repo, extra={"title": title, "body": body})
+                         self._url("pull", number), self.repo, author=self.login, extra={"title": title, "body": body})
         self.prs[number] = pr
         if "create_pr" in self.timeout_after_create:
             self.timeout_after_create.discard("create_pr")

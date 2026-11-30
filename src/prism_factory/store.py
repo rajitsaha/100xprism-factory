@@ -377,9 +377,15 @@ class Store:
 
 def begin_action(store: "Store", *, repo_id: int, op_key: str, kind: str, target: str,
                  detail: dict | None = None) -> dict:
-    """Persist (or load) an external action before performing it."""
+    """Persist (or load) an external action before performing it.
+
+    The result's ``prior_attempt`` is True when the action already existed,
+    i.e. an earlier attempt may have reached GitHub with an unknown outcome.
+    Only then may a caller reconcile by searching for a remote marker.
+    """
     with store.transaction() as conn:
         row = conn.execute("SELECT * FROM external_actions WHERE op_key = ?", (op_key,)).fetchone()
+        prior = row is not None
         if row is None:
             now = utcnow()
             conn.execute(
@@ -390,7 +396,7 @@ def begin_action(store: "Store", *, repo_id: int, op_key: str, kind: str, target
             Store.append_event(conn, "external_action.intent", repo_id=repo_id, entity_type=kind, entity_id=target,
                                payload={"op_key": op_key})
             row = conn.execute("SELECT * FROM external_actions WHERE op_key = ?", (op_key,)).fetchone()
-    return dict(row)
+    return {**dict(row), "prior_attempt": prior}
 
 
 def finish_action(conn: sqlite3.Connection, op_key: str, *, status: str, remote_id: str | None = None,

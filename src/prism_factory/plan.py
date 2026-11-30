@@ -471,8 +471,12 @@ def publish_plan(store: Store, gh, lock, *, repo: str, root, epic_id: str) -> di
     pr = None
     if action["status"] == "done" and action["remote_id"]:
         pr = gh.get_pr(int(action["remote_id"]))
-    if pr is None:
-        pr = gh.find_pr_by_head(branch)  # reconcile an ambiguous earlier attempt
+    elif action["prior_attempt"]:
+        # An earlier attempt may have opened the PR before failing. Adopt it
+        # only if Factory's own identity opened it from this repository.
+        found = gh.find_pr_by_head(branch)
+        if found is not None and _owned_pr(gh, found, repo, branch):
+            pr = found
     if pr is None:
         artifact = plan_artifact(doc)
         gh.publish_file(root=root, base=doc["target_branch"], branch=branch, path=plan_artifact_path(epic_id),
@@ -491,6 +495,23 @@ def publish_plan(store: Store, gh, lock, *, repo: str, root, epic_id: str) -> di
                            payload={"revision": revision, "pr": pr.number, "url": pr.url})
     return {"epic_id": epic_id, "revision": revision, "plan_pr": pr.number, "url": pr.url,
             "plan_status": "awaiting_approval"}
+
+
+def _owned_pr(gh, pr, repo: str, branch: str) -> bool:
+    if pr.cross_repository or pr.repo != repo or pr.head_ref != branch:
+        return False
+    if pr.author != gh.viewer():
+        raise Conflict("untrusted_pr", f"PR #{pr.number} on {branch} was not opened by Factory "
+                       f"({pr.author!r}); close it or delete the branch, then retry.", pr=pr.number)
+    return True
+
+
+def _owned_issue(gh, issue, op_key: str) -> bool:
+    if issue.author != gh.viewer():
+        raise Conflict("untrusted_issue", f"Issue #{issue.number} carries Factory's marker for {op_key} but was not "
+                       f"created by Factory ({issue.author!r}). Remove the marker or close it, then retry.",
+                       issue=issue.number)
+    return True
 
 
 def verify_approval(store: Store, gh, *, repo: str, epic_id: str, pr_number: int | None = None) -> dict:
@@ -581,7 +602,12 @@ def reconcile_issues(store: Store, gh, lock, *, repo: str, epic_id: str) -> dict
         if action["status"] == "done" and action["remote_id"]:
             number = int(action["remote_id"])
         else:
-            issue = gh.find_issue_by_marker(op_key)  # an earlier attempt may have created it
+            issue = None
+            if action["prior_attempt"]:
+                # An earlier attempt may have created it before timing out.
+                found = gh.find_issue_by_marker(op_key)
+                if found is not None and _owned_issue(gh, found, op_key):
+                    issue = found
             if issue is None:
                 checks = sorted({c for rid in task["requirement_ids"] for c in reqs[rid]["acceptance_check_ids"]})
                 deps = ", ".join(task["depends_on"]) or "none"

@@ -47,6 +47,8 @@ class PullRequest:
     merged_by: str | None = None
     review_decision: str | None = None
     mergeable: str | None = None
+    author: str | None = None
+    cross_repository: bool = False
     extra: dict = field(default_factory=dict)
 
     @property
@@ -61,6 +63,7 @@ class Issue:
     body: str
     url: str
     state: str = "OPEN"
+    author: str | None = None
 
 
 @dataclass
@@ -74,6 +77,8 @@ class CheckRun:
 
 
 class GitHub(Protocol):
+    def viewer(self) -> str: ...
+
     def find_issue_by_marker(self, op_key: str) -> Issue | None: ...
 
     def create_issue(self, title: str, body: str, labels: list[str] | None = None) -> Issue: ...
@@ -88,11 +93,17 @@ class GitHub(Protocol):
 
     def publish_file(self, *, root: Path, base: str, branch: str, path: str, content: str, message: str) -> str: ...
 
-    def check_runs(self, sha: str) -> list[CheckRun]: ...
-
-    def latest_review(self, number: int, head_sha: str) -> str | None: ...
-
     def push_branch(self, *, root: Path, sha: str, branch: str) -> None: ...
+
+
+_SAFE_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.?(?:/|$))[A-Za-z0-9._/-]+$")
+
+
+def validate_repo_path(path: str) -> str:
+    """Reject absolute, traversing, or unusual repo-relative paths."""
+    if not _SAFE_PATH.match(path) or "//" in path or path.endswith("/") or path.startswith(".git/") or path == ".git":
+        raise Conflict("unsafe_path", f"Refusing to publish to {path!r}.")
+    return path
 
 
 def _gh_binary() -> str:
@@ -108,6 +119,7 @@ class GhCli:
         self.slug = repo_slug
         self.canonical = f"github.com/{repo_slug.lower()}"
         self.timeout = timeout
+        self._viewer: str | None = None
 
     # -------------------------------------------------------------- plumbing
 
@@ -129,22 +141,41 @@ class GhCli:
         return json.loads(out) if out.strip() else None
 
     @staticmethod
-    def _git(root: Path, *args: str) -> str:
-        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-        proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, env=env,
+    def _git(root: Path, *args: str, env: dict | None = None) -> str:
+        full_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
+        proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, env=full_env,
                               timeout=120, check=False, stdin=subprocess.DEVNULL)
         if proc.returncode != 0:
             raise FactoryError("git_error", f"git {args[0]} failed: {proc.stderr.strip()[:500]}")
         return proc.stdout.strip()
 
+    @staticmethod
+    def _git_input(root: Path, data: str, *args: str) -> str:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        proc = subprocess.run(["git", "-C", str(root), *args], input=data, capture_output=True, text=True, env=env,
+                              timeout=120, check=False)
+        if proc.returncode != 0:
+            raise FactoryError("git_error", f"git {args[0]} failed: {proc.stderr.strip()[:500]}")
+        return proc.stdout.strip()
+
+    def viewer(self) -> str:
+        """Login of the authenticated GitHub identity Factory writes as."""
+        if self._viewer is None:
+            login = self._run(["api", "user", "--jq", ".login"]).strip()
+            if not login:
+                raise Conflict("gh_unauthenticated", "gh is not authenticated; run `gh auth login`.")
+            self._viewer = login
+        return self._viewer
+
     # ---------------------------------------------------------------- issues
 
     def find_issue_by_marker(self, op_key: str) -> Issue | None:
         rows = self._json(["issue", "list", "--repo", self.slug, "--state", "all", "--limit", "100",
-                           "--search", f'"factory:op={op_key}" in:body', "--json", "number,title,body,url,state"]) or []
+                           "--search", f'"factory:op={op_key}" in:body', "--json", "number,title,body,url,state,author"]) or []
         for row in rows:
             if marker(op_key) in (row.get("body") or ""):
-                return Issue(row["number"], row["title"], row["body"], row["url"], row.get("state", "OPEN"))
+                return Issue(row["number"], row["title"], row["body"], row["url"], row.get("state", "OPEN"),
+                             (row.get("author") or {}).get("login"))
         return None
 
     def create_issue(self, title: str, body: str, labels: list[str] | None = None) -> Issue:
@@ -153,11 +184,12 @@ class GhCli:
             args += ["--label", label]
         url = self._run(args, stdin=body).strip().splitlines()[-1]
         number = int(url.rstrip("/").rsplit("/", 1)[-1])
-        return Issue(number, title, body, url)
+        return Issue(number, title, body, url, author=self.viewer())
 
     # ------------------------------------------------------------------- PRs
 
-    _PR_FIELDS = "number,state,baseRefName,headRefName,headRefOid,mergeCommit,url,mergedBy,reviewDecision,mergeable"
+    _PR_FIELDS = ("number,state,baseRefName,headRefName,headRefOid,mergeCommit,url,mergedBy,reviewDecision,"
+                  "mergeable,author,isCrossRepository")
 
     def _pr(self, row: dict) -> PullRequest:
         url = row["url"]
@@ -166,7 +198,8 @@ class GhCli:
         merge = (row.get("mergeCommit") or {}).get("oid")
         merged_by = (row.get("mergedBy") or {}).get("login")
         return PullRequest(row["number"], row["state"], row["baseRefName"], row["headRefName"], row["headRefOid"],
-                           merge, url, repo, merged_by, row.get("reviewDecision"), row.get("mergeable"))
+                           merge, url, repo, merged_by, row.get("reviewDecision"), row.get("mergeable"),
+                           (row.get("author") or {}).get("login"), bool(row.get("isCrossRepository")))
 
     def get_pr(self, number: int) -> PullRequest:
         return self._pr(self._json(["pr", "view", str(int(number)), "--repo", self.slug, "--json", self._PR_FIELDS]))
@@ -206,24 +239,29 @@ class GhCli:
     def publish_file(self, *, root: Path, base: str, branch: str, path: str, content: str, message: str) -> str:
         """Commit ``content`` at ``path`` on top of ``origin/<base>`` and push ``branch``.
 
-        Uses a temporary detached worktree so the operator's checkout is never touched.
+        Built entirely with Git plumbing (blob, temporary index, tree, commit),
+        so nothing is written to any working tree and no symlink is followed.
         """
+        validate_repo_path(path)
         self._git(root, "fetch", "--quiet", "origin", f"refs/heads/{base}")
-        tmp = Path(tempfile.mkdtemp(prefix="factory-publish-"))
-        work = tmp / "wt"
-        self._git(root, "worktree", "add", "--quiet", "--detach", str(work), "FETCH_HEAD")
+        parent = self._git(root, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        blob = self._git_input(root, content, "hash-object", "-w", "--stdin")
+        fd, index = tempfile.mkstemp(prefix="factory-index-")
+        os.close(fd)
+        os.unlink(index)
         try:
-            target = work / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-            self._git(work, "add", "--", path)
-            self._git(work, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", message)
-            sha = self._git(work, "rev-parse", "HEAD")
-            self._git(work, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}")
-            return sha
+            env = {"GIT_INDEX_FILE": index}
+            self._git(root, "read-tree", parent, env=env)
+            self._git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+            tree = self._git(root, "write-tree", env=env)
         finally:
-            self._git(root, "worktree", "remove", "--force", str(work))
-            shutil.rmtree(tmp, ignore_errors=True)
+            if os.path.exists(index):
+                os.unlink(index)
+        sha = self._git_input(root, message + "\n", "-c", "user.name=100xPrism Factory",
+                              "-c", "user.email=factory@users.noreply.github.com", "commit-tree", tree, "-p", parent,
+                              "-F", "-")
+        self._git(root, "push", "--quiet", "origin", f"{sha}:refs/heads/{branch}")
+        return sha
 
     def push_branch(self, *, root: Path, sha: str, branch: str) -> None:
         self._git(root, "push", "--quiet", "origin", f"{sha}:refs/heads/{branch}")
