@@ -445,6 +445,7 @@ class Runner:
             event = self._event(conn, "handoff.accepted", "task", task["task_id"],
                                 {"invocation_id": invocation_id, "role": inv["role"], "result": doc["result"],
                                  "sha": sha, "next_action": doc["next_action"], "attempt_id": attempt["id"]})
+        self._meter(invocation_id, "handoff", doc)  # telemetry is recorded before acknowledging
         self.notifier(event)  # supervisor learns from the committed event
         result = {"accepted": True, "replay": False, "invocation_id": invocation_id, "result": doc["result"],
                   "sha": sha, "event_seq": event["seq"], "document": doc}
@@ -474,7 +475,42 @@ class Runner:
             self._event(conn, "attempt.checkpoint", "task", attempt["task_id"],
                         redact({"invocation_id": invocation_id, "step": doc.get("step"), "sha": doc.get("sha"),
                                 "seq": doc.get("seq")}))
+        self._meter(invocation_id, "checkpoint", doc)
         return doc
+
+    def _meter(self, invocation_id: str, kind: str, doc: dict) -> None:
+        """Record a session's cumulative usage report, if it included one."""
+        from . import usage
+
+        fields = doc.get("usage") if isinstance(doc.get("usage"), dict) else None
+        if not fields:
+            return
+        seq = doc.get("usage_seq") if isinstance(doc.get("usage_seq"), int) else None
+        try:
+            usage.report(self.store, invocation_id, kind=kind, fields=fields, seq=seq,
+                         cost_source=doc.get("cost_source") if doc.get("cost_source") in usage.COST_SOURCES else None)
+        except InvalidInput:
+            with self.store.transaction() as conn:
+                self._event(conn, "usage.rejected", "invocation", invocation_id, {"kind": kind})
+
+    def _meter_exit(self, invocation_id: str) -> None:
+        """Read Claude's final result (usage and cost) from the session log, if present."""
+        from . import usage
+
+        inv = self._invocation(invocation_id)
+        log = Path(inv["inbox"]) / "session.log"
+        try:
+            text = log.read_text(encoding="utf-8", errors="replace")[-200_000:] if log.is_file() else ""
+        except OSError:
+            text = ""
+        result = usage.parse_claude_result(text)
+        if result is None:
+            return  # the record stays partial with the latest checkpoint/handoff figures
+        try:
+            usage.report(self.store, invocation_id, kind="exit", fields=result["fields"], cost_source="provider",
+                         model=result["model"])
+        except InvalidInput:
+            pass
 
     # ----------------------------------------------------------- shutdown
 
@@ -501,9 +537,13 @@ class Runner:
                     " status = CASE WHEN status IN ('starting', 'running') THEN 'exited' ELSE status END,"
                     " ended_at = COALESCE(ended_at, ?) WHERE id = ?", (exit_code, self.clock(), invocation_id))
                 self._event(conn, "session.exited", "invocation", invocation_id, {"steps": outcome["steps"]})
+                exited = True
             else:
+                exited = False
                 conn.execute("UPDATE invocations SET cleanup_status = 'pending' WHERE id = ?", (invocation_id,))
                 self._event(conn, "session.cleanup_pending", "invocation", invocation_id, {"steps": outcome["steps"]})
+        if exited:
+            self._meter_exit(invocation_id)
         return outcome
 
     # ----------------------------------------------------------- timeouts and recovery

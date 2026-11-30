@@ -286,6 +286,44 @@ def _run(ctx: Context, args) -> dict:
                         states=out["states"], blockers=out["blockers"], launched=out["launched"])
 
 
+@command("status")
+def _status(ctx: Context, args) -> dict:
+    from .dashboard import snapshot
+    from .repo import discover_repo
+
+    repo = discover_repo(args.repo)
+    store = _open_store(ctx)
+    try:
+        snap = snapshot(store, repo.canonical, args.epic_id)
+    finally:
+        store.close()
+    return envelope(ctx, "ok", "status", **snap)
+
+
+@command("dashboard")
+def _dashboard(ctx: Context, args) -> dict:
+    from .dashboard import DashboardServer
+    from .repo import discover_repo
+
+    repo = discover_repo(args.repo)
+    _open_store(ctx).close()  # readiness check
+    server = DashboardServer(ctx.database_path, repo=repo.canonical, epic_id=args.epic_id, port=args.port)
+    diag(f"Factory dashboard for {args.epic_id}: {server.url}")
+    diag("The token in the URL fragment authorizes this browser; keep it private. Ctrl-C stops the server.")
+    if args.max_seconds is not None:  # for tests and scripted runs
+        server.start()
+        import time
+
+        time.sleep(args.max_seconds)
+        server.stop()
+    else:  # pragma: no cover - interactive
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.stop()
+    return envelope(ctx, "ok", "dashboard_stopped", url=server.url.split("#")[0], port=server.port)
+
+
 def _sleeper(interval: float):
     import time
 
@@ -408,6 +446,19 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "retry":
             p.set_defaults(owner_required=True)
         p.set_defaults(handler="task.start" if name == "run" else f"task.{name}")
+
+    p = sub.add_parser("status", help="Print the dashboard snapshot for an epic")
+    p.add_argument("epic_id", type=_epic_arg)
+    p.add_argument("--repo", default=".")
+    p.add_argument("--json", action="store_true", help="JSON output (always on)")
+    p.set_defaults(handler="status")
+
+    p = sub.add_parser("dashboard", help="Serve the live dashboard on 127.0.0.1")
+    p.add_argument("epic_id", type=_epic_arg)
+    p.add_argument("--repo", default=".")
+    p.add_argument("--port", type=int, default=0)
+    p.add_argument("--max-seconds", type=float, default=None, help=argparse.SUPPRESS)
+    p.set_defaults(handler="dashboard")
 
     p = sub.add_parser("run", help="Drive an approved epic until every task is verified")
     p.add_argument("epic_id", type=_epic_arg)
