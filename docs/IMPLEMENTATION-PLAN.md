@@ -88,7 +88,7 @@ Create `src/prism_factory/scheduler.py` and `tests/test_scheduler.py`.
 
 ### T08 · Add event replay and cost attribution
 
-Create `src/prism_factory/dashboard.py`, `src/prism_factory/usage.py`, and `tests/test_dashboard.py` and `tests/test_usage.py`. Use the [dashboard layout](DASHBOARD-DESIGN.md) and its blocked-state fixture.
+Create `src/prism_factory/dashboard.py`, `src/prism_factory/usage.py`, and `tests/test_dashboard.py` and `tests/test_usage.py`. Use the [dashboard layout](DASHBOARD-DESIGN.md) and its graph fixture. Render the orchestrator as the root and update task states and dependency blockers from committed events.
 
 - [ ] Test event ordering, replay from a snapshot cursor, redaction, an unknown cost source, unattributed intake later assigned to a feature, fractional cost precision, duplicate metering, and a $6 shared PR split equally across two features.
 - [ ] Serve authenticated loopback status and events. Add a per-worktree view with context, invocation history, input, output, and cache tokens, active and waiting times, and spend. Include removed worktrees and distinguish unavailable values. Attach evidence links to each gate. Record each invocation once. Allocate shared PR spend by approved weights. Attribute unshared spend at the most specific verified scope and keep unknown costs and unattributed ownership visible.

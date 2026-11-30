@@ -96,7 +96,7 @@ Separate active session time from elapsed wall time and time spent waiting for r
 3. The authenticated dashboard API reads the snapshot and its event cursor from the same database view. It groups usage by worktree, PR, feature, and product and derives wait times from state changes. The browser polls for committed events after that cursor. On reconnect, it resumes from the last sequence it applied.
 4. The dashboard shows current tasks, blockers, review and CI evidence, and elapsed time. It reads per-worktree context and usage from SQLite and shows spend per PR, feature, and product. Removed worktrees stay queryable.
 
-The CLI and dashboard use the same committed state. Enforce repo-scoped access before hosting for multiple users. The [dashboard layout](DASHBOARD-DESIGN.md) shows the epic, worktree, evidence, and spend views.
+The CLI and dashboard use the same committed state. Enforce repo-scoped access before hosting for multiple users. The [dashboard layout](DASHBOARD-DESIGN.md) starts at the orchestrator and shows live task states, dependency blockers, worktree evidence, and spend.
 
 ## Cost accounting
 
