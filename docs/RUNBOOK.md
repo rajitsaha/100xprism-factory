@@ -1,0 +1,83 @@
+# Factory runbook
+
+This runbook takes one feature from intake to a verified staging release and a recovery drill, using the commands Factory ships. The [design specification](DESIGN.md) defines the behavior and the [architecture](ARCHITECTURE.md) defines the boundaries. Every command prints one JSON object on stdout and diagnostics on stderr. Exit codes are 0 ok, 2 invalid input, 3 conflict, 4 not found, and 1 unexpected.
+
+## 1 · Install
+
+Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login`), Claude Code, and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
+
+```bash
+pipx install .                       # from a checkout of this repo
+100xprism-factory install            # /factory skill + SQLite schema, after a Docker check
+cd /path/to/project && 100xprism init
+100xprism-factory doctor --repo . --json
+```
+
+PostgreSQL is optional. Install the extra (`pipx inject 100xprism-factory 'psycopg[binary]'`), then run one of these:
+
+```bash
+100xprism-factory install --database postgres                         # Factory-managed Compose service
+FACTORY_DATABASE_URL=postgresql://… 100xprism-factory install --database postgres   # a configured server
+```
+
+## 2 · Intake and the plan
+
+In Claude Code, run `/factory <feature request>`. The skill interviews you and saves a draft. The equivalent CLI commands follow.
+
+```bash
+100xprism-factory intake --repo . --stdin --json <<< "Show whether card payments are available"
+100xprism-factory plan draft --repo . --stdin --confirm-repo github.com/<owner>/<repo> < draft.json
+100xprism-factory plan publish EPIC-1 --repo .     # opens the plan PR (.factory/plans/EPIC-1.json)
+# A human reviews and merges the plan PR.
+100xprism-factory plan sync EPIC-1 --repo .        # verifies the merged artifact and creates one issue per task
+```
+
+A draft can pin a `policy` with these keys: `max_parallel`, `fix_budget`, `required_checks`, `regression_checks`, and `check_app`. Merges are always done by a human.
+
+## 3 · Build
+
+Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. Each session gets a private Claude config directory inside its inbox, so your `~/.claude` is never writable to it.
+
+```bash
+100xprism-factory run EPIC-1 --repo . --interval 30          # reconcile, advance gates, and schedule until verified
+100xprism-factory dashboard EPIC-1 --repo .                  # loopback URL with a one-time token
+100xprism-factory status EPIC-1 --repo .                     # the same snapshot as JSON
+```
+
+Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A task becomes `verified` only after a human merges the approved head into the target and regression passes on the merged SHA.
+
+Owner controls:
+
+```bash
+100xprism-factory task pause TASK-3 --repo .
+100xprism-factory task resume TASK-3 --repo .
+100xprism-factory task retry TASK-3 --repo . --owner <you>        # a blocked task (fix budget exhausted, failed regression)
+100xprism-factory task cancel TASK-3 --repo . --reason "…" [--successor TASK-9]
+```
+
+## 4 · Stage, drill, and clean up
+
+Write an approved release policy, for example:
+
+```json
+{"target": "staging", "health_endpoint": "http://127.0.0.1:{port}/health", "max_error_rate": 0.2,
+ "sample_floor": 5, "sample_interval": 1, "alert_destination": "file:/var/log/factory/alerts.jsonl",
+ "receipt_criteria": "alert line present in the sink", "recovery": "rollback_to_baseline",
+ "approved_by": "release-owner", "approved_at": "2026-11-30T12:00:00Z", "valid_for_seconds": 86400,
+ "base_image": "postgres:16-alpine", "port": 18080}
+```
+
+```bash
+100xprism-factory release baseline EPIC-1 --repo . --policy policy.json --sha <prior eligible commit>
+100xprism-factory release drill EPIC-1 --repo . --policy policy.json    # breach → alert receipt → restore baseline
+100xprism-factory release stage EPIC-1 --repo . --policy policy.json    # a verified release also runs REL-02 cleanup
+100xprism-factory release status EPIC-1 --repo .
+100xprism-factory cleanup EPIC-1 --repo .                               # REL-02 after a verified release
+100xprism-factory cleanup --task TASK-9 --repo .                        # owner cleanup of a cancelled or abandoned task
+```
+
+The built-in `DockerProvider` deploys one image per pinned SHA to a local container. It records the deployment, the measured breach, the alert receipt (verified by re-reading the sink), the restored baseline digest, and fresh samples. Registering the deployment with protected CI belongs in the target repo's workflow, in a protected `staging` environment. Production promotion follows only after the staging drill passes.
+
+## Development mode
+
+From a checkout, `/factory-dev` (or `python3 scripts/dev_factory.py …`) runs this source with a separate per-checkout store under `<state root>/dev/<checkout key>/`. Development mode accepts only local intake and draft actions.

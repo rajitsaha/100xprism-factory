@@ -1,8 +1,8 @@
 # Contributing to 100xPrism Factory
 
-This guide specifies the planned contributor workflow. The Claude skill, launcher, and automated tests become runnable as the first implementation milestone (M1) lands.
+This guide covers the contributor workflow: the checkout skill, the launcher, and the automated tests.
 
-## Planned Claude Code smoke test
+## Claude Code smoke test
 
 Use macOS or Linux with Git, Python 3.11+ with SQLite support, Claude Code, 100xPrism, and a running Docker Engine.
 
@@ -23,15 +23,15 @@ Choose **Claude Code** in `100xprism init`. In Claude Code, run the skill shippe
 
 Save a draft, then use its actual IDs with `/factory-dev <epic ID>` and `/factory-dev <task ID>`. The development skill stores drafts in a per-checkout directory under the user's Factory state root, outside the checkout. Development mode is local-only. Tests that write to GitHub or deploy use a separate disposable repo with explicitly approved credentials.
 
-## Planned automated tests
+## Automated tests
 
-After the M1 tests land, run from the repo root:
+Run from the repo root:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The automated suite runs with a temporary home, disposable Git fixtures, and fake Claude and GitHub adapters where needed. The offline test suite uses a stub Docker readiness check. The manual Claude smoke test requires a running engine. The separate Claude Code smoke test verifies that the project skill can load, invoke the checkout, and reopen its saved draft.
+The automated suite runs with a temporary home, disposable Git fixtures, a scripted stand-in for Claude sessions, and a fake GitHub. The offline suite uses a stub Docker readiness check. The sandbox enforcement tests run under the real OS sandbox (Seatbelt on macOS, bubblewrap on Linux CI). The dashboard UI logic runs under `node --test` when Node is installed. The PostgreSQL tests and the real Docker staging drill run when psycopg, Docker, and the local `postgres:16-alpine` image are present. The manual Claude smoke test requires a running engine. The separate Claude Code smoke test verifies that the project skill can load, invoke the checkout, and reopen its saved draft.
 
 ## Submit a change
 

@@ -45,7 +45,7 @@ For checkout, a requirement ID can link the status-mapping unit test, the end-to
 ![One task follows a Claude worktree, local tests, a PR, independent review, and human merge. Solid paths show behavior from the earlier preview. Dashed paths show additions planned for the rebuild.](docs/diagrams/05-one-factory-task.png)
 
 - **Earlier preview.** A Claude worker implemented and tested in its own worktree, opened a PR, and handed off the commit SHA. An independent reviewer could request fixes. The controller checked that approval matched the current head and waited for a human merge by default.
-- **Planned.** Factory sends a failed CI result back to the worker, reruns CI on the new merge candidate, and requires fresh review for a changed head. Once a human merges, Factory passes the merged SHA and verification evidence to the epic release workflow.
+- **Now built.** Factory sends a failed CI result back to the worker, reruns CI on the new merge candidate, and requires fresh review for a changed head. Once a human merges, Factory passes the merged SHA and verification evidence to the epic release workflow.
 
 ### Several tasks in one epic
 
@@ -83,20 +83,19 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 
 **Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
 
-## Planned setup and first run
+## Setup and first run
 
-The rebuild starts from the architecture. The Factory installer and `/factory` command below are planned.
-
-**Prerequisites.** A running Docker Engine and a writable database backend. M1 uses Python's SQLite support. The later PostgreSQL option uses a configured server or provisions a local container with Docker Compose. Factory install applies and verifies the schema before accepting work.
+**Prerequisites.** macOS or Linux, Python 3.11+, Git, the GitHub CLI, Claude Code, and a running Docker Engine. Workers run inside an OS sandbox: Seatbelt on macOS or bubblewrap on Linux. SQLite is the default database. The optional PostgreSQL backend reuses a configured server or provisions a Factory-owned Compose service. Install applies and verifies the schema before Factory accepts work. [Database setup](docs/DESIGN.md#database-setup)
 
 ```bash
+pipx install .
 100xprism-factory install
 cd /path/to/project
 100xprism init
 claude
 ```
 
-`100xprism-factory install` will set up the Factory runtime and its Claude Code skill once per machine. The existing `100xprism init` command configures the current repo for 100xPrism. The Factory skill will use that repo as the working context. Factory install will create and verify the local SQLite schema. The optional PostgreSQL setup will reuse a configured database or provision a local container when selected. [Database setup](docs/DESIGN.md#database-setup)
+`100xprism-factory install` installs the Factory runtime and its `/factory` Claude Code skill once per machine, after checking Docker. It also creates and verifies the local SQLite schema. The existing `100xprism init` configures the current repo for 100xPrism. The [runbook](docs/RUNBOOK.md) covers the whole lifecycle: plan approval, `run`, the live dashboard, gates and owner controls, the staging drill, and cleanup.
 
 Inside Claude Code, use any of these forms:
 
@@ -113,7 +112,8 @@ The first demo will use one feature and three tasks in one repository.
 - [Architecture](docs/ARCHITECTURE.md) covers component responsibilities, state, handoffs, cost, and release gates.
 - [Design specification](docs/DESIGN.md) defines install behavior, CLI results, and the three `/factory` input routes.
 - [Implementation plan](docs/IMPLEMENTATION-PLAN.md) orders the build, from installing the skill to proving staging recovery.
+- [Runbook](docs/RUNBOOK.md) lists the commands for each step.
 
 ## Contribute
 
-The first milestone plans a checkout-to-Claude workflow. Once it lands, clone this repo, run `100xprism init`, open Claude Code, and use `/factory-dev` to test the checkout. The [contributor guide](CONTRIBUTING.md) specifies setup, automated tests, and the Claude smoke test.
+Clone this repo, run `100xprism init`, open Claude Code, and use `/factory-dev` to test the checkout. The [contributor guide](CONTRIBUTING.md) specifies setup, automated tests, and the Claude smoke test.
