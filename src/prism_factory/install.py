@@ -100,6 +100,12 @@ def _read_manifest(skill_dir: Path) -> dict:
     return data if isinstance(data, dict) and data.get("owner") == OWNER else {}
 
 
+def installed_skill_version() -> str | None:
+    """Version recorded for the installed Factory skill, if any."""
+    manifest = _read_manifest(paths.installed_skill_dir())
+    return manifest.get("version")
+
+
 def install_skill(version: str = __version__) -> tuple[Path, str]:
     """Write the generated skill. Caller must hold the installer lock."""
     config = paths.claude_config_dir()

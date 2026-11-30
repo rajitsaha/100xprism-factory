@@ -79,6 +79,96 @@ def _install(ctx: Context, args) -> dict:
     return envelope(ctx, "ok", f"skill_{result.outcome}", **result.as_dict())
 
 
+def _read_stdin() -> str:
+    data = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode("utf-8")
+    try:
+        return data.decode("utf-8") if isinstance(data, bytes) else data
+    except UnicodeDecodeError as exc:
+        raise InvalidInput("invalid_input", f"Input must be UTF-8: {exc}") from exc
+
+
+def _lookup(ctx: Context):
+    if ctx.lookup is not None:
+        return ctx.lookup
+    from .intake import EmptyLookup
+
+    return EmptyLookup()
+
+
+def _github_identity() -> dict:
+    import os
+    import shutil
+    import subprocess
+
+    binary = os.environ.get("FACTORY_GH_BIN", "gh")
+    if not (shutil.which(binary) if os.sep not in binary else os.access(binary, os.X_OK)):
+        return {"available": False, "login": None, "message": "GitHub CLI (gh) not found; needed for later GitHub steps."}
+    try:
+        proc = subprocess.run(
+            [binary, "api", "user", "--jq", ".login"], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"available": True, "login": None, "message": f"gh did not respond: {exc}"}
+    login = proc.stdout.strip()
+    if proc.returncode != 0 or not login:
+        return {"available": True, "login": None, "message": "gh is not authenticated; run `gh auth login` before GitHub steps."}
+    return {"available": True, "login": login, "message": "authenticated"}
+
+
+@command("doctor")
+def _doctor(ctx: Context, args) -> dict:
+    from . import __version__ as cli_version
+    from .install import installed_skill_version
+    from .prereq import check_docker
+    from .repo import discover_repo
+
+    repo = discover_repo(args.repo)
+    docker = check_docker()
+    database = _database_status(ctx)
+    known = _lookup(ctx).repo_known(repo.canonical) if database.get("ready") else False
+    if not docker.ready:
+        status, code, action = "error", docker.code, docker.message
+    elif not database.get("ready"):
+        status, code, action = "error", database.get("code", "database_not_ready"), database.get("message")
+    elif not known:
+        status, code, action = "ok", "repo_confirmation_required", "Confirm the repo on first use, then run intake."
+    else:
+        status, code, action = "ok", "ready", "Run intake."
+    return envelope(
+        ctx, status, code,
+        repo=repo.canonical,
+        repo_detail=repo.as_dict(),
+        repo_confirmation_required=not known,
+        cli_version=cli_version,
+        skill_version=installed_skill_version(),
+        github=_github_identity(),
+        docker=docker.as_dict(),
+        database=database,
+        suggested_action=action,
+    )
+
+
+def _database_status(ctx: Context) -> dict:
+    return {"backend": "sqlite", "ready": False, "code": "database_not_ready",
+            "message": "Database provisioning is not available in this build."}
+
+
+@command("intake")
+def _intake(ctx: Context, args) -> dict:
+    from .intake import classify_input, resolve
+    from .repo import discover_repo
+
+    if not args.stdin:
+        raise InvalidInput("invalid_arguments", "intake reads its input from stdin; pass --stdin.")
+    text = _read_stdin()
+    repo = discover_repo(args.repo)
+    classification = classify_input(text)
+    result = resolve(classification, repo.canonical, _lookup(ctx))
+    code = result.pop("code")
+    return envelope(ctx, "ok", code, repo=repo.canonical, **result)
+
+
 def _not_yet(ctx: Context, what: str) -> dict:
     raise Conflict("not_available", f"{what} is not available in this build.")
 
@@ -110,6 +200,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("install", help="Install the /factory skill and provision the database")
     p.add_argument("--database", choices=["sqlite", "postgres"], default="sqlite")
     p.set_defaults(handler="install")
+
+    p = sub.add_parser("doctor", help="Report repo, Docker, database, and skill readiness")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--json", action="store_true", help="JSON output (always on)")
+    p.set_defaults(handler="doctor")
+
+    p = sub.add_parser("intake", help="Classify /factory input read from stdin")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--stdin", action="store_true")
+    p.add_argument("--json", action="store_true", help="JSON output (always on)")
+    p.set_defaults(handler="intake")
 
     task = sub.add_parser("task", help="Task execution").add_subparsers(dest="task_cmd", required=True, parser_class=_Parser)
     p = task.add_parser("run", help="Launch a worker for an approved task")
