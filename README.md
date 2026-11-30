@@ -8,6 +8,12 @@ When engineers start using coding agents, they can each develop a different way 
 
 The leadership question is how to make that workflow easy for many engineers to adopt and how to measure its effect on delivery. Start with one feature and one repository. Measure time to an approved plan, time waiting for review or CI, rework, and time to a healthy release. Compare those measures with a baseline before drawing conclusions about team velocity.
 
+## From individual productivity to organizational engineering productivity
+
+![Conceptual AI-assisted engineering lifecycle showing human-approved plans, orchestration, parallel API and UI workers, independent review and feedback loops, PR and CI gates, integration testing, release verification and measurable outcomes](docs/diagrams/00-engineering-productivity.svg)
+
+*A conceptual view of how engineering teams can adopt coding agents as a shared development practice while maintaining human judgment, engineering discipline and accountability. The diagram illustrates the intended workflow, not a claim of validated enterprise productivity.*
+
 ## Who this is for
 
 - **Engineering leaders and platform teams** designing a common way for teams to use coding agents while keeping their existing repository policies and CI.
