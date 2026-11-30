@@ -43,6 +43,19 @@ class FakeProvider:
         self.wrong_digest = False
         self.alerts: dict[str, str] = {}
         self.deliver = True
+        # A linear target branch: 0 <- 1 <- 2 <- 3 (commit -> parents).
+        self.parents: dict[str, list[str]] = {f"{i}" * 40: [f"{i - 1}" * 40] if i else [] for i in range(4)}
+
+    def contains(self, sha, ancestor):
+        seen, todo = set(), [sha]
+        while todo:
+            commit = todo.pop()
+            if commit == ancestor:
+                return True
+            if commit not in seen:
+                seen.add(commit)
+                todo.extend(self.parents.get(commit, []))
+        return False
 
     def current_digest(self, target):
         return self.running.get(target)
@@ -264,11 +277,98 @@ class StageTests(ReleaseTestCase):
             self.ctl.pin("EPIC-1")
         self.assertEqual(caught.exception.code, "pin_not_on_target")
         self.ctl.gh = Gh(True)
-        self.provider.contains = lambda pinned, merge: merge != "1" * 40
+        self.provider.parents["2" * 40] = []  # TASK-1's merge is no longer in the history of 2 or 3
         with self.assertRaises(Conflict) as caught:
             self.ctl.pin("EPIC-1")
         self.assertEqual(caught.exception.code, "pin_missing_merge")
 
+
+class ReleaseAncestryTests(ReleaseTestCase):
+    """R4 · release-ancestry: the release SHA must contain every required task merge."""
+
+    def test_release_records_every_required_merge_it_contains(self):
+        self.baseline()
+        rel = self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(rel["status"], "verified")
+        self.assertEqual(self.evidence(rel)["contains"],
+                         {"TASK-1": "1" * 40, "TASK-2": "2" * 40, "TASK-3": "3" * 40})
+
+    def test_out_of_order_merges_pin_the_descendant_of_every_merge(self):
+        # TASK-3 merged first, TASK-1 last: the newest commit belongs to TASK-1.
+        self.store.conn.execute("UPDATE tasks SET merge_sha = CASE task_id WHEN 'TASK-1' THEN ? WHEN 'TASK-2'"
+                                " THEN ? ELSE ? END", ("3" * 40, "2" * 40, "1" * 40))
+        self.assertEqual(self.ctl.pin("EPIC-1"), "3" * 40, "the commit that contains all three merges")
+
+    def test_out_of_order_merges_cannot_produce_an_incomplete_release(self):
+        # TASK-3's merge lives on a side branch off TASK-1's merge, so neither 2 nor 4 contains every merge.
+        side = "4" * 40
+        self.provider.parents[side] = ["1" * 40]
+        self.store.conn.execute("UPDATE tasks SET merge_sha = ? WHERE task_id = 'TASK-3'", (side,))
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1")
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+        self.baseline()
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.stage("EPIC-1", self.policy, sha="3" * 40)  # an explicit pin that misses TASK-3's merge
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+        self.assertIn("TASK-3", str(caught.exception))
+        self.assertEqual(self.provider.builds, ["0" * 40], "nothing incomplete was built or deployed")
+        # Merging the side branch forward produces a commit that contains everything.
+        joined = "5" * 40
+        self.provider.parents[joined] = ["3" * 40, side]
+        self.assertEqual(self.ctl.pin("EPIC-1", joined), joined)
+
+    def test_explicit_pin_older_than_a_merge_is_refused(self):
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1", "2" * 40)
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+        self.assertIn("TASK-3", str(caught.exception))
+
+    def test_ancestry_is_mandatory_not_best_effort(self):
+        self.provider = type("NoAncestry", (FakeProvider,), {"contains": None})()
+        self.ctl = ReleaseController(self.store, self.provider, repo=REPO, lock=self.lock, sleep=lambda s: None)
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1")
+        self.assertEqual(caught.exception.code, "ancestry_unverifiable")
+
+    def test_every_required_task_needs_a_recorded_merge(self):
+        self.store.conn.execute("UPDATE tasks SET merge_sha = NULL WHERE task_id = 'TASK-2'")
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1", "3" * 40)
+        self.assertEqual(caught.exception.code, "task_merge_unknown")
+        self.assertIn("TASK-2", str(caught.exception))
+
+    def test_cancelled_tasks_are_not_required(self):
+        self.store.conn.execute("UPDATE tasks SET state = 'cancelled', merge_sha = '9999' WHERE task_id = 'TASK-3'")
+        self.assertEqual(self.ctl.pin("EPIC-1"), "2" * 40)
+
+
+class DockerAncestryTests(IsolatedTestCase):
+    def test_git_ancestry_fetches_server_merges_and_fails_closed(self):
+        remote = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        local = make_repo(self.tmp / "local", origin=str(remote))
+        git(local, "push", "-q", "origin", "HEAD:refs/heads/main")
+        first = git(local, "rev-parse", "HEAD")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(remote), str(other)], check=True)
+        (other / "merged.txt").write_text("merged on the server\n")
+        git(other, "add", "merged.txt")
+        git(other, "commit", "-qm", "server-side merge")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        second = git(other, "rev-parse", "HEAD")
+        provider = DockerProvider(repo_root=local, docker=str(self.bin / "docker"))
+        self.assertTrue(provider.contains(second, first))
+        self.assertFalse(provider.contains(first, second))
+        with self.assertRaises(Conflict) as caught:
+            provider.contains(second, "e" * 40)
+        self.assertEqual(caught.exception.code, "ancestry_unverifiable")
+
+
+class DashboardReleaseTests(ReleaseTestCase):
     def test_dashboard_shows_the_release_trace(self):
         self.baseline()
         self.ctl.stage("EPIC-1", self.policy, drill=True)
