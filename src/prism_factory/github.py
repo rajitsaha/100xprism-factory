@@ -78,6 +78,13 @@ class CheckRun:
     app: str | None = None         # producing GitHub App slug, e.g. github-actions
 
 
+@dataclass
+class Commit:
+    sha: str
+    tree: str
+    parents: list[str] = field(default_factory=list)
+
+
 class GitHub(Protocol):
     def viewer(self) -> str: ...
 
@@ -106,7 +113,9 @@ class GitHub(Protocol):
 
     def set_deployment_status(self, deployment_id: int, *, state: str, description: str) -> None: ...
 
-    def candidate_checks(self, number: int) -> tuple[str | None, list[CheckRun]]: ...
+    def candidate_checks(self, number: int, head_sha: str | None = None) -> tuple[str | None, list[CheckRun]]: ...
+
+    def commit(self, sha: str) -> Commit | None: ...
 
     def commit_in_branch(self, sha: str, branch: str) -> bool: ...
 
@@ -252,18 +261,46 @@ class GhCli:
                          str(r.get("id")), r.get("started_at"), (r.get("app") or {}).get("slug"))
                 for r in data.get("check_runs", [])]
 
-    def candidate_checks(self, number: int) -> tuple[str | None, list[CheckRun]]:
-        """The PR's current merge candidate and the checks reported for it.
+    def candidate_checks(self, number: int, head_sha: str | None = None) -> tuple[str | None, list[CheckRun]]:
+        """The PR's current merge candidate and the checks that can be evidence for it.
 
         GitHub computes a test merge commit (``merge_commit_sha``) for an open
-        PR; Actions ``pull_request`` runs build that candidate and report their
-        check runs on the PR head. A new candidate (base moved) or head yields a
-        new candidate SHA, which invalidates earlier CI evidence.
+        PR. It is computed asynchronously, so a candidate is returned only when
+        it is a merge of the expected head (``head_sha``, the head the caller
+        observed); otherwise ``(None, [])`` and CI stays pending.
+
+        Runs reported on the candidate SHA itself (merge-queue / candidate
+        workflows) come first and are bound exactly. Actions ``pull_request``
+        runs build the candidate but report on the PR head; those are returned
+        too and the gate accepts them only by the candidate's observation time.
         """
         data = self._json(["api", f"repos/{self.slug}/pulls/{int(number)}"]) or {}
         candidate = data.get("merge_commit_sha")
         head = (data.get("head") or {}).get("sha")
-        return candidate, (self.check_runs(head) if head else [])
+        if not candidate or not head or (head_sha is not None and head != head_sha):
+            return None, []
+        commit = self.commit(candidate)
+        if commit is None or head not in commit.parents[1:]:
+            return None, []  # a stale test merge of an earlier head
+        runs = self.check_runs(candidate)
+        seen = {r.run_id for r in runs}
+        runs += [r for r in self.check_runs(head) if r.run_id not in seen]
+        return candidate, runs
+
+    def commit(self, sha: str) -> Commit | None:
+        """Tree and parents of a commit (None if GitHub does not know it)."""
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha or ""):
+            return None
+        try:
+            data = self._json(["api", f"repos/{self.slug}/git/commits/{sha}"]) or {}
+        except FactoryError as exc:
+            if "404" in exc.message or "Not Found" in exc.message or "422" in exc.message:
+                return None
+            raise
+        tree = (data.get("tree") or {}).get("sha")
+        if not tree:
+            return None
+        return Commit(data.get("sha") or sha, tree, [p["sha"] for p in data.get("parents") or []])
 
     def commit_in_branch(self, sha: str, branch: str) -> bool:
         data = self._json(["api", f"repos/{self.slug}/compare/{branch}...{sha}"]) or {}
