@@ -116,6 +116,8 @@ Use independent Claude sessions for implementation and review. Pin the approved 
 
 After accepting a successful worker or reviewer handoff, save its result and notify the supervisor before exiting the Claude session. Reap a headless session and close any terminal opened for the attempt. Before marking a task complete, reconcile any remaining Factory-owned sessions for that task. Resume future fixes from the saved evidence in a session for the authorized attempt.
 
+The temporary handoff file is `<worktree-name>.handoff.json` in the role's attempt inbox. Derive the filename from the controller-assigned worktree name and match its attempt ID and lease to the active record. Once the controller confirms that the worktree was removed, unlink that worktree's owned handoff files. Preserve the files when worktree removal is blocked or fails. A retry after interruption repeats the cleanup safely. Dashboard and audit history use the durable handoff record.
+
 Verify ownership before signalling a process or closing a terminal. If graceful shutdown times out, terminate the verified owned process group and confirm exit. Show cleanup as pending until that confirmation. The supervisor session and user terminal have separate lifecycles.
 
 ## OBS-01 and REL-01 · Show evidence and release
