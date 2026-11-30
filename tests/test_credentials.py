@@ -92,6 +92,19 @@ class SessionCarryTests(RunnerTestCase):
         self.assertEqual(caught.exception.code, "claude_login_expiring")
         self.assertIsNone(self.store.conn.execute("SELECT 1 FROM invocations").fetchone())
 
+    def test_session_command_override(self):
+        import sys
+        from unittest import mock
+
+        from prism_factory.runner import Runner, session_command_override
+
+        self.assertIsNone(session_command_override())
+        with mock.patch.dict(os.environ, {"FACTORY_SESSION_COMMAND": f"{sys.executable} -c 'print(1)'"}):
+            build = session_command_override()
+            self.assertEqual(build(None), [sys.executable, "-c", "print(1)"])
+            runner = Runner(self.store, repo="github.com/example/checkout", root=self.main, lock=self.lock)
+            self.assertIs(runner.command.__class__, build.__class__)
+
     def test_carry_can_be_disabled(self):
         runner = self.make_runner(carry_login=False)
         self.mode = "hang"

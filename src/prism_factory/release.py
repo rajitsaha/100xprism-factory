@@ -381,6 +381,15 @@ class ReleaseController:
             digest = self.provider.build(rel["sha"])
             rel = self._save(release_id, built=True, artifact_digest=digest)
             ev = json.loads(rel["evidence"])
+        if self.gh is not None and hasattr(self.gh, "create_deployment") and "github_deployment" not in ev:
+            try:
+                dep = self.gh.create_deployment(ref=rel["sha"], environment=policy.target,
+                                                description=f"Factory {ev.get('kind', 'release')} {rel['artifact_digest']}")
+            except Conflict as exc:
+                return self._save(release_id, status="failed", decision=exc.message, protected_ci="refused")
+            rel = self._save(release_id, github_deployment={"id": dep.get("id"), "environment": policy.target})
+            ev = json.loads(rel["evidence"])
+            self._deployment_status(rel, "in_progress", "deploying the pinned artifact")
         digest = rel["artifact_digest"]
         if "deployed" not in ev:
             if self.provider.current_digest(policy.target) != digest:  # a restart may find it already deployed
@@ -409,10 +418,38 @@ class ReleaseController:
                        "threshold": policy.max_error_rate, "at": self.clock()}
         if rate <= policy.max_error_rate:
             rel = self._save(release_id, status="verified", observed=observation)
+            self._deployment_status(rel, "success", f"verified: error rate {rate:.2f} over {len(samples)} samples")
             self._after_verified(rel)
             return rel
         rel = self._save(release_id, observed=observation, breach=observation)
+        self._deployment_status(rel, "failure", f"breach: error rate {rate:.2f} > {policy.max_error_rate}")
         return self._recover(release_id, policy, rel)
+
+    def _deployment_status(self, rel: dict, state: str, description: str) -> None:
+        dep = json.loads(rel["evidence"]).get("github_deployment")
+        if not dep or self.gh is None:
+            return
+        try:
+            self.gh.set_deployment_status(int(dep["id"]), state=state, description=description)
+            statuses = list(dep.get("statuses", [])) + [state]
+            self._save(int(rel["id"]), github_deployment={**dep, "statuses": statuses})
+        except Exception as exc:  # noqa: BLE001 - status reporting never changes the release decision
+            self._save(int(rel["id"]), deployment_status_error=str(exc)[:200])
+
+    def _alert(self, destination: str, message: str) -> str:
+        if destination == "github-issue":
+            if self.gh is None:
+                raise Conflict("alert_destination_unavailable", "github-issue alerts need GitHub access.")
+            issue = self.gh.create_issue(message.split(":")[0][:200], message + "\n\nRaised by the Factory release controller.")
+            return f"github-issue#{issue.number}"
+        return self.provider.alert(destination, message)
+
+    def _verify_receipt(self, destination: str, receipt: str, message: str) -> bool:
+        if destination == "github-issue":
+            number = int(receipt.split("#", 1)[1])
+            issue = self.gh.get_issue(number)  # fetched again, independently of the create call
+            return bool(issue and message in issue.body and issue.author == self.gh.viewer())
+        return self.provider.verify_receipt(destination, receipt)
 
     def _samples(self, policy: ReleasePolicy) -> list[bool]:
         """Collect up to sample_floor observations; missing observations do not count."""
@@ -431,11 +468,13 @@ class ReleaseController:
         if "alerted" not in ev:
             message = (f"[Factory] {epic_id} {policy.target} breach: error rate {ev['breach']['error_rate']:.2f} > "
                        f"{policy.max_error_rate} on {rel['artifact_digest']}")
-            receipt = self.provider.alert(policy.alert_destination, message)
-            rel = self._save(release_id, alerted={"receipt": receipt, "destination": policy.alert_destination})
+            receipt = self._alert(policy.alert_destination, message)
+            rel = self._save(release_id, alerted={"receipt": receipt, "destination": policy.alert_destination,
+                                                  "message": message})
             ev = json.loads(rel["evidence"])
         if "receipt_verified" not in ev:
-            delivered = self.provider.verify_receipt(policy.alert_destination, ev["alerted"]["receipt"])
+            delivered = self._verify_receipt(policy.alert_destination, ev["alerted"]["receipt"],
+                                             ev["alerted"].get("message", ""))
             rel = self._save(release_id, receipt_verified=delivered)
             ev = json.loads(rel["evidence"])
         baseline = rel["baseline_digest"]
@@ -460,6 +499,7 @@ class ReleaseController:
         if not ev.get("receipt_verified"):
             return self._save(release_id, status="failed", recovered=recovery,
                               decision="recovered, but the alert receipt could not be verified")
+        self._deployment_status(rel, "inactive", f"rolled back to baseline {baseline}")
         rel = self._save(release_id, status="rolled_back", recovered=recovery,
                          decision="recovered to baseline; epic stays open for remediation")
         with self.store.transaction() as conn:

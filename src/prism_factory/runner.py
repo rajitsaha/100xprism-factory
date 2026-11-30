@@ -76,6 +76,22 @@ def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[s
     return argv
 
 
+def session_command_override():
+    """``FACTORY_SESSION_COMMAND`` replaces Claude with another session program.
+
+    For demos and tests: the program runs in the same sandbox, gets the same
+    FACTORY_* environment (role, inbox, invocation, worktree name), reads
+    ``$FACTORY_INBOX/brief.md``, and must publish a handoff the same way.
+    """
+    import shlex
+
+    template = os.environ.get("FACTORY_SESSION_COMMAND")
+    if not template:
+        return None
+    argv = shlex.split(template)
+    return lambda spec: list(argv)
+
+
 class Runner:
     def __init__(self, store: Store, *, repo: str, root: Path, lock, sandbox: Sandbox | None = None,
                  launcher=None, command: Callable[[LaunchSpec], list[str]] | None = None,
@@ -90,7 +106,7 @@ class Runner:
         if sandbox is not None:
             worktrees.use_sandbox(sandbox)  # Git inside task clones runs confined too
         self.launcher = launcher or sessions.HeadlessLauncher()
-        self.command = command or claude_command
+        self.command = command or session_command_override() or claude_command
         self.lease_seconds = lease_seconds
         self.session_timeout = session_timeout
         self.grace = grace
