@@ -40,7 +40,9 @@ from .redact import redact
 from .store import Store, utcnow
 
 STEPS = ("pinned", "baseline", "built", "deployed", "digest_verified", "observed", "alerted", "receipt_verified",
-         "rolled_back", "restored_verified", "recovered")
+         "rollback_requested", "rolled_back", "restored_verified", "recovered")
+# Persisted recovery phases, in order; a restarted controller resumes from the recorded one.
+RECOVERY_PHASES = ("alerting", "rolling_back", "verifying_restore", "sampling", "done")
 
 
 # ---------------------------------------------------------------- policy
@@ -465,6 +467,8 @@ class ReleaseController:
             rel = self._save(release_id, github_deployment={"id": dep.get("id"), "environment": policy.target})
             ev = json.loads(rel["evidence"])
             self._deployment_status(rel, "in_progress", "deploying the pinned artifact")
+        if "breach" in ev:  # a recorded breach is final: resume recovery, never re-observe the candidate
+            return self._recover(release_id, policy, rel)
         digest = rel["artifact_digest"]
         if "deployed" not in ev:
             if self.provider.current_digest(policy.target) != digest:  # a restart may find it already deployed
@@ -496,8 +500,7 @@ class ReleaseController:
             self._deployment_status(rel, "success", f"verified: error rate {rate:.2f} over {len(samples)} samples")
             self._after_verified(rel)
             return rel
-        rel = self._save(release_id, observed=observation, breach=observation)
-        self._deployment_status(rel, "failure", f"breach: error rate {rate:.2f} > {policy.max_error_rate}")
+        rel = self._save(release_id, observed=observation, breach=observation, recovery_phase="alerting")
         return self._recover(release_id, policy, rel)
 
     def _deployment_status(self, rel: dict, state: str, description: str) -> None:
@@ -537,45 +540,90 @@ class ReleaseController:
                 self.sleep(policy.sample_interval)
         return samples
 
+    @staticmethod
+    def _recovery_phase(ev: dict) -> str:
+        """The persisted recovery phase (derived from the step evidence for rows written before it was recorded)."""
+        if ev.get("recovery_phase") in RECOVERY_PHASES:
+            return ev["recovery_phase"]
+        if "restored_verified" in ev:
+            return "sampling"
+        if "rolled_back" in ev:
+            return "verifying_restore"
+        if "receipt_verified" in ev:
+            return "rolling_back"
+        return "alerting"
+
     def _recover(self, release_id: int, policy: ReleasePolicy, rel: dict) -> dict:
+        """Alert, roll back to the recorded baseline, and re-check it, resuming from the persisted phase.
+
+        Each phase is persisted before the next one starts, so a controller
+        restart never raises a second alert, never redeploys a rollback the
+        target already acknowledged, and always restores the baseline recorded
+        when the release began (never whatever happens to be running). The
+        post-rollback health check always takes fresh samples.
+        """
         ev = json.loads(rel["evidence"])
         epic_id = self.store.conn.execute("SELECT epic_id FROM epics WHERE id = ?", (rel["epic_pk"],)).fetchone()[0]
-        if "alerted" not in ev:
-            message = (f"[Factory] {epic_id} {policy.target} breach: error rate {ev['breach']['error_rate']:.2f} > "
-                       f"{policy.max_error_rate} on {rel['artifact_digest']}")
-            receipt = self._alert(policy.alert_destination, message)
-            rel = self._save(release_id, alerted={"receipt": receipt, "destination": policy.alert_destination,
-                                                  "message": message})
+        phase = self._recovery_phase(ev)
+        if "failure" not in (ev.get("github_deployment") or {}).get("statuses", []):
+            self._deployment_status(rel, "failure", f"breach: error rate {ev['breach']['error_rate']:.2f} > "
+                                                    f"{policy.max_error_rate}")
+            rel = dict(self.store.conn.execute("SELECT * FROM releases WHERE id = ?", (release_id,)).fetchone())
             ev = json.loads(rel["evidence"])
-        if "receipt_verified" not in ev:
-            delivered = self._verify_receipt(policy.alert_destination, ev["alerted"]["receipt"],
-                                             ev["alerted"].get("message", ""))
-            rel = self._save(release_id, receipt_verified=delivered)
+        if phase == "alerting":
+            if "alerted" not in ev:
+                message = (f"[Factory] {epic_id} {policy.target} breach: error rate {ev['breach']['error_rate']:.2f}"
+                           f" > {policy.max_error_rate} on {rel['artifact_digest']}")
+                receipt = self._alert(policy.alert_destination, message)
+                rel = self._save(release_id, alerted={"receipt": receipt, "destination": policy.alert_destination,
+                                                      "message": message})
+                ev = json.loads(rel["evidence"])
+            if "receipt_verified" not in ev:
+                delivered = self._verify_receipt(policy.alert_destination, ev["alerted"]["receipt"],
+                                                 ev["alerted"].get("message", ""))
+                rel = self._save(release_id, receipt_verified=delivered)
+                ev = json.loads(rel["evidence"])
+            phase = "rolling_back"
+            rel = self._save(release_id, recovery_phase=phase)
             ev = json.loads(rel["evidence"])
-        baseline = rel["baseline_digest"]
+        baseline = rel["baseline_digest"]  # recorded before anything deployed; never re-read from the target
         if not baseline:
             return self._save(release_id, status="failed", decision="no eligible baseline to restore")
-        if "rolled_back" not in ev:
-            deployment = self.provider.deploy(policy.target, baseline)
-            rel = self._save(release_id, rolled_back={"deployment_id": deployment, "to": baseline})
+        if phase == "rolling_back":
+            if "rolled_back" not in ev:
+                if "rollback_requested" in ev and self.provider.current_digest(policy.target) == baseline:
+                    # The rollback took effect before the controller could record its acknowledgement.
+                    deployment = ev["rollback_requested"].get("deployment_id") or "already-restored"
+                else:
+                    if "rollback_requested" not in ev:
+                        rel = self._save(release_id, rollback_requested={"to": baseline, "at": self.clock()})
+                        ev = json.loads(rel["evidence"])
+                    deployment = self.provider.deploy(policy.target, baseline)
+                rel = self._save(release_id, rolled_back={"deployment_id": deployment, "to": baseline})
+            phase = "verifying_restore"
+            rel = self._save(release_id, recovery_phase=phase)
             ev = json.loads(rel["evidence"])
-        restored = self.provider.current_digest(policy.target)
+        restored = self.provider.current_digest(policy.target)  # re-checked on every resume
         if restored != baseline:
             return self._save(release_id, status="failed", restored_verified=False,
                               decision=f"rollback did not restore {baseline}; running {restored}. Human owner required.")
-        rel = self._save(release_id, restored_verified=True, restored_digest=restored)
-        fresh = self._samples(policy)
+        if phase == "verifying_restore":
+            phase = "sampling"
+            rel = self._save(release_id, restored_verified=True, restored_digest=restored, recovery_phase=phase)
+            ev = json.loads(rel["evidence"])
+        fresh = self._samples(policy)  # always fresh: samples from before a restart are never reused
         healthy = fresh and len(fresh) >= policy.sample_floor and \
             (sum(1 for ok in fresh if not ok) / len(fresh)) <= policy.max_error_rate
-        recovery = {"samples": len(fresh), "failures": sum(1 for ok in fresh if not ok), "at": self.clock()}
+        recovery = {"samples": len(fresh), "failures": sum(1 for ok in fresh if not ok), "at": self.clock(),
+                    "baseline": baseline}
         if not healthy:
-            return self._save(release_id, status="failed", recovered=recovery,
+            return self._save(release_id, status="failed", recovered=recovery, recovery_phase="done",
                               decision="baseline restored but unhealthy; human owner required")
         if not ev.get("receipt_verified"):
-            return self._save(release_id, status="failed", recovered=recovery,
+            return self._save(release_id, status="failed", recovered=recovery, recovery_phase="done",
                               decision="recovered, but the alert receipt could not be verified")
         self._deployment_status(rel, "inactive", f"rolled back to baseline {baseline}")
-        rel = self._save(release_id, status="rolled_back", recovered=recovery,
+        rel = self._save(release_id, status="rolled_back", recovered=recovery, recovery_phase="done",
                          decision="recovered to baseline; epic stays open for remediation")
         with self.store.transaction() as conn:
             conn.execute("UPDATE epics SET status = 'approved', updated_at = ? WHERE id = ?", (self.clock(), rel["epic_pk"]))
@@ -613,5 +661,6 @@ def release_summary(store: Store, epic_pk: int) -> dict | None:
             "artifact_digest": row["artifact_digest"], "baseline_digest": row["baseline_digest"],
             "deployment_id": row["deployment_id"], "breach": ev.get("breach"), "alert": ev.get("alerted"),
             "receipt_verified": ev.get("receipt_verified"), "restored_digest": ev.get("restored_digest"),
-            "recovered": ev.get("recovered"), "decision": ev.get("decision"),
+            "recovered": ev.get("recovered"), "recovery_phase": ev.get("recovery_phase"),
+            "decision": ev.get("decision"),
             "started_at": row["started_at"], "completed_at": row["completed_at"]}
