@@ -35,7 +35,7 @@ An **AI software factory** is the tooling that makes this lifecycle repeatable i
 The dashboard design follows three loops.
 
 - **Plan review.** Turn the request into requirements and tasks. Pair-loop review sends unresolved findings back to the planner. A human approves the resulting plan PR before implementation.
-- **Code review.** Each worker uses a task branch and worktree. Its handoff records the current commit, test results, PR, and remaining work. The controller saves that handoff before closing the session. A changed PR head needs fresh review.
+- **Code review.** Each worker uses a task branch and worktree. Its handoff records the current commit, test results, PR, and remaining work. Each Claude session publishes to its own inbox, so parallel tasks and retries keep separate files. After a successful handoff, the controller saves it, exits the task's Claude session, and closes any terminal it started for that task. This frees the live session and local resources. When the worktree is removed, Factory deletes its worktree-named handoff file and retains the saved task record. A changed PR head needs fresh review.
 - **Release and recovery.** Required CI checks decide whether a reviewed change can merge. Regression runs on the actual merged commit. Staging then checks the artifact that would be promoted. Health monitoring can stop a rollout, trigger approved rollback, and verify recovery.
 
 For checkout, a requirement ID can link the status-mapping unit test, the end-to-end checkout test, and the UI and accessibility review. The repo policy also specifies coverage and security checks, plus a performance test when the change warrants one. The dashboard should show which evidence cleared each gate and why a missing, failing, or stale check stopped progress.
@@ -73,7 +73,7 @@ Context engineering prepares the information a session needs. Retrieval is one w
 
 ## What does it cost to ship with AI?
 
-The Factory should show **AI spend per PR, per feature, and per product** alongside delivery time and quality. Include planning, implementation, review, and retries. A rejected attempt still consumes resources.
+The Factory should show **AI spend per PR, per feature, and per product** alongside delivery time and quality. Include planning, implementation, review, and retries. A rejected attempt still consumes resources. Factory keeps a history for each worktree in local SQLite, including the task context, session and review timing, token usage, and known cost. The dashboard can show that history after the worktree is cleaned up.
 
 | Level | What to count |
 |---|---|
@@ -85,7 +85,9 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 
 ## Planned setup and first run
 
-The rebuild starts from the architecture. The Factory installer and `/factory` command below are the proposed first increment.
+The rebuild starts from the architecture. The Factory installer and `/factory` command below are planned.
+
+**Prerequisites.** A running Docker Engine and a writable database backend. M1 uses Python's SQLite support. The later PostgreSQL option uses a configured server or provisions a local container with Docker Compose. Factory install applies and verifies the schema before accepting work.
 
 ```bash
 100xprism-factory install
@@ -94,7 +96,7 @@ cd /path/to/project
 claude
 ```
 
-`100xprism-factory install` will set up the Factory runtime and its Claude Code skill once per machine. The existing `100xprism init` command configures the current repo for 100xPrism. The Factory skill will use that repo as the working context.
+`100xprism-factory install` will set up the Factory runtime and its Claude Code skill once per machine. The existing `100xprism init` command configures the current repo for 100xPrism. The Factory skill will use that repo as the working context. Factory install will create and verify the local SQLite schema. The optional PostgreSQL setup will reuse a configured database or provision a local container when selected. [Database setup](docs/DESIGN.md#database-setup)
 
 Inside Claude Code, use any of these forms:
 
@@ -104,6 +106,14 @@ Inside Claude Code, use any of these forms:
 /factory TASK-107
 ```
 
-A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. If an ID is ambiguous or does not resolve, Factory asks for clarification before starting a worker.
+A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. Enter an ID by itself. The skill asks for clarification if an ID is malformed, missing from the current repo, or followed by more text, such as `TASK-107 continue`.
 
-The first demo will use one feature and three tasks in one repository. See the [architecture](docs/ARCHITECTURE.md) for the install contract, handoff records, and release gates.
+The first demo will use one feature and three tasks in one repository.
+
+- [Architecture](docs/ARCHITECTURE.md) covers component responsibilities, state, handoffs, cost, and release gates.
+- [Design specification](docs/DESIGN.md) defines install behavior, CLI results, and the three `/factory` input routes.
+- [Implementation plan](docs/IMPLEMENTATION-PLAN.md) orders the build, from installing the skill to proving staging recovery.
+
+## Contribute
+
+The first milestone plans a checkout-to-Claude workflow. Once it lands, clone this repo, run `100xprism init`, open Claude Code, and use `/factory-dev` to test the checkout. The [contributor guide](CONTRIBUTING.md) specifies setup, automated tests, and the Claude smoke test.
