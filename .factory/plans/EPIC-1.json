@@ -1,0 +1,375 @@
+{
+  "digest": "eb717cfc871f0f6f3835e4b9a98921e9aa288fef561059a5263ad940500375bf",
+  "epic_id": "EPIC-1",
+  "factory_plan": 1,
+  "plan": {
+    "checks": [
+      {
+        "description": "test_gates: CI evidence is read for the candidate SHA; base-only change and merge between polling ticks are rejected",
+        "id": "candidate-ci-binding",
+        "kind": "test"
+      },
+      {
+        "description": "test_gates: a task with any acceptance check lacking passing evidence cannot become verified",
+        "id": "acceptance-catalog-enforced",
+        "kind": "test"
+      },
+      {
+        "description": "test_plan_approval/test_scheduler: approving a revision that changes a requirement invalidates affected verification and holds dependents and staging",
+        "id": "revision-invalidation",
+        "kind": "test"
+      },
+      {
+        "description": "test_release: staging dispatches the protected workflow pinned to the approved revision and artifact; workflow/deployment IDs, approval, digest, evidence, rollback persisted and reconciled",
+        "id": "protected-staging-workflow",
+        "kind": "test"
+      },
+      {
+        "description": "test_release: release SHA must contain every required task merge; out-of-order merges cannot produce an incomplete release",
+        "id": "release-ancestry",
+        "kind": "test"
+      },
+      {
+        "description": "test_release: restart before and after rollback acknowledgement resumes from persisted recovery phase with recorded baseline, fresh samples, retained breach/alert evidence",
+        "id": "recovery-resume",
+        "kind": "test"
+      },
+      {
+        "description": "test_cleanup: baseline-only release cannot authorize cleanup; worktrees retained while staging or recovery is incomplete",
+        "id": "cleanup-gate",
+        "kind": "test"
+      },
+      {
+        "description": "test_scheduler: pause/resume/retry/cancel submitted to an active controller apply under its lock",
+        "id": "owner-actions-during-run",
+        "kind": "test"
+      },
+      {
+        "description": "test_gates: resume after PR head change starts a new owned review invocation on the current head",
+        "id": "review-resume-current-head",
+        "kind": "test"
+      },
+      {
+        "description": "test_credentials: copied credentials removed on setup failure, launcher failure, and restart between session exit and deletion",
+        "id": "credential-cleanup",
+        "kind": "test"
+      },
+      {
+        "description": "test_scheduler: fetch failure or base missing a verified prerequisite merge holds execution with an actionable reason",
+        "id": "dependent-base-hold",
+        "kind": "test"
+      },
+      {
+        "description": "Dashboard browser test: refresh retains focus on navigation and evidence links",
+        "id": "dashboard-focus",
+        "kind": "test"
+      },
+      {
+        "description": "Dashboard browser test: deployment ID, digest, breach, alert receipt, and recovery evidence render",
+        "id": "dashboard-release-trace",
+        "kind": "test"
+      },
+      {
+        "description": "Any evidence schema change is covered on PostgreSQL and state persists across controller restarts on SQLite",
+        "id": "postgres-evidence-schema",
+        "kind": "test"
+      },
+      {
+        "description": "Attached protected staging drill trace connects plan revision, merge SHA, artifact digest, workflow run, alert receipt, restored digest, fresh recovery samples",
+        "id": "staging-drill",
+        "kind": "human_review"
+      }
+    ],
+    "epic_id": "EPIC-1",
+    "goal": "Enforce verification and staging contracts so no task or release reports verified without current evidence (issue #34)",
+    "non_goals": [
+      "Rewriting or deleting historical evidence on existing verified records",
+      "Factory auto-merging PRs (merge stays human)",
+      "New deployment targets beyond the disposable demo repo",
+      "Dashboard redesign beyond focus and release trace"
+    ],
+    "open_questions": [],
+    "owner": "rajitsaha",
+    "policy": {
+      "check_app": null,
+      "fix_budget": 2,
+      "max_parallel": 2,
+      "merge": "human",
+      "regression_checks": [],
+      "required_checks": []
+    },
+    "requirements": [
+      {
+        "acceptance_check_ids": [
+          "candidate-ci-binding"
+        ],
+        "id": "R1",
+        "text": "CI evidence is bound to the exact merge candidate and the candidate at merge matches the recorded approval"
+      },
+      {
+        "acceptance_check_ids": [
+          "acceptance-catalog-enforced",
+          "revision-invalidation",
+          "postgres-evidence-schema"
+        ],
+        "id": "R2",
+        "text": "Every approved acceptance check must pass, and plan revisions invalidate affected verification and hold dependents and staging"
+      },
+      {
+        "acceptance_check_ids": [
+          "protected-staging-workflow",
+          "postgres-evidence-schema"
+        ],
+        "id": "R3",
+        "text": "Staging runs only through the protected workflow pinned to the approved revision and artifact, with IDs and outcomes persisted and reconciled"
+      },
+      {
+        "acceptance_check_ids": [
+          "release-ancestry"
+        ],
+        "id": "R4",
+        "text": "Release SHA must contain every required task merge (mandatory ancestry)"
+      },
+      {
+        "acceptance_check_ids": [
+          "recovery-resume"
+        ],
+        "id": "R5",
+        "text": "Release recovery resumes from the persisted phase"
+      },
+      {
+        "acceptance_check_ids": [
+          "cleanup-gate"
+        ],
+        "id": "R6",
+        "text": "Cleanup requires a verified candidate release matching epic revision and target"
+      },
+      {
+        "acceptance_check_ids": [
+          "owner-actions-during-run",
+          "review-resume-current-head"
+        ],
+        "id": "R7",
+        "text": "Owner actions work during run and review resumes on the current head"
+      },
+      {
+        "acceptance_check_ids": [
+          "credential-cleanup"
+        ],
+        "id": "R8",
+        "text": "Copied worker credentials are cleaned up on every launch outcome"
+      },
+      {
+        "acceptance_check_ids": [
+          "dashboard-focus",
+          "dashboard-release-trace"
+        ],
+        "id": "R9",
+        "text": "Dashboard preserves keyboard focus and renders the release trace"
+      },
+      {
+        "acceptance_check_ids": [
+          "dependent-base-hold"
+        ],
+        "id": "R10",
+        "text": "Dependent tasks hold with an actionable reason when fetch fails or the base lacks a verified prerequisite merge"
+      },
+      {
+        "acceptance_check_ids": [
+          "staging-drill"
+        ],
+        "id": "R11",
+        "text": "One protected staging drill from the disposable demo repo is attached with a full trace"
+      }
+    ],
+    "revision": 1,
+    "scope": [
+      "Bind CI evidence to the exact merge candidate and the approved candidate at merge",
+      "Enforce the approved acceptance catalog and invalidate verification on plan revision",
+      "Run staging through the protected workflow with a pinned approved policy",
+      "Make release ancestry mandatory, resume recovery from persisted phase, gate cleanup on a verified candidate release",
+      "Owner actions during run, review resume on current head, credential cleanup on every launch outcome",
+      "Dependent-task base selection holds with an actionable reason",
+      "Dashboard focus retention and release trace rendering",
+      "Regression fixtures on SQLite and PostgreSQL plus one protected staging drill from the disposable demo repo"
+    ],
+    "target_branch": "main",
+    "tasks": [
+      {
+        "depends_on": [],
+        "id": "TASK-1",
+        "paths": [
+          "src/prism_factory/github.py",
+          "src/prism_factory/gates.py",
+          "tests/test_gates.py"
+        ],
+        "priority": 1,
+        "proposed_id": "T1",
+        "requirement_ids": [
+          "R1"
+        ],
+        "title": "Bind CI evidence to the exact merge candidate"
+      },
+      {
+        "depends_on": [],
+        "id": "TASK-2",
+        "paths": [
+          "src/prism_factory/gates.py",
+          "src/prism_factory/plan.py",
+          "tests/test_gates.py",
+          "tests/test_plan_approval.py",
+          "tests/test_scheduler.py"
+        ],
+        "priority": 1,
+        "proposed_id": "T2",
+        "requirement_ids": [
+          "R2"
+        ],
+        "title": "Enforce acceptance catalog and invalidate verification on plan revision"
+      },
+      {
+        "depends_on": [],
+        "id": "TASK-3",
+        "paths": [
+          "src/prism_factory/release.py",
+          "tests/test_release.py"
+        ],
+        "priority": 1,
+        "proposed_id": "T3",
+        "requirement_ids": [
+          "R4"
+        ],
+        "title": "Make release ancestry mandatory"
+      },
+      {
+        "depends_on": [
+          "TASK-3"
+        ],
+        "id": "TASK-4",
+        "paths": [
+          "src/prism_factory/release.py",
+          "tests/test_release.py"
+        ],
+        "priority": 1,
+        "proposed_id": "T4",
+        "requirement_ids": [
+          "R5"
+        ],
+        "title": "Resume release recovery from persisted phase"
+      },
+      {
+        "depends_on": [
+          "TASK-3",
+          "TASK-4"
+        ],
+        "id": "TASK-5",
+        "paths": [
+          "src/prism_factory/cleanup.py",
+          "tests/test_cleanup.py"
+        ],
+        "priority": 1,
+        "proposed_id": "T5",
+        "requirement_ids": [
+          "R6"
+        ],
+        "title": "Gate cleanup on a verified candidate release"
+      },
+      {
+        "depends_on": [
+          "TASK-2",
+          "TASK-4"
+        ],
+        "id": "TASK-6",
+        "paths": [
+          "src/prism_factory/cli.py",
+          "src/prism_factory/release.py",
+          "tests/test_release.py"
+        ],
+        "priority": 1,
+        "proposed_id": "T6",
+        "requirement_ids": [
+          "R3"
+        ],
+        "title": "Run staging through the protected workflow with pinned policy"
+      },
+      {
+        "depends_on": [],
+        "id": "TASK-7",
+        "paths": [
+          "src/prism_factory/cli.py",
+          "src/prism_factory/gates.py",
+          "tests/test_scheduler.py",
+          "tests/test_gates.py"
+        ],
+        "priority": 1,
+        "proposed_id": "T7",
+        "requirement_ids": [
+          "R7"
+        ],
+        "title": "Owner actions during run and review resume on current head"
+      },
+      {
+        "depends_on": [],
+        "id": "TASK-8",
+        "paths": [
+          "src/prism_factory/runner.py",
+          "tests/test_credentials.py"
+        ],
+        "priority": 1,
+        "proposed_id": "T8",
+        "requirement_ids": [
+          "R8"
+        ],
+        "title": "Clean up copied worker credentials on every launch outcome"
+      },
+      {
+        "depends_on": [
+          "TASK-2"
+        ],
+        "id": "TASK-9",
+        "paths": [
+          "src/prism_factory/runner.py",
+          "tests/test_scheduler.py"
+        ],
+        "priority": 2,
+        "proposed_id": "T9",
+        "requirement_ids": [
+          "R10"
+        ],
+        "title": "Hold dependent tasks when base lacks a verified prerequisite merge"
+      },
+      {
+        "depends_on": [
+          "TASK-6"
+        ],
+        "id": "TASK-10",
+        "paths": [
+          "src/prism_factory/resources/dashboard.js"
+        ],
+        "priority": 2,
+        "proposed_id": "T10",
+        "requirement_ids": [
+          "R9"
+        ],
+        "title": "Dashboard focus retention and release trace"
+      },
+      {
+        "depends_on": [
+          "TASK-1",
+          "TASK-5",
+          "TASK-6",
+          "TASK-10"
+        ],
+        "id": "TASK-11",
+        "paths": [],
+        "priority": 3,
+        "proposed_id": "T11",
+        "requirement_ids": [
+          "R11"
+        ],
+        "title": "Protected staging drill from the disposable demo repo"
+      }
+    ]
+  },
+  "revision": 1
+}
