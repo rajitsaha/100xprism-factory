@@ -174,7 +174,7 @@ class Runner:
             if wt is None:
                 raise Conflict("no_worktree_to_reuse", f"{task_id} has no active worktree to reuse.")
             wt = dict(wt)
-            base = wt["base_sha"]
+            base = base_sha or wt["head_sha"] or wt["base_sha"]  # continue from the last accepted head
         else:
             base = base_sha or self._base_sha(doc["target_branch"])
             wt = worktrees.create_worktree(self.store, repo=self.repo, repo_id=self.repo_id, task_pk=task["id"],
@@ -211,7 +211,8 @@ class Runner:
 
     # ----------------------------------------------------------- launch
 
-    def _brief(self, role: str, task, attempt, wt, inv_id: str, inbox: Path, review_sha: str | None) -> tuple[str, dict]:
+    def _brief(self, role: str, task, attempt, wt, inv_id: str, inbox: Path, review_sha: str | None,
+               notes: str | None = None) -> tuple[str, dict]:
         doc = load_revision(self.store, self.repo, task["epic_id"], int(attempt["plan_revision"]))
         spec = next(t for t in doc["tasks"] if t["id"] == task["task_id"])
         reqs = [r for r in doc["requirements"] if r["id"] in spec["requirement_ids"]]
@@ -249,6 +250,8 @@ class Runner:
                       f"Publish one handoff JSON to `{inbox}` with `result` approve|changes_requested, "
                       f"`sha` `{review_sha}`, `findings` ([{{severity, file, message}}]), `summary`, and "
                       f"`next_action`. Use the same command:", "", "```bash", handoff_cmd, "```"]
+        if notes:
+            lines += ["", "## Why this attempt exists", redact_text(notes)]
         context = {"role": role, "task_id": task["task_id"], "epic_id": task["epic_id"],
                    "plan_revision": attempt["plan_revision"], "requirements": [r["id"] for r in reqs],
                    "checks": sorted({c for r in reqs for c in r["acceptance_check_ids"]}),
@@ -258,7 +261,7 @@ class Runner:
         return "\n".join(lines) + "\n", context
 
     def launch(self, attempt_id: int, role: str = "worker", *, model: str | None = None,
-               review_sha: str | None = None) -> dict:
+               review_sha: str | None = None, notes: str | None = None) -> dict:
         self.lock.require()
         if role not in ("worker", "reviewer"):
             raise InvalidInput("invalid_role", f"Unknown role {role!r}.")
@@ -278,7 +281,8 @@ class Runner:
         inv_id = f"INV-{secrets.token_hex(6)}"
         inbox = worktrees.inboxes_root(self.repo) / task["task_id"] / f"attempt-{attempt['number']}" / role / inv_id
         inbox.mkdir(parents=True, mode=0o700)
-        brief, context = self._brief(role, task, attempt, wt, inv_id, inbox, review_sha)
+        brief, context = self._brief(role, task, attempt, wt, inv_id, inbox, review_sha, notes)
+        context["notes"] = bool(notes)
         brief_path = inbox / "brief.md"
         brief_path.write_text(brief, encoding="utf-8")
         sandbox = self.sandbox or default_sandbox()

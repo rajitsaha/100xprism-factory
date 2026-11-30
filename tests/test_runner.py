@@ -98,7 +98,10 @@ class RunnerTestCase(IsolatedTestCase):
         self.launcher = RecordingTerminal()
         self.notified: list[dict] = []
         self.runner = self.make_runner()
-        self.addCleanup(self.kill_all)
+
+    def tearDown(self):
+        self.kill_all()  # stop every owned session before the temp tree is deleted
+        super().tearDown()
 
     def make_runner(self, **kw):
         kw.setdefault("sandbox", self.sandbox or REAL or PassThroughSandbox())
@@ -110,11 +113,19 @@ class RunnerTestCase(IsolatedTestCase):
 
     def command(self, spec: LaunchSpec):
         mode = self.modes.get(spec.task_id, self.mode) if self.modes else self.mode
+        if spec.role == "reviewer" and getattr(self, "review_mode", None):
+            mode = self.review_mode
         probes = [str(paths.state_root()), str(self.main), *self.extra_probes]
         return [sys.executable, FAKE, mode, *probes]
 
     def kill_all(self):
-        for row in self.store.conn.execute("SELECT pgid FROM invocations WHERE pgid IS NOT NULL").fetchall():
+        import sqlite3
+
+        try:
+            rows = self.store.conn.execute("SELECT pgid FROM invocations WHERE pgid IS NOT NULL").fetchall()
+        except sqlite3.ProgrammingError:  # already torn down by a test that re-ran setUp
+            return
+        for row in rows:
             try:
                 os.killpg(row["pgid"], signal.SIGKILL)
             except (ProcessLookupError, PermissionError):

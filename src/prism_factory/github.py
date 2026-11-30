@@ -95,6 +95,14 @@ class GitHub(Protocol):
 
     def push_branch(self, *, root: Path, sha: str, branch: str) -> None: ...
 
+    def check_runs(self, sha: str) -> list[CheckRun]: ...
+
+    def candidate_checks(self, number: int) -> tuple[str | None, list[CheckRun]]: ...
+
+    def commit_in_branch(self, sha: str, branch: str) -> bool: ...
+
+    def latest_review(self, number: int, head_sha: str) -> str | None: ...
+
 
 _SAFE_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.?(?:/|$))[A-Za-z0-9._/-]+$")
 
@@ -233,6 +241,23 @@ class GhCli:
         data = self._json(["api", f"repos/{self.slug}/commits/{sha}/check-runs?per_page=100"]) or {}
         return [CheckRun(r["name"], r["status"], r.get("conclusion"), r["head_sha"], r.get("html_url", ""),
                          str(r.get("id"))) for r in data.get("check_runs", [])]
+
+    def candidate_checks(self, number: int) -> tuple[str | None, list[CheckRun]]:
+        """The PR's current merge candidate and the checks reported for it.
+
+        GitHub computes a test merge commit (``merge_commit_sha``) for an open
+        PR; Actions ``pull_request`` runs build that candidate and report their
+        check runs on the PR head. A new candidate (base moved) or head yields a
+        new candidate SHA, which invalidates earlier CI evidence.
+        """
+        data = self._json(["api", f"repos/{self.slug}/pulls/{int(number)}"]) or {}
+        candidate = data.get("merge_commit_sha")
+        head = (data.get("head") or {}).get("sha")
+        return candidate, (self.check_runs(head) if head else [])
+
+    def commit_in_branch(self, sha: str, branch: str) -> bool:
+        data = self._json(["api", f"repos/{self.slug}/compare/{branch}...{sha}"]) or {}
+        return data.get("status") in ("behind", "identical")
 
     # ------------------------------------------------------------- git writes
 

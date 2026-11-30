@@ -30,6 +30,8 @@ class FakeGitHub:
         self.checks: dict[str, list[CheckRun]] = {}
         self.reviews: dict[tuple[int, str], str] = {}
         self.calls: list[tuple] = []
+        self.candidates: dict[int, str] = {}
+        self.target_commits: dict[str, set[str]] = {}
         self.fail_next: dict[str, Exception] = {}
         self.timeout_after_create: set[str] = set()
 
@@ -108,6 +110,32 @@ class FakeGitHub:
         self._maybe_fail("check_runs")
         return list(self.checks.get(sha, []))
 
+    def candidate_checks(self, number: int):
+        self._maybe_fail("candidate_checks")
+        pr = self.prs[int(number)]
+        candidate = self.candidates.get(pr.number) or fake_sha("candidate", pr.number, pr.head_sha)
+        return candidate, list(self.checks.get(candidate, []))
+
+    def candidate(self, number: int) -> str:
+        return self.candidate_checks(number)[0]
+
+    def move_base(self, number: int) -> str:
+        """Simulate the target branch moving: same head, new merge candidate."""
+        pr = self.prs[number]
+        self.candidates[number] = fake_sha("candidate", number, pr.head_sha, len(self.calls))
+        return self.candidates[number]
+
+    def commit_in_branch(self, sha: str, branch: str) -> bool:
+        self._maybe_fail("commit_in_branch")
+        return sha in self.target_commits.get(branch, set())
+
+    def push_head(self, number: int, sha: str) -> None:
+        """Someone pushes a new head to the PR branch outside Factory."""
+        pr = self.prs[number]
+        self.branches[pr.head_ref] = sha
+        self.prs[number] = replace(pr, head_sha=sha)
+        self.candidates.pop(number, None)
+
     def latest_review(self, number: int, head_sha: str) -> str | None:
         self._maybe_fail("latest_review")
         return self.reviews.get((int(number), head_sha))
@@ -122,6 +150,7 @@ class FakeGitHub:
         for path, content in contents.items():
             self.files[(sha, path)] = content
         self.prs[number] = replace(pr, state="MERGED", merge_commit=sha, base=base or pr.base, merged_by="human")
+        self.target_commits.setdefault(base or pr.base, set()).add(sha)
         return sha
 
     def close(self, number: int) -> None:
