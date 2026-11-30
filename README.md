@@ -73,7 +73,7 @@ Context engineering prepares the information a session needs. Retrieval is one w
 
 ## What does it cost to ship with AI?
 
-The Factory should show **AI spend per PR, per feature, and per product** alongside delivery time and quality. Include planning, implementation, review, and retries. A rejected attempt still consumes resources.
+The Factory should show **AI spend per PR, per feature, and per product** alongside delivery time and quality. Include planning, implementation, review, and retries. A rejected attempt still consumes resources. Factory keeps a history for each worktree in local SQLite, including the task context, session and review timing, token usage, and known cost. The dashboard can show that history after the worktree is cleaned up.
 
 | Level | What to count |
 |---|---|

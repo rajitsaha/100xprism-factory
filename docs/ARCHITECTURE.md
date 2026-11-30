@@ -39,7 +39,9 @@ Use a controller-owned SQLite database outside the Git checkout. The Factory sta
 | Record | Key fields |
 |---|---|
 | Plan revision | Repo ID, epic ID, revision, plan PR and approved commit, policy digest, requirements, task graph |
-| Task attempt | Task ID, attempt number, lease token and deadline, base SHA, branch, worktree, worker and reviewer session IDs, process handle |
+| Worktree | Stable worktree ID, repo and task IDs, assigned name and path, branch, base SHA, creation and cleanup timestamps |
+| Task attempt | Task ID, attempt number, lease token and deadline, worktree ID, worker and reviewer session IDs, process handle |
+| Worktree session | Worktree, attempt, and invocation IDs, role and model, context record, start and end timestamps, active duration, result, and usage event references |
 | Checkpoint or handoff | Attempt and lease IDs, current SHA, step, evidence references, result, blockers, next action |
 | Evidence | Source identity, check ID, result, timestamp, plan revision, and exact PR head, merge candidate, merged SHA, or artifact digest |
 | External action | Stable operation key, kind, intended target, status, and GitHub issue, PR, CI, or deployment ID when available |
@@ -71,9 +73,15 @@ Before rollout, record the eligible prior digest, alert destination, receipt cri
 
 After the approved target release passes its observation window, persist the verified release outcome, then schedule worktree cleanup for that epic. Remove each clean Factory-owned worktree with no active lease and a saved handoff. Delete its temporary handoff files after confirming worktree removal. Preserve dirty or disputed worktrees and show skipped or pending cleanup in the dashboard. A breach, rollback, or blocked release keeps the epic's remaining worktrees available for remediation.
 
+### Worktree history
+
+Keep each worktree's history in local SQLite, keyed by its stable ID. A new worktree receives a new ID even if its name or path is reused. Reusing a worktree for a retry adds a new attempt or invocation to its existing history. The controller records the approved brief, policy and source revisions, skill versions, redacted checkpoint summaries, session outcome, timing, token usage, and cost source. Capture provider-reported input, output, and cache counts when available.
+
+Separate active session time from elapsed wall time and time spent waiting for review, CI, or approval. Capture observed start and end times and preserve unknown usage or durations as unknown. Record available telemetry before acknowledging a handoff. Attach usage reported at session exit to the same invocation. On restart, reconcile incomplete invocations with available session results. Worktree removal records a cleanup event and timestamp. The history remains queryable for monitoring and later work.
+
 ## Dashboard
 
-A local authenticated dashboard reads the same state as the CLI. A snapshot carries its last event sequence so reconnects can replay later redacted events. Show the current decision, its blocker and owner, exact evidence links, attempts, elapsed time, and model spend. Filter by repo and epic. Enforce repo-scoped access before hosting for multiple users.
+A local authenticated dashboard reads the same state as the CLI. A snapshot carries its last event sequence so reconnects can replay later redacted events. Show the current decision, its blocker and owner, exact evidence links, attempts, elapsed time, and model spend. Filter by repo and epic, then drill into a worktree by ID or name, including removed worktrees. Enforce repo-scoped access before hosting for multiple users.
 
 ## Cost accounting
 

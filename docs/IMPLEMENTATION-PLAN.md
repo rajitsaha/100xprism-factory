@@ -56,13 +56,14 @@ Create `src/prism_factory/github.py` and `tests/test_plan_approval.py`. Add plan
 
 ### T05 · Run one worker and accept a durable handoff
 
-Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tests/test_runner.py`. Expose worker and reviewer launch interfaces with role, approved revision, lease, base SHA, and paths. Extend the store for attempts and evidence.
+Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tests/test_runner.py`. Expose worker and reviewer launch interfaces with role, approved revision, lease, base SHA, and paths. Extend the store for worktree identities, session context and timing, attempts, and evidence.
 
 - [ ] Test that a worker can edit its worktree and cannot write protected controller state. Exercise timeouts, expired leases, dirty worktrees, and replayed handoffs.
 - [ ] Test that a successful handoff is durable before notifications and shutdown. Exercise headless exit, closure of a Factory-created terminal, and termination after a graceful shutdown timeout. Verify the controller leaves unrelated sessions and terminals untouched and shows pending cleanup until exit is confirmed.
 - [ ] Test two concurrent tasks publishing handoffs. Assert that each session can write only to its assigned inbox, including when it tries a sibling path directly. Retry one task on the same worktree and verify it gets a new inbox. An identical replay is accepted once and conflicting content preserves the first submission.
 - [ ] Test worktree cleanup against both tasks. Removing one worktree removes only its matching handoff files and preserves its durable record. Retain the files after a dirty-worktree refusal. If cleanup stops after worktree removal, retry it on restart.
-- [ ] Save the next action and current SHA, notify the supervisor, then exit the attempt's Claude process and close its owned terminal. Delete only the matching handoff files after confirmed worktree removal. Reconcile cleanup on restart. Separate review from implementation and give the reviewer the exact diff and requirements.
+- [ ] Test a retry that reuses a worktree and a new worktree that reuses a name. Save a distinct invocation with its redacted context record, timing, and observed usage. Verify the history can be read after its files are removed.
+- [ ] Save the next action, current SHA, and available session telemetry in SQLite, notify the supervisor, then exit the attempt's Claude process and close its owned terminal. Delete only the matching handoff files after confirmed worktree removal. Reconcile cleanup on restart. Separate review from implementation and give the reviewer the exact diff and requirements.
 - [ ] Verify one real Claude worker can finish a small task under the selected permissions. A stale result must leave the current attempt unchanged.
 
 ### T06 · Review, repair CI, and verify merge
@@ -88,7 +89,7 @@ Create `src/prism_factory/scheduler.py` and `tests/test_scheduler.py`.
 Create `src/prism_factory/dashboard.py`, `src/prism_factory/usage.py`, and `tests/test_dashboard.py` and `tests/test_usage.py`.
 
 - [ ] Test event ordering, replay from a snapshot cursor, redaction, an unknown cost source, unattributed intake later assigned to a feature, fractional cost precision, duplicate metering, and a $6 shared PR split equally across two features.
-- [ ] Serve authenticated loopback status and events. Attach evidence links to each gate. Record each invocation once. Allocate shared PR spend by approved weights. Attribute unshared spend at the most specific verified scope and keep unknown costs and unattributed ownership visible.
+- [ ] Serve authenticated loopback status and events. Add a per-worktree view with context, invocation history, input, output, and cache tokens, active and waiting times, and spend. Include removed worktrees and distinguish unavailable values. Attach evidence links to each gate. Record each invocation once. Allocate shared PR spend by approved weights. Attribute unshared spend at the most specific verified scope and keep unknown costs and unattributed ownership visible.
 - [ ] In the three-task demo, confirm changes appear in the dashboard and that totals can be traced to individual invocations and rolled up without duplication.
 
 ## M4 · Staging and recovery
@@ -100,7 +101,7 @@ Create `src/prism_factory/release.py` and `tests/test_release.py`. Add the provi
 - [ ] Test wrong digests, missing observations, insufficient samples, stale approvals, a failed rollback, and controller restart during deployment.
 - [ ] Pin the verified merged SHA, build one artifact, and register the deployment with protected CI. Record threshold breaches and delivered alert receipts. Restore the prior eligible digest under the approved policy and gather fresh samples.
 - [ ] Run the drill and independently verify the alert receipt and restored digest. The dashboard shows the full trace with the epic open for remediation.
-- [ ] Test a verified release with two clean owned worktrees, a dirty worktree, and an unrelated worktree. Remove only the clean owned worktrees and their matching temporary handoff files after persisting release evidence. Test replay after an interrupted cleanup and retain worktrees during the rollback drill.
+- [ ] Test a verified release with two clean owned worktrees, a dirty worktree, and an unrelated worktree. Remove only the clean owned worktrees and their matching temporary handoff files after persisting release evidence. Verify removed worktrees still show their telemetry in the dashboard. Test replay after an interrupted cleanup and retain worktrees during the rollback drill.
 
 **Production follow-up.** Select a service owner, release thresholds, and recovery procedure before adding canary and post-promotion windows. Use the attested staging artifact and the same evidence contract.
 

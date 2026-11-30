@@ -126,13 +126,15 @@ Verify ownership before signalling a process or closing a terminal. If graceful 
 
 The dashboard shows epic and task states, the latest check, the blocking reason, review and CI links, elapsed time, and cost coverage. The event stream carries the same identities used by the controller. Verify ordered replay after reconnect and keep unknown spend visible.
 
+The worktree view shows its name, task, branch and commit, current or removed status, and all attempts. For each attempt, show the redacted context summary and source revisions, tools or skills selected for the session, model, token breakdown, metered or estimated cost, outcome, and start, end, active, and waiting times where observed. Persist this history in local SQLite outside the worktree. After cleanup, the same dashboard view still resolves by worktree ID and displays the retained context and telemetry.
+
 An epic handoff names the pinned merged SHA, the verified requirements and tasks, and the approved release policy. A staging drill must record the deployment ID, measured breach, delivered alert receipt, restored baseline digest, and fresh recovery samples. Production rollout follows only after the staging drill meets its acceptance criteria.
 
 ### REL-02 · Clean up after a verified release
 
 When the release to the approved target is verified, save its SHA, artifact digest, observation evidence, and outcome before starting cleanup. For a staging-only epic, passing that target's release policy is sufficient. A recovered rollback leaves the epic open for remediation.
 
-Find the epic's eligible Factory-owned worktrees from controller state. Require each worktree to be clean, free of an active attempt lease, and backed by its durable handoff. Remove it with Git's normal worktree removal, verify removal, and unlink its matching temporary handoff files. Keep durable handoffs and release evidence. Report dirty, disputed, or failed removals with their paths and reasons. Retry pending cleanup on restart without changing the verified release outcome.
+Find the epic's eligible Factory-owned worktrees from controller state. Require each worktree to be clean, free of an active attempt lease, and backed by its durable handoff. Remove it with Git's normal worktree removal, verify removal, and unlink its matching temporary handoff files. Keep durable handoffs, per-worktree history, and release evidence in SQLite. Report dirty, disputed, or failed removals with their paths and reasons. Retry pending cleanup on restart without changing the verified release outcome.
 
 ## Demo acceptance
 
