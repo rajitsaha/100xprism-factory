@@ -35,7 +35,7 @@ An **AI software factory** is the tooling that makes this lifecycle repeatable i
 The dashboard design follows three loops.
 
 - **Plan review.** Turn the request into requirements and tasks. Pair-loop review sends unresolved findings back to the planner. A human approves the resulting plan PR before implementation.
-- **Code review.** Each worker uses a task branch and worktree. Its handoff records the current commit, test results, PR, and remaining work. The controller saves that handoff before closing the session. A changed PR head needs fresh review.
+- **Code review.** Each worker uses a task branch and worktree. Its handoff records the current commit, test results, PR, and remaining work. After a successful handoff, the controller saves it, exits the task's Claude session, and closes any terminal it started for that task. This frees the live session and local resources while preserving the task record. A changed PR head needs fresh review.
 - **Release and recovery.** Required CI checks decide whether a reviewed change can merge. Regression runs on the actual merged commit. Staging then checks the artifact that would be promoted. Health monitoring can stop a rollout, trigger approved rollback, and verify recovery.
 
 For checkout, a requirement ID can link the status-mapping unit test, the end-to-end checkout test, and the UI and accessibility review. The repo policy also specifies coverage and security checks, plus a performance test when the change warrants one. The dashboard should show which evidence cleared each gate and why a missing, failing, or stale check stopped progress.

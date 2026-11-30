@@ -47,7 +47,9 @@ Use a controller-owned SQLite database outside the Git checkout. The Factory sta
 
 Select ready tasks by priority and stable ID. Reserve the worker slot and lease in one transaction. Overlapping owned resources serialize even if the tasks have no dependency edge. Each update must match the current lease and attempt. Reject late writes and keep the earlier attempt in history.
 
-Persist a handoff, its state transition, and its event together before acknowledging it. Notify the supervisor through the saved event. Close only a process whose ownership can still be verified. Preserve dirty or disputed worktrees. After restart, reconcile leases, actual Git state, and outstanding GitHub actions before scheduling. For ambiguous external outcomes, look up the action by its key or persisted ID before retrying. Keep unknown outcomes visible until resolved.
+Persist a handoff, its state transition, and its event together before acknowledging it. Notify the supervisor through the saved event. On every successful task completion, exit any remaining Claude sessions owned by that task and close their Factory-created terminals. Apply the same cleanup when a worker or reviewer successfully hands off its stage, including while the task waits on CI or human review. This releases the live Claude context and process memory and avoids extra model calls while waiting. Retain the saved handoff, evidence, and metered spend.
+
+Request a graceful exit, then terminate a verified owned process group if it exceeds the shutdown timeout. Verify that it exited before releasing the worker slot. Record pending cleanup and reconcile it after restart. Preserve dirty or disputed worktrees. After restart, reconcile leases, actual Git state, owned processes, and outstanding GitHub actions before scheduling. For ambiguous external outcomes, look up the action by its key or persisted ID before retrying. Keep unknown outcomes visible until resolved.
 
 ## PR and release gates
 

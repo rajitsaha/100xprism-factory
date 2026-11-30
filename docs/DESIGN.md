@@ -112,6 +112,12 @@ Use independent Claude sessions for implementation and review. Pin the approved 
 | `blocked` | Record the failed decision, reason, expected action, and owner. An authorized retry before merge starts from the current PR head and uses its current merge candidate for CI. A post-merge regression retry uses the observed merged SHA. |
 | `cancelled` | An owner can cancel an unfinished task. Persist a terminal outcome, release the owned lease and process, and retain work and evidence. The task stays cancelled. Continuing the work requires a successor task with a new ID in an approved plan revision. |
 
+### EXEC-02 · Close completed sessions
+
+After accepting a successful worker or reviewer handoff, save its result and notify the supervisor before exiting the Claude session. Reap a headless session and close any terminal opened for the attempt. Before marking a task complete, reconcile any remaining Factory-owned sessions for that task. Resume future fixes from the saved evidence in a session for the authorized attempt.
+
+Verify ownership before signalling a process or closing a terminal. If graceful shutdown times out, terminate the verified owned process group and confirm exit. Show cleanup as pending until that confirmation. The supervisor session and user terminal have separate lifecycles.
+
 ## OBS-01 and REL-01 · Show evidence and release
 
 The dashboard shows epic and task states, the latest check, the blocking reason, review and CI links, elapsed time, and cost coverage. The event stream carries the same identities used by the controller. Verify ordered replay after reconnect and keep unknown spend visible.
@@ -123,5 +129,5 @@ An epic handoff names the pinned merged SHA, the verified requirements and tasks
 - [ ] On a clean machine profile, install the skill twice. Both runs resolve to one intact skill.
 - [ ] Open Claude Code in a repo initialized by 100xPrism. All three input forms reach the correct route. From a subdirectory, Factory resolves the same repo.
 - [ ] Save and reload a valid draft. A malformed ID, cycle, or missing check has a specific error and causes no external action.
-- [ ] In the next milestone, show a failed required check block a task, a new commit require fresh review, and a verified human merge release its dependent.
+- [ ] In the next milestone, show a failed required check block a task, a new commit require fresh review, and a verified human merge release its dependent. Verify completed task sessions and Factory-created terminals exit after the handoff is saved.
 - [ ] In later milestones, restart after a saved handoff, observe the final dashboard trace, and verify a real staging rollback.

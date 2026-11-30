@@ -59,7 +59,8 @@ Create `src/prism_factory/github.py` and `tests/test_plan_approval.py`. Add plan
 Create `src/prism_factory/runner.py`, `src/prism_factory/worktrees.py`, and `tests/test_runner.py`. Expose worker and reviewer launch interfaces with role, approved revision, lease, base SHA, and paths. Extend the store for attempts and evidence.
 
 - [ ] Test that a worker can edit its worktree and cannot write protected controller state. Exercise timeouts, expired leases, dirty worktrees, and replayed handoffs.
-- [ ] Add release of the owned process after a committed handoff. Save the next action and current SHA before notifying the supervisor. Separate review from implementation and give the reviewer the exact diff and requirements.
+- [ ] Test that a successful handoff is durable before notifications and shutdown. Exercise headless exit, closure of a Factory-created terminal, and termination after a graceful shutdown timeout. Verify the controller leaves unrelated sessions and terminals untouched and shows pending cleanup until exit is confirmed.
+- [ ] Save the next action and current SHA, notify the supervisor, then exit the attempt's Claude process and close its owned terminal. Reconcile cleanup on restart. Separate review from implementation and give the reviewer the exact diff and requirements.
 - [ ] Verify one real Claude worker can finish a small task under the selected permissions. A stale result must leave the current attempt unchanged.
 
 ### T06 · Review, repair CI, and verify merge
@@ -68,7 +69,7 @@ Create `src/prism_factory/gates.py` and `tests/test_gates.py`. Use GitHub and ru
 
 - [ ] Test a failed gate, wrong PR base, invalidated approval after a head change, a candidate-only change, denied human approval, duplicated CI failure, retry against the current PR head before merge, terminal cancellation with a new task ID for successor work, and failed post-merge regression that blocks dependents.
 - [ ] Publish only a locally checked head. Maintain separate review and CI evidence, return one retry per new failed check, and require fresh checks after changes. Observe the human merge and verify its true target SHA before marking the task `verified`.
-- [ ] In the demo repo, fail one required CI check, fix it in the same task, get a fresh approval, and show that the task becomes `verified` after the human merge and regression.
+- [ ] In the demo repo, fail one required CI check, fix it in the same task, get a fresh approval, and show that the task becomes `verified` after the human merge and regression. Confirm that the task leaves no owned Claude process or terminal running.
 
 ## M3 · Parallel epic and live evidence
 
