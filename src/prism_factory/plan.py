@@ -22,6 +22,7 @@ PLAN_ARTIFACT_DIR = ".factory/plans"
 DEFAULT_POLICY = {
     "max_parallel": 2,          # worker slots for this epic
     "fix_budget": 2,            # automatic fix attempts per task before `blocked`
+    "conflict_budget": 5,       # automatic merge-conflict resolutions per task (not counted in fix_budget)
     "required_checks": [],      # CI check names required on the merge candidate (empty: every reported check)
     "regression_checks": [],    # CI check names required on the merged SHA (empty: every reported check)
     "check_app": None,          # GitHub App slug whose check runs count (None: any app)
@@ -217,7 +218,7 @@ def normalize_policy(value: Any, errors: _Errors) -> dict:
     for key in value:
         if key not in DEFAULT_POLICY:
             errors.add(f"policy.{key}", "unknown_field", f"Unknown policy field {key!r}.")
-    for key, low, high in (("max_parallel", 1, 16), ("fix_budget", 0, 10)):
+    for key, low, high in (("max_parallel", 1, 16), ("fix_budget", 0, 10), ("conflict_budget", 0, 20)):
         if key in value:
             v = value[key]
             if not isinstance(v, int) or isinstance(v, bool) or not low <= v <= high:

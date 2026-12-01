@@ -44,7 +44,7 @@ In Claude Code, run `/factory <feature request>`. The skill interviews you and s
 100xprism-factory plan sync EPIC-1 --repo .        # verifies the merged artifact and creates one issue per task
 ```
 
-A draft can pin a `policy` with these keys: `max_parallel`, `fix_budget`, `required_checks`, `regression_checks`, `check_app`, `merge`, and `merge_sensitive_paths`. `merge` decides who merges a green task PR: `human`, `auto`, or `decide` (the default for new drafts). See [Who merges](#who-merges).
+A draft can pin a `policy` with these keys: `max_parallel`, `fix_budget`, `conflict_budget`, `required_checks`, `regression_checks`, `check_app`, `merge`, and `merge_sensitive_paths`. `merge` decides who merges a green task PR: `human`, `auto`, or `decide` (the default for new drafts). See [Who merges](#who-merges).
 
 ## 3 · Build
 
@@ -70,7 +70,7 @@ A session that cannot start blocks its task with the reason, and the run continu
 
 `session.log` is the session's full transcript, including the output of every command it ran and every file it read. The window shows that transcript, after redacting known token formats and stripping terminal control characters. Treat inboxes and the iTerm2 scrollback as sensitive.
 
-Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A task becomes `verified` only after the approved head is merged into the target, by Factory or by a human, and regression passes on the merged SHA.
+Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A PR that conflicts with its target (usually because another task merged first) gets a worker that merges the target tip, resolves the conflicts, and reruns the full test suite. Factory publishes the result only if those checks pass, then gets a fresh review and CI. Conflict resolutions draw on `conflict_budget` (5 per task by default), not `fix_budget`, and do not count as churn in the merge decision. A task becomes `verified` only after the approved head is merged into the target, by Factory or by a human, and regression passes on the merged SHA.
 
 Owner controls:
 

@@ -864,13 +864,36 @@ class MergeConflictTests(GatesTestCase):
         self.assertEqual((out["state"], out["reason"]), ("running", "merge_conflict"))
         tip = git(self.main, "rev-parse", "origin/main")
         inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
-        self.assertIn(f"Merge `{tip}`", (Path(inbox) / "brief.md").read_text())
+        brief = (Path(inbox) / "brief.md").read_text()
+        self.assertIn(f"Merge `{tip}`", brief)
+        self.assertIn("FULL test suite", brief)
         ev = self.store.conn.execute("SELECT check_id, result FROM evidence WHERE check_id = 'merge_conflict'").fetchone()
         self.assertEqual(tuple(ev), ("merge_conflict", "fail"))
         again = self.gates._conflict(self.gates.task(self.T1), self.gh.prs[number],
                                     self.gates.doc(self.gates.task(self.T1)))
         self.assertEqual(again["note"], "conflict already being fixed")
-        self.assertEqual(self.state()["fix_attempts"], 1)
+        self.assertEqual(self.state()["fix_attempts"], 0, "a conflict does not spend the fix budget")
+
+    def test_a_conflict_is_resolved_even_after_the_fix_budget_is_spent(self):
+        task = self.to_pr()
+        number = task["pr_number"]
+        self.store.conn.execute("UPDATE tasks SET fix_attempts = 2 WHERE task_id = ?", (self.T1,))
+        self.gh.prs[number] = replace(self.gh.prs[number], mergeable="CONFLICTING")
+        out = self.gates.evaluate(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("running", "merge_conflict"))
+        self.assertEqual(self.state()["fix_attempts"], 2)
+
+    def test_the_conflict_budget_bounds_automatic_resolutions(self):
+        task = self.to_pr()
+        number = task["pr_number"]
+        with self.store.transaction() as conn:
+            for i in range(5):
+                conn.execute("INSERT INTO ci_failures (task_pk, check_name, sha, run_id, kind, action, created_at)"
+                             " VALUES (?, 'merge_conflict', ?, ?, 'candidate', 'seen', 'x')",
+                             (task["id"], f"{i}" * 40, f"tip{i}"))
+        self.gh.prs[number] = replace(self.gh.prs[number], mergeable="CONFLICTING")
+        out = self.gates.evaluate(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "conflict_budget_exhausted"))
 
 
 if __name__ == "__main__":

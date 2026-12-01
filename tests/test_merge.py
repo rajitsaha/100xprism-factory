@@ -246,6 +246,12 @@ class MergeStepTests(GatesTestCase):
                                  sha=task["approved_head_sha"], sha_kind="head", source="owner")
         self.assertEqual(self.gates.merge_step(self.T1)["outcome"], "merged")
 
+    def test_conflict_resolutions_are_not_churn(self):
+        task = self.ready()
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE attempts SET outcome = 'merge_conflict' WHERE task_pk = ?", (task["id"],))
+        self.assertEqual(self.gates.observe_merge(self.gates.task(self.T1), self.gh.prs[task["pr_number"]]).attempts, 0)
+
     def test_human_mode_is_quiet_and_other_states_have_nothing_to_decide(self):
         self.assertIsNone(self.gates.merge_step(self.T1), "a queued task has nothing to decide")
         self.ready()

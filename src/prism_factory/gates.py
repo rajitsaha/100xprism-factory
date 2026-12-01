@@ -29,6 +29,7 @@ ACTIVE_GATES = ("reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiti
 PAUSABLE = ("queued", "running", "reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression",
             "blocked")
 TERMINAL = ("verified", "cancelled")
+DEFAULT_CONFLICT_BUDGET = 5  # automatic merge-conflict resolutions per task
 # Merge failures worth another try on the next tick rather than a hand-off to the owner.
 _RETRYABLE_MERGE = ("timed out", "timeout", "base branch was modified", "tls handshake", "connection reset",
                     "502", "503", "504")
@@ -202,9 +203,22 @@ class Gates:
     # ------------------------------------------------------------ fixes
 
     def schedule_fix(self, task, *, reason: str, notes: str, authorized_by: str | None = None) -> dict:
-        """End the current attempt and launch a fix attempt on the same worktree."""
+        """End the current attempt and launch a fix attempt on the same worktree.
+
+        A merge conflict comes from other merges into the target, not from the task's own work, so it
+        draws on ``conflict_budget`` (resolutions per task) instead of ``fix_budget``.
+        """
         policy = self.policy(task)
-        if authorized_by is None and task["fix_attempts"] >= policy["fix_budget"]:
+        conflict = reason == "merge_conflict"
+        if authorized_by is None and conflict:
+            used = self.store.conn.execute(
+                "SELECT COUNT(*) FROM ci_failures WHERE task_pk = ? AND check_name = 'merge_conflict'",
+                (task["id"],)).fetchone()[0]
+            if used > int(policy.get("conflict_budget", DEFAULT_CONFLICT_BUDGET)):
+                return self.block(task, "conflict_budget_exhausted", decision=reason,
+                                  action=f"Owner authorizes a retry (`task retry {task['task_id']}`) or cancels "
+                                         "the task.")
+        elif authorized_by is None and task["fix_attempts"] >= policy["fix_budget"]:
             return self.block(task, "fix_budget_exhausted", decision=reason,
                               action=f"Owner authorizes a retry (`task retry {task['task_id']}`) or cancels the task.")
         # Before anything changes: a refused login must not spend the budget or drop these notes.
@@ -216,7 +230,7 @@ class Gates:
             self._sync_worktree(task, task["pr_head_sha"])
         with self.store.transaction() as conn:
             conn.execute("UPDATE tasks SET fix_attempts = fix_attempts + ? WHERE id = ?",
-                         (0 if authorized_by else 1, task["id"]))
+                         (0 if authorized_by or conflict else 1, task["id"]))
             Store.append_event(conn, "task.fix_scheduled", repo_id=self.repo_id, entity_type="task",
                                entity_id=task["task_id"], payload={"reason": reason, "authorized_by": authorized_by})
         task = self.task(task["task_id"])
@@ -366,8 +380,10 @@ class Gates:
         ci = self.store.conn.execute(
             "SELECT COUNT(DISTINCT check_id) AS n FROM evidence WHERE task_pk = ? AND kind = 'ci' AND sha = ?"
             " AND result = 'pass'", (task["id"], task["candidate_sha"])).fetchone()["n"]
-        attempts = self.store.conn.execute("SELECT COUNT(*) AS n FROM attempts WHERE task_pk = ?",
-                                           (task["id"],)).fetchone()["n"]
+        # Conflict resolutions come from other merges, so they are not churn in the task's own work.
+        attempts = self.store.conn.execute(
+            "SELECT COUNT(*) AS n FROM attempts WHERE task_pk = ? AND COALESCE(outcome, '') != 'merge_conflict'",
+            (task["id"],)).fetchone()["n"]
         mode = self.merge_mode(task)
         files = [ChangedFile(*f) for f in self.gh.pr_files(pr.number)] if mode != "human" else []
         return Observation(
@@ -561,8 +577,12 @@ class Gates:
         if not new:
             return {"task_id": task["task_id"], "state": task["state"], "note": "conflict already being fixed"}
         notes = (f"Your PR conflicts with `{target}`. Merge `{tip}` (the current `{target}` tip; it is already in "
-                 "your clone's object store) into your branch, resolve every conflict, run the tests, and commit "
-                 "the merge.")
+                 "your clone's object store) into your branch with `git merge`, not a rebase. Resolve every conflict "
+                 "so that both your change and the target's change keep working, and leave no conflict markers. "
+                 "Then run the project's FULL test suite, not only the tests near your change, because the merge "
+                 "combines code that was never tested together. Fix anything the merge broke, commit the merge, and "
+                 "report every check you ran in `checks`. Factory publishes the new head only if those checks pass, "
+                 "and it gets a fresh independent review and CI.")
         return self.schedule_fix(task, reason="merge_conflict", notes=notes)
 
     def _ci_notes(self, failures) -> str:

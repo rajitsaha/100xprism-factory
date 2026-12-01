@@ -121,7 +121,7 @@ Use independent Claude sessions for implementation and review. Pin the approved 
 |---|---|
 | `queued` | The approved task waits until its dependencies are verified and a worker slot is available. Then the controller can launch one active attempt. |
 | `running` | A valid checkpoint or handoff identifies the current attempt and SHA. |
-| `reviewing` / `waiting_ci` | Track independent review and CI separately. Blocking findings or failed required CI schedule a fix while the retry budget allows it. When the budget is exhausted, move to `blocked` and require owner authorization for a retry. |
+| `reviewing` / `waiting_ci` | Track independent review and CI separately. Blocking findings or failed required CI schedule a fix while the retry budget allows it. When the budget is exhausted, move to `blocked` and require owner authorization for a retry. A conflict with the target schedules a resolution: merge the target tip, resolve, rerun the full test suite, and publish only a locally checked head for fresh review and CI. Each new (head, target tip) pair gets one resolution, bounded by its own `conflict_budget` rather than the fix budget. |
 | `awaiting_human_merge` | Current review and candidate checks pass for the intended target. Factory then makes the merge decision (EXEC-03): it merges the approved head itself, or it leaves the PR for a human with the reasons. A changed PR head returns to `reviewing` with CI pending for the new candidate. A candidate-only change returns to `waiting_ci` and keeps review of the unchanged head. |
 | `merged_waiting_regression` | Observe the exact approved PR merged to the target, then run or observe regression on its resulting SHA. Failed regression moves the task to `blocked` and holds dependents and release. |
 | `verified` | Required regression passes. Dependents and epic release can evaluate readiness. |
@@ -160,7 +160,7 @@ Each task resolves a merge mode. The owner's per-task setting (`task merge-mode 
 | Scope drift | The plan lists no `paths` for the task, or the diff changes files outside them. |
 | Size | More than 400 changed lines or more than 10 files. |
 | Review | The reviewer left any finding, even a minor one, or rated the merge risk anything but `low` (or gave no rating). |
-| Churn | The task needed a fix attempt, or more than one attempt (an owner retry). |
+| Churn | The task needed a fix attempt, or more than one attempt (an owner retry). Merge-conflict resolutions do not count. |
 | Evidence | No CI check passed on the merge candidate. |
 
 The reviewer's handoff carries `merge_risk` (`low`, `medium`, or `high`) and a one-line `merge_reason`. The rating can only make Factory more cautious. It can never override a hard gate or another signal.

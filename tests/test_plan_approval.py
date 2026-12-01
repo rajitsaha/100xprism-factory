@@ -268,6 +268,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(validate_draft(sample())["policy"]["merge"], "decide")
         doc = sample(policy={"max_parallel": 3, "fix_budget": 1, "required_checks": ["test"]})
         self.assertEqual(validate_draft(doc)["policy"]["max_parallel"], 3)
+        self.assertEqual(validate_draft(sample(policy={"conflict_budget": 0}))["policy"]["conflict_budget"], 0)
         for mode in ("human", "auto", "decide"):
             self.assertEqual(validate_draft(sample(policy={"merge": mode}))["policy"]["merge"], mode)
         doc = validate_draft(sample(policy={"merge_sensitive_paths": ["infra/*"]}))
@@ -276,7 +277,7 @@ class PolicyTests(unittest.TestCase):
     def test_invalid_policy(self):
         from prism_factory.errors import InvalidInput
 
-        for policy in ("x", {"max_parallel": 0}, {"fix_budget": True}, {"merge": "always"},
+        for policy in ("x", {"max_parallel": 0}, {"fix_budget": True}, {"conflict_budget": 21}, {"merge": "always"},
                        {"merge_sensitive_paths": "infra/*"}, {"bogus": 1}):
             with self.subTest(policy=policy), self.assertRaises(InvalidInput):
                 validate_draft(sample(policy=policy))
