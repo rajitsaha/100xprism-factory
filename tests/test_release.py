@@ -231,6 +231,131 @@ class StageTests(ReleaseTestCase):
         self.assertEqual(self.provider.builds.count("3" * 40), 1)
         self.assertEqual(restarted.run(rel["id"], self.policy)["status"], "verified", "completed releases are final")
 
+    def _crash_on(self, method: str, *, after: int = 0, before_effect: bool = True):
+        """Make ``provider.<method>`` kill the controller once, on its ``after``-th call."""
+        original = getattr(self.provider, method)
+        calls = {"n": 0}
+
+        def crashing(*args):
+            calls["n"] += 1
+            if calls["n"] == after + 1:
+                if not before_effect:
+                    original(*args)
+                raise KeyboardInterrupt(f"controller died in {method}")
+            return original(*args)
+
+        setattr(self.provider, method, crashing)
+        return lambda: setattr(self.provider, method, original)
+
+    def _restart_and_resume(self, rel_id: int, *, healthy_after_restart: list[bool] | None = None):
+        if healthy_after_restart is not None:
+            self.provider.health = list(healthy_after_restart)
+        restarted = ReleaseController(self.store, self.provider, repo=REPO, lock=self.lock, sleep=lambda s: None)
+        return restarted.stage("EPIC-1", self.policy, drill=True), restarted
+
+    def _breach_evidence(self, rel_id: int) -> dict:
+        row = self.store.conn.execute("SELECT * FROM releases WHERE id = ?", (rel_id,)).fetchone()
+        return json.loads(row["evidence"])
+
+    def test_restart_before_rollback_acknowledgement_resumes_recovery(self):
+        base = self.baseline()
+        # The rollback deploy reaches the target, then the controller dies before recording the acknowledgement.
+        restore = self._crash_on("deploy", after=1, before_effect=False)
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        before = self._breach_evidence(rel_id)
+        self.assertEqual(before["recovery_phase"], "rolling_back")
+        self.assertEqual(before["rollback_requested"]["to"], base["artifact_digest"])
+        self.assertNotIn("rolled_back", before)
+        self.assertEqual(self.provider.running["staging"], base["artifact_digest"])
+        deploys, alerts, builds = len(self.provider.deploys), dict(self.provider.alerts), list(self.provider.builds)
+        rel, _ = self._restart_and_resume(rel_id, healthy_after_restart=[True] * 5)
+        self.assertEqual(rel["id"], rel_id, "the in-progress release resumes")
+        self.assertEqual(rel["status"], "rolled_back")
+        ev = self.evidence(rel)
+        self.assertEqual(len(self.provider.deploys), deploys, "the acknowledged rollback is not redeployed")
+        self.assertEqual(self.provider.alerts, alerts, "no second alert")
+        self.assertEqual(self.provider.builds, builds, "nothing rebuilt")
+        self.assertEqual(ev["breach"], before["breach"], "the breach evidence is retained")
+        self.assertEqual(ev["alerted"], before["alerted"], "the alert evidence is retained")
+        self.assertTrue(ev["receipt_verified"])
+        self.assertEqual(ev["rolled_back"]["to"], base["artifact_digest"])
+        self.assertEqual(ev["restored_digest"], base["artifact_digest"])
+        self.assertEqual(ev["recovered"]["baseline"], base["artifact_digest"])
+        self.assertEqual((ev["recovered"]["samples"], ev["recovered"]["failures"]), (5, 0))
+        self.assertEqual(ev["recovery_phase"], "done")
+        self.assertEqual(self.provider.health, [], "fresh samples were taken after the restart")
+
+    def test_restart_before_rollback_reaches_the_target_redeploys_the_recorded_baseline(self):
+        base = self.baseline()
+        restore = self._crash_on("deploy", after=1, before_effect=True)
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        self.assertNotEqual(self.provider.running["staging"], base["artifact_digest"], "the candidate is still up")
+        rel, _ = self._restart_and_resume(rel_id)
+        self.assertEqual(rel["status"], "rolled_back")
+        self.assertEqual(self.provider.deploys[-1], ("staging", base["artifact_digest"]))
+        self.assertEqual(self.provider.running["staging"], base["artifact_digest"])
+        self.assertEqual(self.evidence(rel)["breach"]["error_rate"], 1.0)
+
+    def test_restart_after_rollback_acknowledgement_takes_fresh_samples(self):
+        base = self.baseline()
+        # Die while sampling the restored baseline: the rollback was acknowledged and the digest verified.
+        restore = self._crash_on("sample", after=5 + 2)  # 5 breach samples, then 2 of the recovery samples
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        before = self._breach_evidence(rel_id)
+        self.assertEqual(before["recovery_phase"], "sampling")
+        self.assertEqual(before["rolled_back"]["to"], base["artifact_digest"])
+        self.assertNotIn("recovered", before)
+        deploys, alerts = len(self.provider.deploys), dict(self.provider.alerts)
+        # After the restart the baseline is unhealthy: a fresh judgement, not the pre-crash samples.
+        rel, _ = self._restart_and_resume(rel_id, healthy_after_restart=[False] * 5)
+        self.assertEqual(rel["status"], "failed")
+        ev = self.evidence(rel)
+        self.assertIn("unhealthy", ev["decision"])
+        self.assertEqual((ev["recovered"]["samples"], ev["recovered"]["failures"]), (5, 5))
+        self.assertEqual(len(self.provider.deploys), deploys, "no redeploy after acknowledgement")
+        self.assertEqual(self.provider.alerts, alerts, "no second alert")
+        self.assertEqual((ev["breach"], ev["alerted"]), (before["breach"], before["alerted"]))
+        self.assertEqual(ev["recovered"]["baseline"], base["artifact_digest"])
+
+    def test_restart_after_rollback_still_rechecks_the_restored_digest(self):
+        base = self.baseline()
+        restore = self._crash_on("sample", after=5)
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        self.assertEqual(self._breach_evidence(rel_id)["recovery_phase"], "sampling")
+        self.provider.running["staging"] = "sha256:drifted"  # something replaced the baseline while we were down
+        rel, _ = self._restart_and_resume(rel_id)
+        self.assertEqual(rel["status"], "failed")
+        self.assertIn(base["artifact_digest"], self.evidence(rel)["decision"])
+        self.assertEqual(self.evidence(rel)["breach"]["error_rate"], 1.0)
+
+    def test_restart_after_breach_before_alert_never_reobserves_the_candidate(self):
+        self.baseline()
+        restore = self._crash_on("alert")
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        before = self._breach_evidence(rel_id)
+        self.assertEqual(before["recovery_phase"], "alerting")
+        self.provider.faulty = False  # the candidate looks healthy now; the recorded breach still stands
+        rel, _ = self._restart_and_resume(rel_id)
+        self.assertEqual(rel["status"], "rolled_back")
+        ev = self.evidence(rel)
+        self.assertEqual(ev["breach"], before["breach"])
+        self.assertEqual(len(self.provider.alerts), 1)
+
     def test_preconditions(self):
         with self.assertRaises(Conflict) as caught:
             self.ctl.stage("EPIC-1", self.policy)
