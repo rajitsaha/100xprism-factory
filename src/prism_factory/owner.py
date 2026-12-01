@@ -15,7 +15,7 @@ import json
 from .errors import Conflict, FactoryError, NotFound
 from .store import Store, utcnow
 
-ACTIONS = ("pause", "resume", "cancel", "retry")
+ACTIONS = ("pause", "resume", "cancel", "retry", "merge_mode")
 
 
 def submit(store: Store, repo: str, task_id: str, action: str, *, owner: str | None = None,
@@ -61,6 +61,8 @@ def _apply_one(gates, row) -> dict:
                             owner=owner)
     if row["action"] == "retry":
         return gates.authorize_retry(task_id, owner=owner or "owner")
+    if row["action"] == "merge_mode":
+        return gates.set_merge_mode(task_id, args.get("mode"), owner=owner or "owner")
     raise Conflict("invalid_owner_action", f"Unknown owner action {row['action']!r}.")
 
 

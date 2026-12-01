@@ -30,7 +30,7 @@ LABELS = {
     "Running": "blue", "Stopped": "slate", "Passed": "green", "Failed": "red", "Retired": "purple",
     "Waiting": "amber", "Draft": "slate",
 }
-EVIDENCE_KINDS = ("local_check", "review", "ci", "merge", "regression")
+EVIDENCE_KINDS = ("local_check", "review", "ci", "merge_decision", "merge", "regression")
 
 
 @contextlib.contextmanager
@@ -67,7 +67,7 @@ def label_for(task, *, live_role: str | None) -> tuple[str, str]:
             "running": "between sessions",
             "reviewing": "waiting for independent review",
             "waiting_ci": "waiting for required CI on the merge candidate",
-            "awaiting_human_merge": "review and CI passed; waiting for a human merge",
+            "awaiting_human_merge": "review and CI passed; waiting for the merge decision",
             "merged_waiting_regression": "merged; waiting for regression on the merged commit",
         }.get(state, state)
     if pause_pending:
@@ -137,6 +137,14 @@ def snapshot(store: Store, repo: str, epic_id: str) -> dict:
                                       "sha_kind": ev["sha_kind"], "url": ev["url"], "at": ev["created_at"],
                                       "revision": ev["revision"]}
             policy_budget = doc["policy"]["fix_budget"]
+            merge_mode = row["merge_mode"] or doc["policy"].get("merge", "human")
+            decision = None
+            if row["state"] == "awaiting_human_merge" and row["pr_head_sha"]:
+                ev = conn.execute("SELECT detail FROM evidence WHERE task_pk = ? AND kind = 'merge_decision' AND sha = ?"
+                                  " ORDER BY id DESC LIMIT 1", (row["id"], row["pr_head_sha"])).fetchone()
+                decision = json.loads(ev["detail"]) if ev else None
+                if decision and decision.get("outcome") == "human" and decision.get("reasons"):
+                    reason = "waiting for a human merge: " + "; ".join(decision["reasons"])
             tasks.append({
                 "task_id": row["task_id"], "title": row["title"], "state": row["state"], "label": label,
                 "color": LABELS[label], "reason": reason, "removed": row["removed_rev"] is not None,
@@ -155,6 +163,9 @@ def snapshot(store: Store, repo: str, epic_id: str) -> dict:
                 "worktrees": [w["id"] for w in conn.execute(
                     "SELECT id FROM worktrees WHERE task_pk = ? ORDER BY id", (row["id"],))],
                 "state_changed_at": row["state_changed_at"],
+                "merge": {"mode": merge_mode, "override": row["merge_mode"],
+                          "decision": {"outcome": decision.get("outcome"), "reasons": decision.get("reasons", [])}
+                          if decision else None},
             })
             for dep in deps:
                 edges.append({"from": dep, "to": row["task_id"], "satisfied": states.get(dep) == "verified"})

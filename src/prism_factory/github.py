@@ -17,6 +17,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import quote
 
 from .errors import Conflict, FactoryError
 
@@ -120,6 +121,14 @@ class GitHub(Protocol):
     def commit_in_branch(self, sha: str, branch: str) -> bool: ...
 
     def latest_review(self, number: int, head_sha: str) -> str | None: ...
+
+    def pr_files(self, number: int) -> list[tuple[str, int, int]]: ...
+
+    def candidate_is_current(self, number: int, candidate_sha: str | None, base: str) -> bool: ...
+
+    def merge_pr(self, number: int, *, head_sha: str) -> None: ...
+
+    def comment_pr(self, number: int, body: str) -> None: ...
 
 
 _SAFE_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.?(?:/|$))[A-Za-z0-9._/-]+$")
@@ -254,6 +263,39 @@ class GhCli:
         reviews = self._json(["api", f"repos/{self.slug}/pulls/{int(number)}/reviews"]) or []
         states = [r["state"] for r in reviews if r.get("commit_id") == head_sha and r.get("state") != "COMMENTED"]
         return states[-1] if states else None
+
+    def pr_files(self, number: int) -> list[tuple[str, int, int]]:
+        """Each changed path of the PR as ``(path, additions, deletions)``; a rename lists both paths."""
+        pages = self._json(["api", "--paginate", "--slurp", f"repos/{self.slug}/pulls/{int(number)}/files?per_page=100"])
+        rows = [r for page in pages or [] for r in (page if isinstance(page, list) else [page])]
+        files = []
+        for r in rows:
+            files.append((r["filename"], int(r.get("additions") or 0), int(r.get("deletions") or 0)))
+            if r.get("previous_filename"):  # a rename also changes its old path (e.g. moving a workflow away)
+                files.append((r["previous_filename"], 0, 0))
+        return files
+
+    def candidate_is_current(self, number: int, candidate_sha: str | None, base: str) -> bool:
+        """True when ``candidate_sha`` is still GitHub's test merge and was built on ``base``'s current tip."""
+        if not candidate_sha:
+            return False
+        data = self._json(["api", f"repos/{self.slug}/pulls/{int(number)}"]) or {}
+        if data.get("merge_commit_sha") != candidate_sha:
+            return False
+        tip = ((self._json(["api", f"repos/{self.slug}/branches/{quote(base, safe='')}"]) or {}).get("commit")
+               or {}).get("sha")
+        commit = self.commit(candidate_sha)
+        return bool(tip and commit and commit.parents and commit.parents[0] == tip)
+
+    def merge_pr(self, number: int, *, head_sha: str) -> None:
+        """Squash-merge exactly ``head_sha``; ``--admin`` bypasses branch protection's review requirement."""
+        if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+            raise Conflict("invalid_sha", f"Refusing to merge an invalid head {head_sha!r}.")
+        self._run(["pr", "merge", str(int(number)), "--repo", self.slug, "--squash", "--admin",
+                   "--match-head-commit", head_sha])
+
+    def comment_pr(self, number: int, body: str) -> None:
+        self._run(["pr", "comment", str(int(number)), "--repo", self.slug, "--body-file", "-"], stdin=body)
 
     def check_runs(self, sha: str) -> list[CheckRun]:
         data = self._json(["api", f"repos/{self.slug}/commits/{sha}/check-runs?per_page=100"]) or {}

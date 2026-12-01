@@ -94,6 +94,11 @@ def parse(data: bytes, *, role: str) -> dict:
     for key in ("blockers", "checks", "findings"):
         if key in doc and not isinstance(doc[key], list):
             problems.append(f"{key} must be a list")
+    if doc.get("merge_risk") is not None and doc["merge_risk"] not in ("low", "medium", "high"):
+        problems.append("merge_risk must be low, medium, or high")
+    if doc.get("merge_reason") is not None and not (isinstance(doc["merge_reason"], str)
+                                                     and len(doc["merge_reason"]) <= 500):
+        problems.append("merge_reason must be a string of at most 500 characters")
     if "usage" in doc and not isinstance(doc["usage"], dict):
         problems.append("usage must be an object")
     if problems:

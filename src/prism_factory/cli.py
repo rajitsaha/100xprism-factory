@@ -313,6 +313,17 @@ def _task_retry(ctx: Context, args) -> dict:
                          lambda c: c.gates.authorize_retry(args.task_id, owner=owner), owner=owner)
 
 
+@command("task.merge-mode", capability=WORKER_LAUNCH)
+def _task_merge_mode(ctx: Context, args) -> dict:
+    import getpass
+
+    owner = args.owner or getpass.getuser()
+    mode = None if args.mode == "policy" else args.mode
+    return _owner_action(ctx, args, "merge_mode", "merge_mode_set",
+                         lambda c: c.gates.set_merge_mode(args.task_id, mode, owner=owner), owner=owner,
+                         fields={"mode": mode})
+
+
 @command("run", capability=WORKER_LAUNCH)
 def _run(ctx: Context, args) -> dict:
     """Drive an approved epic: reconcile, advance, and schedule until done."""
@@ -423,6 +434,8 @@ def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
     parts = [f"tick {number}", ", ".join(f"{n} {state}" for state, n in sorted(counts.items())) or "no tasks"]
     for req in summary.get("owner_requests") or []:
         parts.append(f"owner {req['action']} {req['task_id']} {req['status']}")
+    if summary.get("error"):
+        parts.append(f"tick failed ({summary['failed_ticks']} in a row), retrying next tick: {summary['error']}")
     if summary.get("held"):
         parts.append(f"launches held: {summary['held']} (fix the Claude login; the run resumes by itself)")
     reconcile = summary.get("reconcile") or {}
@@ -433,6 +446,10 @@ def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
         parts.append("stopped idle " + ", ".join(summary["idle"]))
     if summary.get("launched"):
         parts.append("launched " + ", ".join(summary["launched"]))
+    if summary.get("merged"):
+        parts.append("merged " + ", ".join(summary["merged"]))
+    for task, reasons in (summary.get("needs_merge") or {}).items():
+        parts.append(f"needs your merge: {task} · " + "; ".join(reasons))
     changes = [f"{task} {previous[task]}→{state}" for task, state in states.items()
                if task in previous and previous[task] != state]
     if changes:
@@ -618,7 +635,8 @@ def build_parser() -> argparse.ArgumentParser:
                            ("pause", "Pause a task after its sessions exit"),
                            ("resume", "Resume a paused task after reconciling GitHub"),
                            ("cancel", "Cancel a task (terminal)"),
-                           ("retry", "Owner-authorize a retry of a blocked task")):
+                           ("retry", "Owner-authorize a retry of a blocked task"),
+                           ("merge-mode", "Choose who merges a task: auto, human, decide, or policy")):
         p = task.add_parser(name, help=helptext)
         p.add_argument("task_id", type=_task_id)
         p.add_argument("--repo", default=".")
@@ -632,6 +650,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--successor", type=_task_id, default=None)
         if name == "retry":
             p.set_defaults(owner_required=True)
+        if name == "merge-mode":
+            p.add_argument("mode", choices=["auto", "human", "decide", "policy"])
         p.set_defaults(handler="task.start" if name == "run" else f"task.{name}")
 
     p = sub.add_parser("status", help="Print the dashboard snapshot for an epic")

@@ -44,7 +44,7 @@ In Claude Code, run `/factory <feature request>`. The skill interviews you and s
 100xprism-factory plan sync EPIC-1 --repo .        # verifies the merged artifact and creates one issue per task
 ```
 
-A draft can pin a `policy` with these keys: `max_parallel`, `fix_budget`, `required_checks`, `regression_checks`, and `check_app`. Merges are always done by a human.
+A draft can pin a `policy` with these keys: `max_parallel`, `fix_budget`, `conflict_budget`, `required_checks`, `regression_checks`, `check_app`, `merge`, and `merge_sensitive_paths`. `merge` decides who merges a green task PR: `human`, `auto`, or `decide` (the default for new drafts). See [Who merges](#who-merges).
 
 ## 3 · Build
 
@@ -70,7 +70,7 @@ A session that cannot start blocks its task with the reason, and the run continu
 
 `session.log` is the session's full transcript, including the output of every command it ran and every file it read. The window shows that transcript, after redacting known token formats and stripping terminal control characters. Treat inboxes and the iTerm2 scrollback as sensitive.
 
-Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A task becomes `verified` only after a human merges the approved head into the target and regression passes on the merged SHA.
+Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A PR that conflicts with its target (usually because another task merged first) gets a worker that merges the target tip, resolves the conflicts, and reruns the full test suite. Factory publishes the result only if those checks pass, then gets a fresh review and CI. Conflict resolutions draw on `conflict_budget` (5 per task by default), not `fix_budget`, and do not count as churn in the merge decision. A task becomes `verified` only after the approved head is merged into the target, by Factory or by a human, and regression passes on the merged SHA.
 
 Owner controls:
 
@@ -79,11 +79,18 @@ Owner controls:
 100xprism-factory task resume TASK-3 --repo .
 100xprism-factory task retry TASK-3 --repo . --owner <you>        # a blocked task (fix budget exhausted, failed regression)
 100xprism-factory task cancel TASK-3 --repo . --reason "…" [--successor TASK-9]
+100xprism-factory task merge-mode TASK-3 auto --repo .        # auto | human | decide | policy
 ```
 
 You can run these from another terminal while `run` is going. The running controller holds the repo lock, so the command saves an owner request and prints `owner_action_submitted` with its `request_id`. The controller applies pending requests in order, under its lock, at the start of its next tick, and the tick line shows `owner pause TASK-3 applied` (or `refused`, with the reason saved on the request). A request that hits a GitHub timeout or a missing Claude login stays pending and is tried again on the next tick. Later requests for the same task wait behind it (`deferred`, `behind_deferred_request`), so they still apply in the order you sent them. A resume is applied once the task leaves `paused`; if a follow-up step then fails (for example, starting the reviewer), the result shows it as `held` and the controller retries that step.
 
 When you resume a task that was paused during review, or whose PR head changed during the pause, Factory starts a new attempt that owns the review. It moves the task clone to the PR's current head and launches a reviewer pinned to that SHA. Review evidence for the old head stays stale, and Factory never republishes the old head.
+
+### Who merges
+
+Once review, the local check, and CI pass on the exact head and its merge candidate, the task reaches `awaiting_human_merge` and Factory decides who merges it. With `auto`, Factory squash-merges it (`gh pr merge --squash --admin --match-head-commit <head>`). With `human`, the PR waits for you. With `decide`, Factory merges only a low-risk head. It leaves the PR for you when the diff touches sensitive paths (the sandbox, credentials, the runner, gates, plan approval, migrations, CI workflows, or dependency manifests, plus your `merge_sensitive_paths`), leaves the task's planned `paths`, is larger than 400 lines or 10 files, or needed fixes or a retry. It also leaves it when the reviewer left any finding or did not rate the merge risk `low`, or when no CI check passed. Some gates hold in every mode. GitHub must report the PR mergeable, with CI on a candidate built from the target's current tip. No human may have requested changes, and no important review finding may be open. The diff may not change `.github/workflows` or `.github/actions`. Every `human_review` acceptance check needs your `task accept` on that head. No plan revision may be pending.
+
+When Factory leaves a PR for you, the tick prints `needs your merge: TASK-n · <reasons>`, and the dashboard and a PR comment show the same reasons. Merge it yourself, or run `task merge-mode TASK-n auto` and Factory merges it on the next tick. `task merge-mode TASK-n policy` returns the task to the plan's policy. Factory merges at most one PR per epic per tick, so the other open PRs rerun CI against the new target first. Either way, regression on the merged SHA still decides `verified`. `--admin` needs a token that can administer the repo. Without one, GitHub refuses the merge, and the PR waits for you with GitHub's reason.
 
 ## 4 · Stage, drill, and clean up
 

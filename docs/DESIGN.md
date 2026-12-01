@@ -113,7 +113,7 @@ A draft specifies the goal, owner, scope, non-goals, requirements, a check catal
 
 Task IDs are scoped by repo. The controller can assign final repository-unique IDs when saving a new epic and remap dependency references in the same transaction. Reject duplicate IDs, cyclic dependencies, unknown task or requirement references, and missing or unknown acceptance check IDs. Use stable epic IDs and immutable revisions. The first milestone can create and read drafts. A draft is `draft` until a later controller verifies the human-approved plan PR and matching revision. The controller records the confirmed repo identity when saving the first local draft. GitHub delivery actions remain pending at this stage.
 
-## EXEC-01 · One task through a human merge
+## EXEC-01 · One task through a merge
 
 Use independent Claude sessions for implementation and review. Pin the approved plan, policy digest, worktree base, and attempt ID when launching. Start with one worker. Enable parallelism only after overlap and lease tests pass.
 
@@ -121,8 +121,8 @@ Use independent Claude sessions for implementation and review. Pin the approved 
 |---|---|
 | `queued` | The approved task waits until its dependencies are verified and a worker slot is available. Then the controller can launch one active attempt. |
 | `running` | A valid checkpoint or handoff identifies the current attempt and SHA. |
-| `reviewing` / `waiting_ci` | Track independent review and CI separately. Blocking findings or failed required CI schedule a fix while the retry budget allows it. When the budget is exhausted, move to `blocked` and require owner authorization for a retry. |
-| `awaiting_human_merge` | Current review and candidate checks pass for the intended target. A changed PR head returns to `reviewing` with CI pending for the new candidate. A candidate-only change returns to `waiting_ci` and keeps review of the unchanged head. |
+| `reviewing` / `waiting_ci` | Track independent review and CI separately. Blocking findings or failed required CI schedule a fix while the retry budget allows it. When the budget is exhausted, move to `blocked` and require owner authorization for a retry. A conflict with the target schedules a resolution: merge the target tip, resolve, rerun the full test suite, and publish only a locally checked head for fresh review and CI. Each new (head, target tip) pair gets one resolution, bounded by its own `conflict_budget` rather than the fix budget. |
+| `awaiting_human_merge` | Current review and candidate checks pass for the intended target. Factory then makes the merge decision (EXEC-03): it merges the approved head itself, or it leaves the PR for a human with the reasons. A changed PR head returns to `reviewing` with CI pending for the new candidate. A candidate-only change returns to `waiting_ci` and keeps review of the unchanged head. |
 | `merged_waiting_regression` | Observe the exact approved PR merged to the target, then run or observe regression on its resulting SHA. Failed regression moves the task to `blocked` and holds dependents and release. |
 | `verified` | Required regression passes. Dependents and epic release can evaluate readiness. |
 | `blocked` | Record the failed decision, reason, expected action, and owner. An authorized retry before merge starts from the current PR head and uses its current merge candidate for CI. A post-merge regression retry uses the observed merged SHA. |
@@ -138,6 +138,36 @@ The temporary handoff file is `<worktree-name>.handoff.json` in an inbox reserve
 Publish the complete file atomically with create-only semantics. A repeated delivery of the same content for the same invocation is idempotent. Different content for an existing handoff is a conflict. The controller checks the expected path, worktree name, invocation ID, attempt ID, and lease before acceptance. Once the controller confirms that the worktree was removed, unlink that worktree's owned handoff files. Preserve the files when worktree removal is blocked or fails. A retry after interruption repeats the cleanup safely. Dashboard and audit history use the durable handoff record.
 
 Verify ownership before signalling a process or closing a terminal. If graceful shutdown times out, terminate the verified owned process group and confirm exit. Show cleanup as pending until that confirmation. The supervisor session and user terminal have separate lifecycles.
+
+### EXEC-03 · Decide who merges
+
+Each task resolves a merge mode. The owner's per-task setting (`task merge-mode TASK-n auto|human|decide`) wins. Otherwise the plan policy's `merge` key applies: `human`, `auto`, or `decide`. New drafts default to `decide`. A plan approved earlier keeps the `human` it recorded. Changing the policy needs a plan revision. A per-task setting does not, and Factory records it as an owner event.
+
+**Hard gates.** No mode can skip these. Factory merges only when all of them hold for the exact approved head and its current merge candidate:
+
+- The independent review passed on that head under the current contract revision, with no unresolved `important` or `critical` finding.
+- The local check passed on the head, and every required check passed on the candidate. The candidate is still GitHub's test merge and was built on the target's current tip. Otherwise Factory waits for CI on the new candidate.
+- GitHub reports the PR as mergeable against the plan's target branch, with no human `CHANGES_REQUESTED` review.
+- Every `human_review` acceptance check of the task's requirements has a passing owner acceptance (`task accept`) on this head under the current revision.
+- The diff leaves CI definitions (`.github/workflows`, `.github/actions`) unchanged, since they decide what a green check means.
+- The plan is approved with no revision pending, the task has no pause request, and the PR is open on the approved head against the plan's repo and target branch. GitHub refuses the merge if the Factory identity cannot merge.
+
+**Mode results.** While GitHub is still computing mergeability, Factory waits. `human` always leaves the PR for a human. `auto` merges once the hard gates hold. `decide` also scores the risk signals below, merges only when every signal is clear, and otherwise leaves the PR for a human. Whenever Factory is in doubt, it leaves the merge to the human.
+
+| Signal | Leaves the merge to a human when |
+|---|---|
+| Sensitive paths | The diff touches the sandbox, credentials, the session runner, merge and gate logic, plan approval, schema migrations, CI workflows, or dependency manifests. The policy key `merge_sensitive_paths` adds glob patterns. |
+| Scope drift | The plan lists no `paths` for the task, or the diff changes files outside them. |
+| Size | More than 400 changed lines or more than 10 files. |
+| Review | The reviewer left any finding, even a minor one, or rated the merge risk anything but `low` (or gave no rating). |
+| Churn | The task needed a fix attempt, or more than one attempt (an owner retry). Merge-conflict resolutions do not count. |
+| Evidence | No CI check passed on the merge candidate. |
+
+The reviewer's handoff carries `merge_risk` (`low`, `medium`, or `high`) and a one-line `merge_reason`. The rating can only make Factory more cautious. It can never override a hard gate or another signal.
+
+**Recording.** Factory saves the decision as `merge_decision` evidence on the head: the mode, the signals and their values, and the outcome. A decision to leave the merge to a human shows its reasons on the dashboard and in the tick line (`needs your merge: TASK-n · <reasons>`). Factory also comments the reasons on the PR, once per head. If the comment fails, the decision still stands. The owner answers by merging, or by running `task merge-mode TASK-n auto`.
+
+**Merging.** Factory squash-merges with `gh pr merge --squash --admin --match-head-commit <approved head>`. This is an idempotent GitHub action, so a restart never merges twice. `--admin` bypasses only branch protection's own review requirement, and Factory records the bypass in the event. A timeout, a network error, or "base branch was modified" leaves the action pending, and the next tick tries again. Any other refusal leaves the PR for a human with GitHub's reason (lost permission, protection rules). Factory does not retry that head until the owner sets a merge mode again. Factory labels a merge `factory_merge` when it set out to merge that head and GitHub names Factory's identity as the merger, even if a timeout or crash interrupted the call. Comments and tick lines quote file names and reviewer text with mentions, backticks, and control characters neutralized. Factory merges at most one PR per epic per tick, so other open PRs see the moved base, get a new candidate, and rerun CI before their own decision. The merge then follows the same path as a human merge. Factory verifies the merged head and the target, records `factory_merge` evidence with the merging identity, and requires regression on the merged SHA before `verified`. A failed regression blocks the task and holds its dependents and the release.
 
 ## OBS-01 and REL-01 · Show evidence and release
 
@@ -160,5 +190,5 @@ An owner can explicitly request cleanup of a cancelled task or an abandoned atte
 - [ ] On a clean machine profile, install the skill twice. Both runs resolve to one intact skill.
 - [ ] Open Claude Code in a repo initialized by 100xPrism. All three input forms reach the correct route. From a subdirectory, Factory resolves the same repo.
 - [ ] Save and reload a valid draft. A malformed ID, cycle, or missing check has a specific error and causes no external action. Install reports an unavailable Docker Engine before provisioning state. On a clean profile with Docker running, install creates the SQLite schema and the write probe leaves no test data.
-- [ ] In the next milestone, show a failed required check block a task, a new commit require fresh review, and a verified human merge release its dependent. Verify completed task sessions and Factory-created terminals exit after the handoff is saved.
+- [ ] In the next milestone, show a failed required check block a task, a new commit require fresh review, and a verified merge release its dependent. Verify completed task sessions and Factory-created terminals exit after the handoff is saved.
 - [ ] In later milestones, restart after a saved handoff, observe the final dashboard trace, and verify a real staging rollback.

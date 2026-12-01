@@ -1111,10 +1111,14 @@ class UnitTests(IsolatedTestCase):
         base = {"invocation_id": "INV-1", "attempt_id": 1, "worktree": "task-1", "summary": "s", "next_action": "n"}
         handoff.parse(json.dumps({**base, "result": "success", "sha": "a" * 40}).encode(), role="worker")
         handoff.parse(json.dumps({**base, "result": "approve", "sha": "a" * 40}).encode(), role="reviewer")
+        handoff.parse(json.dumps({**base, "result": "approve", "sha": "a" * 40, "merge_risk": "low",
+                                  "merge_reason": "small"}).encode(), role="reviewer")
         for doc, role in (({**base, "result": "success"}, "worker"), ({**base, "result": "approve"}, "worker"),
                           ({**base, "result": "success", "sha": "xyz"}, "worker"),
                           ({**base, "result": "failed", "checks": "x", "usage": 1}, "worker"),
-                          ({"result": "approve"}, "reviewer")):
+                          ({"result": "approve"}, "reviewer"),
+                          ({**base, "result": "approve", "sha": "a" * 40, "merge_risk": "none"}, "reviewer"),
+                          ({**base, "result": "approve", "sha": "a" * 40, "merge_reason": 3}, "reviewer")):
             with self.subTest(doc=doc), self.assertRaises(InvalidInput):
                 handoff.parse(json.dumps(doc).encode(), role=role)
         for raw in (b"\xff", b"[1]"):
