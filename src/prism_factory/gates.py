@@ -523,6 +523,13 @@ class Gates:
                     self.runner.accept_handoff(inv["id"])
             task = self.task(task_id)
         attempt = self.current_attempt(task)
+        if task["state"] == "reviewing" and task["pr_number"] and (attempt is None or attempt["status"] != "active"):
+            # No live attempt owns this review (e.g. after a pause). Observe the PR first, then
+            # review whatever head it has now under a new attempt.
+            out = self.evaluate(task_id)
+            if out.get("next_action") != "launch_reviewer":
+                return out
+            return self.review_current_head(task_id)
         if task["state"] == "reviewing" and attempt is not None and attempt["status"] == "active":
             head = attempt["head_sha"]
             task_base = self.store.conn.execute("SELECT base_sha FROM worktrees WHERE id = ?",
@@ -551,6 +558,30 @@ class Gates:
         if task["state"] in ACTIVE_GATES:
             return self.evaluate(task_id)
         return {"task_id": task_id, "state": task["state"]}
+
+    def review_current_head(self, task_id: str) -> dict:
+        """Start a new owned attempt that reviews the PR's current head.
+
+        Used when a task needs review but no active attempt owns it (a pause ended the old
+        one). The task clone is moved to the observed head first, and the reviewer is pinned
+        to exactly that SHA; an old head is never reviewed or republished.
+        """
+        self.lock.require()
+        task = self.task(task_id)
+        head = task["pr_head_sha"]
+        if task["state"] != "reviewing" or not head:
+            raise Conflict("not_reviewing", f"{task_id} is {task['state']}; nothing to review.")
+        self.runner.preflight()  # a refused login reserves nothing; a later tick retries
+        self._sync_worktree(task, head)
+        attempt = self.runner.start_attempt(task_id, reuse_worktree=True, base_sha=head, allow_states=("reviewing",))
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE attempts SET head_sha = ?, next_action = 'launch_reviewer' WHERE id = ?",
+                         (head, attempt["id"]))
+            Store.append_event(conn, "task.review_resumed", repo_id=self.repo_id, entity_type="task",
+                               entity_id=task_id, payload={"attempt": attempt["number"], "head": head})
+        inv = self.runner.launch(attempt["id"], "reviewer", review_sha=head)
+        return {"task_id": task_id, "state": "reviewing", "reviewer": inv["id"], "attempt": attempt["number"],
+                "head": head}
 
     # ------------------------------------------------------------ owner actions
 
@@ -612,7 +643,19 @@ class Gates:
             return {"task_id": task_id, "state": "queued", "head": pr.head_sha}
         target = origin if origin in ACTIVE_GATES and origin != "merged_waiting_regression" else "reviewing"
         self.transition(task, target, "resumed", paused_from=None)
-        return self.evaluate(task_id)
+        out = self.evaluate(task_id)
+        if out.get("next_action") == "launch_reviewer":
+            # The pause ended the attempt that owned the review: review the current head anew.
+            from .runner import ENVIRONMENT_REFUSALS
+
+            try:
+                return self.review_current_head(task_id)
+            except Conflict as exc:
+                if exc.code not in ENVIRONMENT_REFUSALS:
+                    raise
+                # The resume stands; the controller's next advance launches the reviewer.
+                return {**out, "held": exc.code}
+        return out
 
     def cancel(self, task_id: str, *, reason: str, successor: str | None = None, owner: str | None = None) -> dict:
         self.lock.require()

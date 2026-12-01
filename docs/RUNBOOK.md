@@ -81,6 +81,10 @@ Owner controls:
 100xprism-factory task cancel TASK-3 --repo . --reason "…" [--successor TASK-9]
 ```
 
+You can run these from another terminal while `run` is going. The running controller holds the repo lock, so the command saves an owner request and prints `owner_action_submitted` with its `request_id`. The controller applies pending requests in order, under its lock, at the start of its next tick, and the tick line shows `owner pause TASK-3 applied` (or `refused`, with the reason saved on the request). A request that hits a GitHub timeout or a missing Claude login stays pending and is tried again on the next tick.
+
+When you resume a task that was paused during review, or whose PR head changed during the pause, Factory starts a new attempt that owns the review. It moves the task clone to the PR's current head and launches a reviewer pinned to that SHA. Review evidence for the old head stays stale, and Factory never republishes the old head.
+
 ## 4 · Stage, drill, and clean up
 
 Write an approved release policy, for example:

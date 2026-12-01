@@ -254,34 +254,63 @@ def _task_advance(ctx: Context, args) -> dict:
         return envelope(ctx, "ok", "task_advanced", repo=c.repo.canonical, **out)
 
 
+def _owner_action(ctx: Context, args, action: str, code: str, apply, *, owner: str | None = None,
+                  fields: dict | None = None) -> dict:
+    """Apply an owner action now, or hand it to the controller that holds the lock.
+
+    A running ``run`` keeps the repo-keyed controller lock for its whole life. Rather than
+    refuse, the action is saved as an owner request; that controller applies it under its
+    lock at the start of its next tick.
+    """
+    try:
+        with _open_controller(ctx, args) as c:
+            return envelope(ctx, "ok", code, repo=c.repo.canonical, **apply(c))
+    except Conflict as exc:
+        if exc.code != "controller_locked":
+            raise
+    from . import owner as owner_mod
+    from .repo import discover_repo
+
+    repo = discover_repo(args.repo)
+    store = _open_store(ctx)
+    try:
+        request = owner_mod.submit(store, repo.canonical, args.task_id, action, owner=owner, args=fields)
+    finally:
+        store.close()
+    diag(f"factory: a controller is running for {repo.canonical}; it applies this {action} on its next tick.")
+    request["request_status"] = request.pop("status")
+    return envelope(ctx, "ok", "owner_action_submitted", repo=repo.canonical, **request)
+
+
 @command("task.pause", capability=WORKER_LAUNCH)
 def _task_pause(ctx: Context, args) -> dict:
-    with _open_controller(ctx, args) as c:
-        return envelope(ctx, "ok", "task_paused", repo=c.repo.canonical, **c.gates.pause(args.task_id, owner=args.owner))
+    return _owner_action(ctx, args, "pause", "task_paused", lambda c: c.gates.pause(args.task_id, owner=args.owner),
+                         owner=args.owner)
 
 
 @command("task.resume", capability=WORKER_LAUNCH)
 def _task_resume(ctx: Context, args) -> dict:
     ctx.require(GITHUB_WRITE)
-    with _open_controller(ctx, args) as c:
-        return envelope(ctx, "ok", "task_resumed", repo=c.repo.canonical, **c.gates.resume(args.task_id))
+    return _owner_action(ctx, args, "resume", "task_resumed", lambda c: c.gates.resume(args.task_id),
+                         owner=args.owner)
 
 
 @command("task.cancel", capability=WORKER_LAUNCH)
 def _task_cancel(ctx: Context, args) -> dict:
-    with _open_controller(ctx, args) as c:
-        out = c.gates.cancel(args.task_id, reason=args.reason, successor=args.successor, owner=args.owner)
-        return envelope(ctx, "ok", "task_cancelled", repo=c.repo.canonical, **out)
+    return _owner_action(ctx, args, "cancel", "task_cancelled",
+                         lambda c: c.gates.cancel(args.task_id, reason=args.reason, successor=args.successor,
+                                                  owner=args.owner),
+                         owner=args.owner, fields={"reason": args.reason, "successor": args.successor})
 
 
 @command("task.retry", capability=WORKER_LAUNCH)
 def _task_retry(ctx: Context, args) -> dict:
-    ctx.require(GITHUB_WRITE)
-    with _open_controller(ctx, args) as c:
-        import getpass
+    import getpass
 
-        out = c.gates.authorize_retry(args.task_id, owner=args.owner or getpass.getuser())
-        return envelope(ctx, "ok", "retry_authorized", repo=c.repo.canonical, **out)
+    ctx.require(GITHUB_WRITE)
+    owner = args.owner or getpass.getuser()
+    return _owner_action(ctx, args, "retry", "retry_authorized",
+                         lambda c: c.gates.authorize_retry(args.task_id, owner=owner), owner=owner)
 
 
 @command("run", capability=WORKER_LAUNCH)
@@ -392,6 +421,8 @@ def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
     for state in states.values():
         counts[state] = counts.get(state, 0) + 1
     parts = [f"tick {number}", ", ".join(f"{n} {state}" for state, n in sorted(counts.items())) or "no tasks"]
+    for req in summary.get("owner_requests") or []:
+        parts.append(f"owner {req['action']} {req['task_id']} {req['status']}")
     if summary.get("held"):
         parts.append(f"launches held: {summary['held']} (fix the Claude login; the run resumes by itself)")
     reconcile = summary.get("reconcile") or {}
