@@ -329,6 +329,9 @@ class OwnerActionsDuringRunTests(SchedulerTestCase):
         self.submit("merge-mode", self.A, "policy")
         self.sched.tick()
         self.assertIsNone(self.gates.task(self.A)["merge_mode"])
+        request = self.submit("accept-merge", self.A)
+        self.sched.tick()
+        self.assertEqual(self.request(request)["status"], "refused")
 
     def test_pause_resume_retry_cancel_submitted_to_an_active_controller_apply_under_its_lock(self):
         from support import git
@@ -564,6 +567,8 @@ class CliTests(SchedulerTestCase):
         self.assertEqual(code, 0)
         code, out, _ = self.cli(["task", "retry", self.A, "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (3, "not_blocked"))
+        code, out, _ = self.cli(["task", "accept-merge", self.A, "--repo", str(self.main)], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (3, "not_unverified_merge"))
         code, out, _ = self.cli(["task", "start", "TASK-x", "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (2, "invalid_input"))
         code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--launcher", "bogus"], ctx=self.ctx())

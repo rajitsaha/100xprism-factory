@@ -92,6 +92,8 @@ Once review, the local check, and CI pass on the exact head and its merge candid
 
 When Factory leaves a PR for you, the tick prints `needs your merge: TASK-n · <reasons>`, and the dashboard and a PR comment show the same reasons. Merge it yourself, or run `task merge-mode TASK-n auto` and Factory merges it on the next tick. `task merge-mode TASK-n policy` returns the task to the plan's policy. Factory merges at most one PR per epic per tick, so the other open PRs rerun CI against the new target first. Either way, regression on the merged SHA still decides `verified`. `--admin` needs a token that can administer the repo. Without one, GitHub refuses the merge, and the PR waits for you with GitHub's reason.
 
+If a merge lands on a head Factory approved but the target moved first, the task blocks with `unverified_merge`. Once you have checked the merged commit, `task accept-merge TASK-n --owner <you>` records your acceptance, and regression on the merged commit still decides `verified`. An owner retry of a task blocked on a merge conflict (`task retry`) gives the worker the same resolution brief as an automatic conflict fix: merge the target tip, then run the full test suite.
+
 ## 4 · Stage, drill, and clean up
 
 Write an approved release policy, for example:
