@@ -13,7 +13,8 @@ merged_waiting_regression → verified, plus blocked, paused, cancelled.
 
 A task becomes ``verified`` only when every acceptance check its approved
 requirements name has passing evidence: a worker's local check or an owner's
-recorded acceptance (``record_acceptance``, e.g. for ``human_review`` checks),
+recorded acceptance (``record_acceptance``). A ``human_review`` check counts
+only an owner's recorded acceptance, never a worker's self-reported result,
 on the approved head or the merged SHA, recorded under a plan revision whose
 contract for the task equals the approved one (``plan.contract_floor``).
 """
@@ -147,11 +148,15 @@ class Gates:
         passed, missing = [], []
         for check in catalog:
             row = None
+            # A human_review check is satisfied only by an owner's recorded acceptance; a
+            # worker listing its ID in a handoff (local_check evidence) never self-certifies it.
+            kinds = ("acceptance",) if check.get("kind") == "human_review" else ("local_check", "acceptance")
             if shas:
                 row = self.store.conn.execute(
-                    "SELECT result FROM evidence WHERE task_pk = ? AND check_id = ? AND kind IN ('local_check', 'acceptance')"
-                    " AND revision >= ? AND sha IN (%s) ORDER BY id DESC LIMIT 1" % ",".join("?" * len(shas)),  # nosec B608
-                    (task["id"], check["id"], floor, *shas)).fetchone()
+                    "SELECT result FROM evidence WHERE task_pk = ? AND check_id = ? AND kind IN (%s)"
+                    " AND revision >= ? AND sha IN (%s) ORDER BY id DESC LIMIT 1"
+                    % (",".join("?" * len(kinds)), ",".join("?" * len(shas))),  # nosec B608
+                    (task["id"], check["id"], *kinds, floor, *shas)).fetchone()
             (passed if row is not None and row["result"] == "pass" else missing).append(check["id"])
         return {"required": [c["id"] for c in catalog], "passed": passed, "missing": missing, "floor": floor}
 

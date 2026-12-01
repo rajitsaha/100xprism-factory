@@ -390,16 +390,34 @@ def task_contract(doc: dict | None, task_id: str) -> dict | None:
     return {"requirements": reqs, "checks": task_acceptance_checks(doc, task_id)}
 
 
+def approved_revisions(store: Store, repo: str, epic_id: str) -> set[int]:
+    """Every revision of ``epic_id`` that was ever approved (from ``plan.approved`` events)."""
+    rows = store.conn.execute(
+        "SELECT ev.payload FROM events ev JOIN repos r ON r.id = ev.repo_id WHERE r.canonical = ?"
+        " AND ev.type = 'plan.approved' AND ev.entity_type = 'epic' AND ev.entity_id = ?", (repo, epic_id)).fetchall()
+    out = {int(json.loads(r["payload"])["revision"]) for r in rows}
+    epic = store.conn.execute(
+        "SELECT e.approved_revision FROM epics e JOIN repos r ON r.id = e.repo_id WHERE r.canonical = ?"
+        " AND e.epic_id = ?", (repo, epic_id)).fetchone()
+    if epic is not None and epic["approved_revision"]:
+        out.add(int(epic["approved_revision"]))
+    return out
+
+
 def contract_floor(store: Store, repo: str, epic_id: str, task_id: str, revision: int) -> int:
     """The earliest revision from which ``task_id``'s contract is unchanged up to ``revision``.
 
     Evidence recorded under an older revision was produced against different
     requirements and never counts toward acceptance. Derived from the immutable
-    plan revisions, so it survives controller restarts without extra state.
+    plan revisions and the append-only ``plan.approved`` events, so it survives
+    controller restarts without extra state. Only approved revisions are walked:
+    a draft that was saved or published but never approved never governed any
+    evidence, so it neither lowers nor raises the floor (matching
+    ``changed_contracts``, which compares approved revisions only).
     """
     current = task_contract(load_revision(store, repo, epic_id, revision), task_id)
     floor = revision
-    for rev in range(revision - 1, 0, -1):
+    for rev in sorted((r for r in approved_revisions(store, repo, epic_id) if r < revision), reverse=True):
         if task_contract(load_revision(store, repo, epic_id, rev), task_id) != current:
             break
         floor = rev

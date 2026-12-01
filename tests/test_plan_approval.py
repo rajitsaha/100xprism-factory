@@ -343,6 +343,16 @@ class RevisionInvalidationTests(ApprovalTestCase):
         self.assertEqual(out["invalidated"], {})
         self.assertEqual(self.task_states()["TASK-1"], "blocked")
 
+    def test_contract_floor_skips_revisions_that_were_never_approved(self):
+        changed = sample(requirements=[{**sample()["requirements"][0], "text": "Changed requirement"}])
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=changed, epic_id="EPIC-1")
+        self.publish()  # revision 2 changes TASK-1's contract but is never approved
+        out = self.approve(sample(goal="Reworded"))  # revision 3: TASK-1's contract equals revision 1's
+        self.assertEqual(out["approved_revision"], 3)
+        self.assertEqual(out["invalidated"], {})
+        self.assertEqual(contract_floor(self.store, REPO, "EPIC-1", "TASK-1", 3), 1,
+                         "revision-1 evidence still counts; the unapproved draft never governed it")
+
     def test_contract_helpers(self):
         self.approve(sample(goal="Reworded"))
         self.approve(self.split_doc())

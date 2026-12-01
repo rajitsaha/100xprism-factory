@@ -194,6 +194,18 @@ class AcceptanceCatalogTests(GatesTestCase):
         out, _ = self.merge_and_regress()
         self.assert_held(out, ["checkout-accessibility"])
 
+    def test_worker_cannot_self_certify_a_human_review_check(self):
+        self.mode = "success-selfcertify"  # the worker also reports checkout-a11y (human_review) as passing
+        task = self.to_awaiting_merge()
+        claimed = self.store.conn.execute(
+            "SELECT kind, result FROM evidence WHERE task_pk = ? AND check_id = 'checkout-a11y'", (task["id"],)).fetchall()
+        self.assertIn(("local_check", "pass"), [tuple(r) for r in claimed], "the worker did claim it")
+        self.assertIn("checkout-a11y", self.gates.acceptance(self.gates.task(self.T1))["missing"])
+        out, _ = self.merge_and_regress(accept=False)
+        self.assert_held(out, ["checkout-a11y"])
+        self.accept_human()  # only the owner's recorded acceptance satisfies it
+        self.assertEqual(self.gates.authorize_retry(self.T1, owner="checkout-team")["state"], "verified")
+
     def test_a_later_failing_result_overrides_an_earlier_pass(self):
         self.to_awaiting_merge()
         self.accept_human()

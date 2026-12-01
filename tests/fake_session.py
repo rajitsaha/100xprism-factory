@@ -80,6 +80,9 @@ if role == "worker":
         tests = re.findall(r"^  - check `([^`]+)` \(test\)", fh.read(), flags=re.M) or ["checkout-e2e"]
     if "partialcheck" in mode:
         tests = tests[:1]
+    if "selfcertify" in mode:  # also claim every human_review check the brief lists
+        with open(os.path.join(inbox, "brief.md")) as fh:
+            tests += re.findall(r"^  - check `([^`]+)` \(human_review\)", fh.read(), flags=re.M)
     result = "fail" if "badcheck" in mode else "pass"
     doc.update(result="failed" if "fail" in mode else "success", sha=git("rev-parse", "HEAD"),
                checks=[{"id": t, "result": result} for t in tests], next_action="review")

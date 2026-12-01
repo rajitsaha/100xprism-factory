@@ -284,6 +284,25 @@ class RevisionHoldTests(SchedulerTestCase):
         self.sched.tick()
         self.assert_held(self.A, self.B)
 
+    def test_an_unconfirmed_stop_is_retried_but_reported_once(self):
+        from unittest import mock
+
+        self.launch_hanging()
+        self.revise("Show card availability and why it is unavailable")
+        unconfirmed = {"confirmed": False, "steps": ["term_sent"]}
+        with mock.patch("prism_factory.runner.sessions.shutdown", return_value=unconfirmed) as stop:
+            first = self.runner.shutdown_stale_sessions()
+            second = self.runner.shutdown_stale_sessions()
+            self.runner.enforce_timeouts()
+        self.assertEqual(len(first), 2)
+        self.assertEqual(second, [], "already reported")
+        self.assertEqual(stop.call_count, 6, "each unconfirmed stop is still retried")
+        superseded = [e for e in self.store.events() if e["type"] == "session.superseded"]
+        self.assertEqual(len(superseded), 2)
+        self.assertEqual(self.runner.shutdown_stale_sessions(), [])  # the real stop now confirms
+        self.assertEqual(self.running_invocations(), [])
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "session.superseded"]), 2)
+
     def test_ending_an_already_superseded_attempt_never_moves_the_task(self):
         self.launch_hanging()
         self.revise("Show card availability and why it is unavailable", runner=self.runner)

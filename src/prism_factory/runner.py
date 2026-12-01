@@ -825,6 +825,9 @@ class Runner:
         An attempt can end outside the runner (a plan revision supersedes it in the
         approval transaction). Its sessions are no longer counted as busy and their
         handoffs are stale, so they are stopped here rather than left to time out.
+
+        A stop that could not be confirmed is retried on every call, but each
+        session is reported (``session.superseded`` event and return value) once.
         """
         stopped = []
         for row in self.store.conn.execute(
@@ -833,6 +836,10 @@ class Runner:
                 " ORDER BY i.started_at",
                 (self.repo_id,)).fetchall():
             outcome = self.shutdown_invocation(row["id"])
+            if self.store.conn.execute(
+                    "SELECT 1 FROM events WHERE type = 'session.superseded' AND entity_type = 'invocation'"
+                    " AND entity_id = ?", (row["id"],)).fetchone() is not None:
+                continue  # already reported; this was a retry of an unconfirmed stop
             with self.store.transaction() as conn:
                 self._event(conn, "session.superseded", "invocation", row["id"],
                             {"confirmed": outcome["confirmed"], "steps": outcome["steps"]})
