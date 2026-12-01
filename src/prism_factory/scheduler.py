@@ -2,6 +2,8 @@
 
 Every tick:
 
+0. **Owner actions** submitted while this controller holds the lock (pause,
+   resume, cancel, retry) are applied first, in order, under the lock.
 1. **Reconcile** before scheduling anything: accept handoffs saved while the
    controller was down, settle owned sessions, expire stale leases, finish
    interrupted cleanups, and re-read GitHub for every task with a PR.
@@ -145,10 +147,19 @@ class Scheduler:
             return exc.code
         return None
 
+    def apply_owner_requests(self) -> list[dict]:
+        """Apply owner actions submitted by other processes while this controller holds the lock."""
+        from .owner import apply_pending
+
+        return apply_pending(self.store, self.gates, self.lock)
+
     def tick(self) -> dict:
         self.lock.require()
+        owner = self.apply_owner_requests()
         hold = self._launch_hold()
         summary: dict = {"reconcile": self.reconcile(), "advanced": {}, "launched": [], "skipped": {}}
+        if owner:
+            summary["owner_requests"] = owner
         if hold:
             summary["held"] = hold
         self.runner.enforce_timeouts()

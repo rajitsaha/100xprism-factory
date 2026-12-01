@@ -199,7 +199,7 @@ class ManagedPostgresTests(IsolatedTestCase):
 
     def test_fresh_provisioning_migrates_and_probes(self):
         report = _STATE["report"]
-        self.assertEqual((report["managed"], report["write_check"], report["schema_version"]), (True, "passed", 1))
+        self.assertEqual((report["managed"], report["write_check"], report["schema_version"]), (True, "passed", store.latest_version(store.bundled_migrations("postgres"))))
         creds = _STATE["root"] / "postgres" / "credentials.json"
         self.assertNotIn(json.loads(creds.read_text())["password"], pg.backend_file(_STATE["root"]).read_text())
         self.assertEqual(oct(creds.stat().st_mode & 0o777), "0o600")
