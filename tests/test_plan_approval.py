@@ -16,8 +16,9 @@ from test_plan import ORIGIN, REPO, sample
 from prism_factory.context import Context
 from prism_factory.errors import Conflict, FactoryError
 from prism_factory.github import GhCli, GitHubTimeout, marker
-from prism_factory.plan import (load_revision, plan_artifact, plan_artifact_path, publish_plan, reconcile_issues,
-                                save_draft, sync_plan, validate_draft)
+from prism_factory.plan import (changed_contracts, contract_floor, load_revision, plan_artifact, plan_artifact_path,
+                                publish_plan, reconcile_issues, save_draft, sync_plan, task_acceptance_checks,
+                                validate_draft)
 from prism_factory.store import ControllerLock, Store, provision_sqlite
 
 
@@ -232,6 +233,139 @@ class ApprovalTests(ApprovalTestCase):
         with self.assertRaises(Conflict) as caught:
             self.publish()
         self.assertEqual(caught.exception.code, "plan_already_approved")
+
+
+class RevisionInvalidationTests(ApprovalTestCase):
+    """revision-invalidation: approving a revision that changes a requirement invalidates affected verification."""
+
+    def setUp(self):
+        super().setUp()
+        self.publish()
+        self.gh.merge(1)
+        sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-1")
+
+    def approve(self, document):
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=document, epic_id="EPIC-1")
+        out = self.publish()
+        self.gh.merge(out["plan_pr"])
+        return sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-1")
+
+    def mark(self, task_id, state, *, attempt=False, merge_sha=None):
+        row = self.store.conn.execute("SELECT id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE tasks SET state = ?, merge_sha = ?, approved_head_sha = ? WHERE id = ?",
+                         (state, merge_sha, "a" * 40 if merge_sha else None, row["id"]))
+            if attempt:
+                conn.execute("INSERT INTO attempts (task_pk, number, lease_token, lease_expires_at, base_sha,"
+                             " plan_revision, created_at) VALUES (?, 1, 't', '2999-01-01T00:00:00Z', ?, 1, 'now')",
+                             (row["id"], "b" * 40))
+
+    def split_doc(self, *, text=None, check_desc=None):
+        """TASK-1 keeps REQ-01; TASK-2 and TASK-3 move to a separate REQ-02 (optionally edited)."""
+        doc = sample()
+        doc["requirements"].append({"id": "REQ-02", "text": text or "Render the status",
+                                    "acceptance_check_ids": ["checkout-e2e"]})
+        doc["tasks"][1]["requirement_ids"] = ["REQ-02"]
+        doc["tasks"][2]["requirement_ids"] = ["REQ-01", "REQ-02"]
+        if check_desc:
+            doc["checks"][1]["description"] = check_desc
+        return doc
+
+    def test_changed_requirement_invalidates_verified_and_in_flight_tasks(self):
+        self.mark("TASK-1", "verified", merge_sha="m" * 40)
+        self.mark("TASK-2", "awaiting_human_merge", attempt=True)
+        doc = sample()
+        doc["requirements"][0]["text"] = "Show card availability, the reason it is unavailable, and announce both"
+        doc["tasks"][2]["depends_on"] = ["TASK-1", "TASK-2"]
+        out = self.approve(doc)
+        self.assertEqual(sorted(out["invalidated"]), ["TASK-1", "TASK-2", "TASK-3"])
+        self.assertEqual(out["invalidated"]["TASK-3"], {"from_state": "queued", "requirements": ["REQ-01"],
+                                                         "held": False})
+        rows = {r["task_id"]: r for r in self.store.conn.execute("SELECT * FROM tasks")}
+        self.assertEqual({t: rows[t]["state"] for t in rows}, {"TASK-1": "blocked", "TASK-2": "blocked",
+                                                              "TASK-3": "queued"})
+        self.assertEqual(rows["TASK-1"]["blocked_reason"], "plan_revision_changed")
+        self.assertIn("REQ-01", rows["TASK-1"]["blocked_decision"])
+        self.assertEqual(rows["TASK-1"]["merge_sha"], "m" * 40, "the observed merge stays on record")
+        self.assertIsNone(rows["TASK-2"]["approved_head_sha"], "an unmerged approval no longer stands")
+        attempt = self.store.conn.execute("SELECT status, outcome FROM attempts").fetchone()
+        self.assertEqual(tuple(attempt), ("superseded", "plan_revision_changed"), "an old-brief handoff is stale")
+        events = [json.loads(r["payload"]) for r in self.store.conn.execute(
+            "SELECT payload FROM events WHERE type = 'task.verification_invalidated' ORDER BY seq")]
+        self.assertEqual([(e["was"], e["from_revision"], e["to_revision"]) for e in events],
+                         [("verified", 1, 2), ("awaiting_human_merge", 1, 2)])
+        approved = json.loads(self.store.conn.execute(
+            "SELECT payload FROM events WHERE type = 'plan.approved' ORDER BY seq DESC LIMIT 1").fetchone()[0])
+        self.assertEqual((approved["previous_revision"], approved["revision"]), (1, 2))
+
+    def test_only_tasks_whose_contract_changed_are_invalidated(self):
+        for task_id in ("TASK-1", "TASK-2"):
+            self.mark(task_id, "verified", merge_sha=task_id.lower() + "0" * 34)
+        out = self.approve(self.split_doc())  # TASK-1's requirements and checks are unchanged
+        self.assertEqual(sorted(out["invalidated"]), ["TASK-2", "TASK-3"])
+        self.assertEqual(out["invalidated"]["TASK-2"]["requirements"], ["REQ-01", "REQ-02"])
+        self.assertEqual(self.task_states()["TASK-1"], "verified")
+        self.assertEqual(self.task_states()["TASK-2"], "blocked")
+
+    def test_goal_only_revision_keeps_verification(self):
+        self.mark("TASK-1", "verified", merge_sha="m" * 40)
+        out = self.approve(sample(goal="Show card availability (reworded goal)"))
+        self.assertEqual(out["invalidated"], {})
+        self.assertEqual(self.task_states()["TASK-1"], "verified")
+
+    def test_changed_check_description_invalidates(self):
+        self.mark("TASK-1", "verified", merge_sha="m" * 40)
+        doc = sample()
+        doc["checks"][0]["description"] = "Checkout shows card availability within 200 ms"
+        out = self.approve(doc)
+        self.assertEqual(out["invalidated"]["TASK-1"]["requirements"], ["REQ-01"])
+        self.assertEqual(self.task_states()["TASK-1"], "blocked")
+
+    def test_paused_task_resumes_into_the_hold(self):
+        self.mark("TASK-1", "paused")
+        self.approve(sample(requirements=[{**sample()["requirements"][0], "text": "Changed requirement"}]))
+        row = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((row["state"], row["paused_from"], row["blocked_reason"]),
+                         ("paused", "blocked", "plan_revision_changed"))
+
+    def test_invalidation_survives_a_controller_restart(self):
+        self.mark("TASK-1", "verified", merge_sha="m" * 40)
+        self.approve(sample(requirements=[{**sample()["requirements"][0], "text": "Changed requirement"}]))
+        self.lock.release()
+        self.store.close()
+        self.store = Store(self.db)  # a new controller process reads the same SQLite state
+        self.lock = ControllerLock(REPO).acquire()
+        row = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = 'TASK-1'").fetchone()
+        self.assertEqual((row["state"], row["blocked_reason"]), ("blocked", "plan_revision_changed"))
+        self.assertEqual(contract_floor(self.store, REPO, "EPIC-1", "TASK-1", 2), 2)
+        # Re-syncing the approved revision never re-applies or reverses the hold.
+        out = sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-1")
+        self.assertEqual(out["invalidated"], {})
+        self.assertEqual(self.task_states()["TASK-1"], "blocked")
+
+    def test_contract_floor_skips_revisions_that_were_never_approved(self):
+        changed = sample(requirements=[{**sample()["requirements"][0], "text": "Changed requirement"}])
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=changed, epic_id="EPIC-1")
+        self.publish()  # revision 2 changes TASK-1's contract but is never approved
+        out = self.approve(sample(goal="Reworded"))  # revision 3: TASK-1's contract equals revision 1's
+        self.assertEqual(out["approved_revision"], 3)
+        self.assertEqual(out["invalidated"], {})
+        self.assertEqual(contract_floor(self.store, REPO, "EPIC-1", "TASK-1", 3), 1,
+                         "revision-1 evidence still counts; the unapproved draft never governed it")
+
+    def test_contract_helpers(self):
+        self.approve(sample(goal="Reworded"))
+        self.approve(self.split_doc())
+        self.assertEqual(contract_floor(self.store, REPO, "EPIC-1", "TASK-1", 3), 1, "unchanged since revision 1")
+        self.assertEqual(contract_floor(self.store, REPO, "EPIC-1", "TASK-2", 3), 3)
+        doc = load_revision(self.store, REPO, "EPIC-1", 3)
+        self.assertEqual([c["id"] for c in task_acceptance_checks(doc, "TASK-1")],
+                         ["checkout-a11y", "checkout-accessibility", "checkout-e2e"])
+        self.assertEqual(task_acceptance_checks(doc, "TASK-99"), [])
+        old = load_revision(self.store, REPO, "EPIC-1", 3)
+        new = self.split_doc(check_desc="Announce the status politely")
+        new = {**new, "tasks": [{**t, "id": t["id"]} for t in new["tasks"]]}
+        self.assertEqual(changed_contracts(old, new), {"TASK-1": ["REQ-01"], "TASK-3": ["REQ-01"]})
 
 
 class ControllerLockTests(IsolatedTestCase):

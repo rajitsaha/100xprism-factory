@@ -11,6 +11,7 @@ Claude session) until the controller stops it.
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -74,8 +75,17 @@ if role == "worker":
             fh.write("card status %s\n" % os.environ["FACTORY_INVOCATION_ID"])
         git("add", "status.txt")
         git("commit", "-qm", "feat: expose checkout status")
+    # Report every ``test`` acceptance check the brief lists (``human_review`` checks are the owner's).
+    with open(os.path.join(inbox, "brief.md")) as fh:
+        tests = re.findall(r"^  - check `([^`]+)` \(test\)", fh.read(), flags=re.M) or ["checkout-e2e"]
+    if "partialcheck" in mode:
+        tests = tests[:1]
+    if "selfcertify" in mode:  # also claim every human_review check the brief lists
+        with open(os.path.join(inbox, "brief.md")) as fh:
+            tests += re.findall(r"^  - check `([^`]+)` \(human_review\)", fh.read(), flags=re.M)
+    result = "fail" if "badcheck" in mode else "pass"
     doc.update(result="failed" if "fail" in mode else "success", sha=git("rev-parse", "HEAD"),
-               checks=[{"id": "checkout-e2e", "result": "fail" if "badcheck" in mode else "pass"}], next_action="review")
+               checks=[{"id": t, "result": result} for t in tests], next_action="review")
 else:
     doc.update(result="changes_requested" if "reject" in mode else "approve",
                sha=os.environ.get("FAKE_REVIEW_SHA") or git("rev-parse", "HEAD"),
