@@ -265,14 +265,19 @@ class ControllerLockTests(IsolatedTestCase):
 
 class PolicyTests(unittest.TestCase):
     def test_default_and_custom_policy(self):
-        self.assertEqual(validate_draft(sample())["policy"]["merge"], "human")
+        self.assertEqual(validate_draft(sample())["policy"]["merge"], "decide")
         doc = sample(policy={"max_parallel": 3, "fix_budget": 1, "required_checks": ["test"]})
         self.assertEqual(validate_draft(doc)["policy"]["max_parallel"], 3)
+        for mode in ("human", "auto", "decide"):
+            self.assertEqual(validate_draft(sample(policy={"merge": mode}))["policy"]["merge"], mode)
+        doc = validate_draft(sample(policy={"merge_sensitive_paths": ["infra/*"]}))
+        self.assertEqual(doc["policy"]["merge_sensitive_paths"], ["infra/*"])
 
     def test_invalid_policy(self):
         from prism_factory.errors import InvalidInput
 
-        for policy in ("x", {"max_parallel": 0}, {"fix_budget": True}, {"merge": "auto"}, {"bogus": 1}):
+        for policy in ("x", {"max_parallel": 0}, {"fix_budget": True}, {"merge": "always"},
+                       {"merge_sensitive_paths": "infra/*"}, {"bogus": 1}):
             with self.subTest(policy=policy), self.assertRaises(InvalidInput):
                 validate_draft(sample(policy=policy))
 

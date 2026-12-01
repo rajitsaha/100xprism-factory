@@ -51,7 +51,7 @@ For checkout, a requirement ID can link the status-mapping unit test, the end-to
 ![One task follows a Claude worktree, local tests, a PR, independent review, and human merge. Solid paths show behavior from the earlier preview. Dashed paths show additions planned for the rebuild.](docs/diagrams/05-one-factory-task.png)
 
 - **Earlier preview.** A Claude worker implemented and tested in its own worktree, opened a PR, and handed off the commit SHA. An independent reviewer could request fixes. The controller checked that approval matched the current head and waited for a human merge by default.
-- **Now built.** Factory sends a failed CI result back to the worker, reruns CI on the new merge candidate, and requires fresh review for a changed head. Once a human merges, Factory passes the merged SHA and verification evidence to the epic release workflow.
+- **Now built.** Factory sends a failed CI result back to the worker, reruns CI on the new merge candidate, and requires fresh review for a changed head. Once review and CI are green, Factory merges low-risk heads itself and leaves the rest for a human, with its reasons (per-task `auto`, `human`, or `decide`). After the merge, Factory passes the merged SHA and verification evidence to the epic release workflow.
 
 ### Several tasks in one epic
 

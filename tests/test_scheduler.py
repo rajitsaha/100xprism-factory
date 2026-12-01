@@ -22,7 +22,8 @@ from prism_factory.store import ControllerLock
 
 
 class SchedulerTestCase(GatesTestCase):
-    policy = {"required_checks": ["test"], "regression_checks": ["test"], "fix_budget": 2, "max_parallel": 2}
+    policy = {"required_checks": ["test"], "regression_checks": ["test"], "fix_budget": 2, "max_parallel": 2,
+              "merge": "human"}
 
     def setUp(self):
         super().setUp()
@@ -232,6 +233,58 @@ class TickReportTests(SchedulerTestCase):
         self.sched.run(interval=0, max_ticks=3, sleep=lambda s: None, on_tick=lambda n, s: seen.append(n))
         self.assertEqual(seen, [1])
 
+    def test_a_transient_github_failure_does_not_end_the_run(self):
+        from unittest import mock
+
+        from prism_factory import scheduler as sched_mod
+        from prism_factory.cli import tick_line
+        from prism_factory.errors import FactoryError
+
+        blip = FactoryError("github_error", "gh api failed: TLS handshake timeout")
+        seen = []
+        real_tick = self.sched.tick
+        calls = iter([blip, blip, None])
+
+        def flaky():
+            err = next(calls)
+            if err:
+                raise err
+            return real_tick()
+
+        with mock.patch.object(self.sched, "tick", side_effect=flaky):
+            out = self.sched.run(interval=0, max_ticks=3, sleep=lambda s: None, on_tick=lambda n, s: seen.append(s))
+        self.assertEqual([s.get("failed_ticks") for s in seen], [1, 2, None])
+        self.assertIn("tick failed (2 in a row), retrying next tick: github_error", tick_line(2, seen[1], {}))
+        self.assertEqual(out["ticks"], 3)
+        # A long outage, or a failure that is not a GitHub blip, still ends the run.
+        with mock.patch.object(sched_mod, "MAX_FAILED_TICKS", 2), \
+                mock.patch.object(self.sched, "tick", side_effect=blip), self.assertRaises(FactoryError):
+            self.sched.run(interval=0, max_ticks=5, sleep=lambda s: None)
+        with mock.patch.object(self.sched, "tick", side_effect=FactoryError("bug", "x")), \
+                self.assertRaises(FactoryError):
+            self.sched.run(interval=0, max_ticks=5, sleep=lambda s: None)
+
+    def test_a_github_blip_on_one_task_skips_only_that_task(self):
+        from unittest import mock
+
+        from prism_factory.errors import FactoryError
+
+        self.store.conn.execute("UPDATE tasks SET state = 'waiting_ci' WHERE task_id = ?", (self.A,))
+        with mock.patch.object(self.gates, "advance", side_effect=FactoryError("github_timeout", "slow")):
+            out = self.sched.tick()
+        self.assertEqual(out["skipped"][self.A], "github_timeout")
+        with mock.patch.object(self.gates, "advance", side_effect=FactoryError("bug", "x")), \
+                self.assertRaises(FactoryError):
+            self.sched.tick()
+        self.store.conn.execute("UPDATE tasks SET state = 'awaiting_human_merge' WHERE task_id = ?", (self.A,))
+        with mock.patch.object(self.gates, "advance", return_value={"state": "awaiting_human_merge"}), \
+                mock.patch.object(self.gates, "merge_step", side_effect=FactoryError("github_error", "down")):
+            self.assertEqual(self.sched.tick()["skipped"][self.A], "github_error")
+        with mock.patch.object(self.gates, "advance", return_value={"state": "awaiting_human_merge"}), \
+                mock.patch.object(self.gates, "merge_step", side_effect=FactoryError("bug", "x")), \
+                self.assertRaises(FactoryError):
+            self.sched.tick()
+
     def test_tick_line(self):
         from prism_factory.cli import tick_line
 
@@ -325,6 +378,8 @@ class CliTests(SchedulerTestCase):
         self.assertEqual(sorted(out["launched"]), [self.A, self.B])
         for argv, expected in ((["task", "pause", self.A], "task_paused"),
                                (["task", "resume", self.A], "task_resumed"),
+                               (["task", "merge-mode", self.A, "auto"], "merge_mode_set"),
+                               (["task", "merge-mode", self.A, "policy"], "merge_mode_set"),
                                (["task", "cancel", self.B, "--reason", "not needed"], "task_cancelled")):
             code, out, err = self.cli([*argv, "--repo", str(self.main)], ctx=self.ctx())
             self.assertEqual((code, out["code"]), (0, expected), err)

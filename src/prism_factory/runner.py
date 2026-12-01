@@ -365,7 +365,9 @@ class Runner:
                       "```diff", redact_text(diff)[:200_000], "```", "",
                       "## Hand off",
                       f"Publish one handoff JSON to `{inbox}` with {identity}, `result` approve|changes_requested, "
-                      f"`sha` `{review_sha}`, `findings` ([{{severity, file, message}}]), `summary`, and "
+                      f"`sha` `{review_sha}`, `findings` ([{{severity, file, message}}]), `summary`, "
+                      "`merge_risk` (low|medium|high: how risky merging this head without a human would be), "
+                      "`merge_reason` (one line), and "
                       f"`next_action`. Use the same command:", "", "```bash", handoff_cmd, "```"]
         if notes:
             lines += ["", "## Why this attempt exists", redact_text(notes)]
@@ -632,7 +634,8 @@ class Runner:
                     "INSERT INTO evidence (task_pk, attempt_id, kind, check_id, result, sha, sha_kind, source, revision,"
                     " detail, created_at) VALUES (?, ?, 'review', 'independent_review', ?, ?, 'head', ?, ?, ?, ?)",
                     (task["id"], attempt["id"], verdict, sha, f"reviewer:{invocation_id}", attempt["plan_revision"],
-                     json.dumps(redact({"findings": doc.get("findings", [])})), now))
+                     json.dumps(redact({"findings": doc.get("findings", []), "merge_risk": doc.get("merge_risk"),
+                                        "merge_reason": doc.get("merge_reason")})), now))
                 conn.execute("UPDATE attempts SET next_action = ? WHERE id = ?",
                              ("publish_or_await_ci" if verdict == "pass" else "fix_review_findings", attempt["id"]))
             event = self._event(conn, "handoff.accepted", "task", task["task_id"],

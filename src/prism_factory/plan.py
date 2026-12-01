@@ -14,6 +14,7 @@ import re
 from typing import Any, Callable
 
 from .errors import Conflict, InvalidInput, NotFound
+from .merge import MODES as MERGE_MODES
 from .store import Store, utcnow
 
 CHECK_KINDS = ("test", "human_review")
@@ -24,7 +25,8 @@ DEFAULT_POLICY = {
     "required_checks": [],      # CI check names required on the merge candidate (empty: every reported check)
     "regression_checks": [],    # CI check names required on the merged SHA (empty: every reported check)
     "check_app": None,          # GitHub App slug whose check runs count (None: any app)
-    "merge": "human",           # Factory never merges; a human does
+    "merge": "decide",          # human | auto | decide (EXEC-03: Factory merges low-risk heads, else a human)
+    "merge_sensitive_paths": [],  # extra glob patterns that always leave the merge to a human under `decide`
 }
 _BRANCH = re.compile(r"^(?!/)(?!.*//)(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/-]+(?<![/.])$")
 _ITEM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -231,8 +233,13 @@ def normalize_policy(value: Any, errors: _Errors) -> dict:
             errors.add("policy.check_app", "invalid_type", "policy.check_app must be an app slug or null.")
         else:
             policy["check_app"] = app
-    if value.get("merge", "human") != "human":
-        errors.add("policy.merge", "unsupported", "Only human merges are supported.")
+    if "merge" in value:
+        if value["merge"] not in MERGE_MODES:
+            errors.add("policy.merge", "unsupported", f"policy.merge must be one of {', '.join(MERGE_MODES)}.")
+        else:
+            policy["merge"] = value["merge"]
+    if "merge_sensitive_paths" in value:
+        policy["merge_sensitive_paths"] = _str_list(value, "merge_sensitive_paths", errors, "policy.")
     return policy
 
 

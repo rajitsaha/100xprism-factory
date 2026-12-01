@@ -22,14 +22,16 @@ from prism_factory.plan import publish_plan, save_draft, sync_plan
 
 class GatesTestCase(RunnerTestCase):
     sandbox = PassThroughSandbox()
-    policy = {"required_checks": ["test"], "regression_checks": ["test"], "fix_budget": 2}
+    policy = {"required_checks": ["test"], "regression_checks": ["test"], "fix_budget": 2, "merge": "human"}
+    plan_changes: dict = {}
 
     def setUp(self):
         super().setUp()
         # Re-plan with an explicit policy (the base fixture approved the default one).
         self.gh = FakeGitHub(REPO)
         self.store.conn.execute("DELETE FROM external_actions")
-        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(policy=self.policy), confirm_repo=REPO)
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(policy=self.policy, **self.plan_changes),
+                   confirm_repo=REPO)
         publish_plan(self.store, self.gh, self.lock, repo=REPO, root=self.main, epic_id="EPIC-2")
         self.gh.merge(next(iter(self.gh.prs)))
         sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-2")
