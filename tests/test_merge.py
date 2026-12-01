@@ -321,9 +321,10 @@ class GhCliMergeTests(unittest.TestCase):
         from prism_factory.github import GhCli
 
         gh = GhCli("example/checkout")
-        pages = [[{"filename": "a.py", "additions": 3, "deletions": 1}], {"filename": "b.py"}]
+        pages = [[{"filename": "a.py", "additions": 3, "deletions": 1}],
+                 {"filename": "b.py", "status": "renamed", "previous_filename": ".github/workflows/ci.yml"}]
         with mock.patch.object(gh, "_json", return_value=pages) as js:
-            self.assertEqual(gh.pr_files(7), [("a.py", 3, 1), ("b.py", 0, 0)])
+            self.assertEqual(gh.pr_files(7), [("a.py", 3, 1), ("b.py", 0, 0), (".github/workflows/ci.yml", 0, 0)])
         self.assertEqual(js.call_args[0][0][:3], ["api", "--paginate", "--slurp"])
         with mock.patch.object(gh, "_json", return_value=None):
             self.assertEqual(gh.pr_files(7), [])

@@ -265,10 +265,15 @@ class GhCli:
         return states[-1] if states else None
 
     def pr_files(self, number: int) -> list[tuple[str, int, int]]:
-        """Each changed file of the PR as ``(path, additions, deletions)``."""
+        """Each changed path of the PR as ``(path, additions, deletions)``; a rename lists both paths."""
         pages = self._json(["api", "--paginate", "--slurp", f"repos/{self.slug}/pulls/{int(number)}/files?per_page=100"])
         rows = [r for page in pages or [] for r in (page if isinstance(page, list) else [page])]
-        return [(r["filename"], int(r.get("additions") or 0), int(r.get("deletions") or 0)) for r in rows]
+        files = []
+        for r in rows:
+            files.append((r["filename"], int(r.get("additions") or 0), int(r.get("deletions") or 0)))
+            if r.get("previous_filename"):  # a rename also changes its old path (e.g. moving a workflow away)
+                files.append((r["previous_filename"], 0, 0))
+        return files
 
     def candidate_is_current(self, number: int, candidate_sha: str | None, base: str) -> bool:
         """True when ``candidate_sha`` is still GitHub's test merge and was built on ``base``'s current tip."""
