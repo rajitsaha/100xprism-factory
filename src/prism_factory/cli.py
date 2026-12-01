@@ -324,6 +324,16 @@ def _task_merge_mode(ctx: Context, args) -> dict:
                          fields={"mode": mode})
 
 
+@command("task.accept-merge", capability=WORKER_LAUNCH)
+def _task_accept_merge(ctx: Context, args) -> dict:
+    import getpass
+
+    ctx.require(GITHUB_WRITE)
+    owner = args.owner or getpass.getuser()
+    return _owner_action(ctx, args, "accept_merge", "merge_accepted",
+                         lambda c: c.gates.accept_merge(args.task_id, owner=owner), owner=owner)
+
+
 @command("run", capability=WORKER_LAUNCH)
 def _run(ctx: Context, args) -> dict:
     """Drive an approved epic: reconcile, advance, and schedule until done."""
@@ -636,7 +646,8 @@ def build_parser() -> argparse.ArgumentParser:
                            ("resume", "Resume a paused task after reconciling GitHub"),
                            ("cancel", "Cancel a task (terminal)"),
                            ("retry", "Owner-authorize a retry of a blocked task"),
-                           ("merge-mode", "Choose who merges a task: auto, human, decide, or policy")):
+                           ("merge-mode", "Choose who merges a task: auto, human, decide, or policy"),
+                           ("accept-merge", "Accept a merge Factory could not verify; regression still runs")):
         p = task.add_parser(name, help=helptext)
         p.add_argument("task_id", type=_task_id)
         p.add_argument("--repo", default=".")
@@ -648,7 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "cancel":
             p.add_argument("--reason", required=True)
             p.add_argument("--successor", type=_task_id, default=None)
-        if name == "retry":
+        if name in ("retry", "accept-merge"):
             p.set_defaults(owner_required=True)
         if name == "merge-mode":
             p.add_argument("mode", choices=["auto", "human", "decide", "policy"])

@@ -367,6 +367,46 @@ class MergeTests(GatesTestCase):
                 with self.assertRaises(Conflict):
                     self.runner.start_attempt(self.T3)
 
+    def test_owner_accepts_a_merge_made_after_the_target_moved(self):
+        task = self.to_awaiting_merge()
+        number = task["pr_number"]
+        self.gh.move_base(number)  # the target moved after CI passed on the approved candidate
+        sha = self.gh.merge(number)
+        out = self.gates.advance(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "unverified_merge"))
+        self.gh.set_checks(sha, test="success")
+        out = self.gates.accept_merge(self.T1, owner="checkout-team")
+        self.assertEqual(out["state"], "verified")
+        ev = self.store.conn.execute("SELECT sha, source, detail FROM evidence WHERE check_id = 'owner_accepted_merge'"
+                                     ).fetchone()
+        self.assertEqual((ev["sha"], ev["source"]), (sha, "owner"))
+        self.assertEqual(json.loads(ev["detail"])["accepted_by"], "checkout-team")
+        self.assertIsNone(self.state()["blocked_reason"])
+
+    def test_accept_merge_refusals(self):
+        with self.assertRaises(Conflict) as ctx:
+            self.gates.accept_merge(self.T1, owner="o")
+        self.assertEqual(ctx.exception.code, "not_unverified_merge")
+        cases = {
+            "merged_elsewhere": lambda n: self.gh.merge(n, base="release"),
+            "merge_not_on_target": lambda n: (self.gh.move_base(n), self.gh.merge(n)),
+            "pr_not_merged": lambda n: (self.gh.move_base(n), self.gh.merge(n)),
+        }
+        for code, merge in cases.items():
+            with self.subTest(code=code):
+                self.setUp_fresh()
+                task = self.to_awaiting_merge()
+                merge(task["pr_number"])
+                self.assertEqual(self.gates.advance(self.T1)["reason"], "unverified_merge")
+                if code == "merge_not_on_target":
+                    self.gh.target_commits.clear()
+                if code == "pr_not_merged":
+                    self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], state="CLOSED")
+                with self.assertRaises(Conflict) as ctx:
+                    self.gates.accept_merge(self.T1, owner="o")
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(self.state()["state"], "blocked")
+
     def setUp_fresh(self):
         self.kill_all()
         self.tearDown()
@@ -1012,6 +1052,19 @@ class MergeConflictTests(GatesTestCase):
         self.gh.prs[number] = replace(self.gh.prs[number], mergeable="CONFLICTING")
         out = self.gates.evaluate(self.T1)
         self.assertEqual((out["state"], out["reason"]), ("blocked", "conflict_budget_exhausted"))
+
+    def test_an_owner_retry_of_a_conflict_gets_the_resolution_brief(self):
+        self.test_the_conflict_budget_bounds_automatic_resolutions()
+        out = self.gates.authorize_retry(self.T1, owner="checkout-team")
+        self.assertEqual((out["state"], out["reason"]), ("running", "owner_retry"))
+        inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+        brief = (Path(inbox) / "brief.md").read_text()
+        self.assertIn("authorized this retry after: conflict_budget_exhausted", brief)
+        self.assertIn(f"Merge `{git(self.main, 'rev-parse', 'origin/main')}`", brief)
+        self.assertIn("FULL test suite", brief)
+        task = self.state()
+        self.assertEqual((task["blocked_reason"], task["blocked_decision"], task["blocked_action"]),
+                         (None, None, None), "a running task no longer shows why it was blocked")
 
 
 if __name__ == "__main__":
