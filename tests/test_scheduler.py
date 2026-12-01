@@ -300,6 +300,181 @@ class TickReportTests(SchedulerTestCase):
         self.assertEqual(tick_line(1, {}, {}), "factory: tick 1 · no tasks")
 
 
+class OwnerActionsDuringRunTests(SchedulerTestCase):
+    """The owner acts while ``run`` holds the controller lock (here: ``self.lock``, held by ``self.sched``)."""
+
+    def ctx(self):
+        return Context(state_dir=self.state_root, github=self.gh, sandbox=self.runner.sandbox, command=self.command)
+
+    def submit(self, *argv):
+        code, out, err = self.cli(["task", *argv, "--repo", str(self.main)], ctx=self.ctx())
+        self.assertEqual((code, out["code"], out["request_status"]), (0, "owner_action_submitted", "pending"), err)
+        self.assertIn("applies this", err)
+        return out["request_id"]
+
+    def request(self, request_id):
+        from prism_factory import owner
+
+        return owner.get(self.store, request_id)
+
+    def test_merge_mode_submitted_to_an_active_controller_applies_on_its_next_tick(self):
+        from support import git
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        request = self.submit("merge-mode", self.A, "auto")
+        self.assertIsNone(self.gates.task(self.A)["merge_mode"], "nothing applied outside the lock")
+        self.sched.tick()
+        self.assertEqual(self.request(request)["status"], "applied")
+        self.assertEqual(self.gates.task(self.A)["merge_mode"], "auto")
+        self.submit("merge-mode", self.A, "policy")
+        self.sched.tick()
+        self.assertIsNone(self.gates.task(self.A)["merge_mode"])
+
+    def test_pause_resume_retry_cancel_submitted_to_an_active_controller_apply_under_its_lock(self):
+        from support import git
+
+        from prism_factory import owner
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        self.assertEqual(self.sched.tick()["launched"], [self.A, self.B])
+        self.assertTrue(self.lock.held)
+
+        # Pause: the command cannot take the lock, so it is queued, not applied and not refused.
+        pause = self.submit("pause", self.A, "--owner", "checkout-team")
+        self.assertIsNone(self.gates.task(self.A)["pause_requested_at"], "nothing applied outside the lock")
+        # Only the lock holder applies requests.
+        unheld = ControllerLock("github.com/example/other")
+        with self.assertRaises(Conflict) as caught:
+            owner.apply_pending(self.store, self.gates, unheld)
+        self.assertEqual(caught.exception.code, "controller_lock_required")
+        with self.assertRaises(Conflict):
+            Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-2", lock=unheld).tick()
+        self.assertEqual(self.request(pause)["status"], "pending")
+
+        out = self.sched.tick()
+        self.assertEqual([(r["request_id"], r["action"], r["status"]) for r in out["owner_requests"]],
+                         [(pause, "pause", "applied")])
+        self.assertEqual(self.gates.task(self.A)["state"], "paused")
+        self.assertEqual(self.live_sessions(self.A), 0)
+        self.assertNotIn(self.A, out["launched"])
+        row = self.request(pause)
+        self.assertEqual((row["status"], row["owner"], row["result"]["state"]), ("applied", "checkout-team", "paused"))
+        self.assertIsNotNone(row["applied_at"])
+        self.assertNotIn("owner_requests", self.sched.tick(), "a request is applied once")
+        self.assertEqual(self.gates.task(self.A)["state"], "paused")
+
+        # Resume, then the same tick may schedule the task again.
+        resume = self.submit("resume", self.A)
+        self.assertEqual(self.gates.task(self.A)["state"], "paused")
+        out = self.sched.tick()
+        self.assertEqual(self.request(resume)["status"], "applied")
+        self.assertIsNone(self.gates.task(self.A)["pause_requested_at"])
+        self.assertNotEqual(out["states"][self.A], "paused")
+
+        # Retry: refused while the task is not blocked, applied once it is.
+        early = self.submit("retry", self.A, "--owner", "checkout-team")
+        self.sched.tick()
+        self.assertEqual((self.request(early)["status"], self.request(early)["result"]["code"]),
+                         ("refused", "not_blocked"))
+        task = self.gates.task(self.A)
+        attempt = self.gates.current_attempt(task)
+        if attempt["status"] == "active":
+            self.runner.end_attempt(attempt["id"], status="failed", outcome="test")
+        self.gates.block(self.gates.task(self.A), "test_block", decision="owner must decide", action="retry_or_cancel")
+        retry = self.submit("retry", self.A, "--owner", "checkout-team")
+        self.assertEqual(self.gates.task(self.A)["state"], "blocked")
+        self.sched.tick()
+        row = self.request(retry)
+        self.assertEqual((row["status"], row["result"]["reason"]), ("applied", "owner_retry"))
+        self.assertNotEqual(self.gates.task(self.A)["state"], "blocked")
+        self.assertTrue(any(e["type"] == "task.retry_authorized" and e["payload"]["owner"] == "checkout-team"
+                            for e in self.store.events()))
+
+        # Cancel carries its reason through the queue.
+        cancel = self.submit("cancel", self.B, "--reason", "not needed")
+        self.sched.tick()
+        self.assertEqual(self.request(cancel)["status"], "applied")
+        task = self.gates.task(self.B)
+        self.assertEqual((task["state"], task["cancel_reason"]), ("cancelled", "not needed"))
+        self.assertEqual(self.live_sessions(self.B), 0)
+
+        applied = [e["payload"]["request_id"] for e in self.store.events() if e["type"] == "owner.request_applied"]
+        self.assertEqual(applied, [pause, resume, retry, cancel])
+        self.assertEqual([e["payload"]["request_id"] for e in self.store.events()
+                          if e["type"] == "owner.request_refused"], [early])
+        self.gates.cancel(self.A, reason="test cleanup")
+
+    def test_unknown_task_is_refused_at_submission_and_transient_failures_stay_pending(self):
+        from support import git
+
+        from prism_factory import credentials, owner
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        code, out, _ = self.cli(["task", "pause", "TASK-404", "--repo", str(self.main)], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (4, "not_found"))
+        self.assertIsNone(self.store.conn.execute("SELECT 1 FROM owner_requests").fetchone())
+        with self.assertRaises(Conflict):
+            owner.submit(self.store, REPO, self.A, "explode")
+        self.sched.tick()  # A runs once, so it has a clone to retry in
+        attempt = self.gates.current_attempt(self.gates.task(self.A))
+        if attempt["status"] == "active":
+            self.runner.end_attempt(attempt["id"], status="failed", outcome="test")
+        self.gates.block(self.gates.task(self.A), "test_block", decision="x", action="retry_or_cancel")
+        retry = self.submit("retry", self.A, "--owner", "checkout-team")
+        refusal = Conflict("claude_login_missing", "No Claude login.")
+        with mock.patch.object(credentials, "session_login", side_effect=refusal):
+            out = self.sched.tick()
+        self.assertEqual([(r["request_id"], r["status"]) for r in out["owner_requests"]], [(retry, "deferred")])
+        self.assertEqual(self.request(retry)["status"], "pending")
+        self.assertEqual(self.gates.task(self.A)["state"], "blocked")
+        self.sched.tick()
+        self.assertEqual(self.request(retry)["status"], "applied", self.request(retry)["result"])
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "task.retry_authorized"]), 1,
+                         "the deferred try recorded no authorization")
+        for task_id in (self.A, self.B):
+            self.gates.cancel(task_id, reason="test cleanup")
+
+    def test_a_deferred_request_holds_later_requests_for_the_same_task(self):
+        from support import git
+
+        from prism_factory.github import GitHubTimeout
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        self.sched.tick()
+        pause = self.submit("pause", self.A)
+        self.sched.tick()
+        self.assertEqual((self.request(pause)["status"], self.gates.task(self.A)["state"]), ("applied", "paused"))
+
+        # The owner resumes, then pauses again. The resume times out, so the pause must wait behind it.
+        resume = self.submit("resume", self.A)
+        pause_again = self.submit("pause", self.A)
+        cancel_b = self.submit("cancel", self.B, "--reason", "not needed")
+        with mock.patch.object(self.gates, "resume", side_effect=GitHubTimeout("GitHub timed out")):
+            out = self.sched.tick()
+        self.assertEqual([(r["request_id"], r["status"]) for r in out["owner_requests"]],
+                         [(resume, "deferred"), (pause_again, "deferred"), (cancel_b, "applied")],
+                         "other tasks' requests are not held")
+        self.assertEqual(out["owner_requests"][1]["result"]["code"], "behind_deferred_request")
+        self.assertEqual((self.request(resume)["status"], self.request(pause_again)["status"]), ("pending", "pending"))
+        self.assertEqual(self.gates.task(self.A)["state"], "paused")
+
+        # Next tick: both apply in submission order, so the owner's last action (pause) wins.
+        out = self.sched.tick()
+        self.assertEqual([(r["request_id"], r["status"]) for r in out["owner_requests"]],
+                         [(resume, "applied"), (pause_again, "applied")])
+        self.assertIsNotNone(self.gates.task(self.A)["pause_requested_at"])
+        self.assertEqual(self.gates.task(self.A)["state"], "paused")
+        applied = [e["payload"]["request_id"] for e in self.store.events() if e["type"] == "owner.request_applied"]
+        self.assertEqual(applied, [pause, cancel_b, resume, pause_again])
+        self.gates.cancel(self.A, reason="test cleanup")
+
+    def test_tick_line_reports_owner_requests(self):
+        from prism_factory.cli import tick_line
+
+        line = tick_line(2, {"owner_requests": [{"action": "pause", "task_id": "TASK-1", "status": "applied"}]}, {})
+        self.assertIn("owner pause TASK-1 applied", line)
+
+
 class OverlapTests(GatesTestCase):
     policy = {"required_checks": ["test"], "regression_checks": ["test"], "max_parallel": 3}
 

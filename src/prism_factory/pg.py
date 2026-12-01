@@ -38,7 +38,7 @@ DEFAULT_PORT = 55432
 _ID_COLUMNS = {
     "repos": "id", "epics": "id", "plan_revisions": "id", "tasks": "id", "events": "seq", "external_actions": "id",
     "worktrees": "id", "attempts": "id", "handoffs": "id", "evidence": "id", "ci_failures": "id",
-    "usage_conflicts": "id", "infra_costs": "id", "releases": "id",
+    "usage_conflicts": "id", "infra_costs": "id", "releases": "id", "owner_requests": "id",
 }
 _INSERT = re.compile(r"^\s*INSERT\s+INTO\s+(\w+)", re.IGNORECASE)
 

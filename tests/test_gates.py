@@ -8,6 +8,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from fakes import FakeGitHub
 from support import git
@@ -435,13 +436,130 @@ class OwnerControlTests(GatesTestCase):
                 with self.assertRaises(Conflict):
                     self.runner.start_attempt(self.T1)
 
+    def outside_push(self, task):
+        """A human pushes a real commit to the PR branch outside Factory."""
+        base = task["pr_head_sha"]
+        tree = git(self.main, "rev-parse", f"{base}^{{tree}}")
+        sha = subprocess.run(["git", "-C", str(self.main), "-c", "user.name=h", "-c", "user.email=h@x",
+                              "commit-tree", tree, "-p", base, "-m", "human tweak during pause"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        self.gh.push_head(task["pr_number"], sha)
+        return sha
+
     def test_resume_after_head_change_during_pause(self):
         task = self.to_awaiting_merge()
         self.assert_paused_after_exit()
-        self.gh.push_head(task["pr_number"], "d" * 40)
+        self.outside_push(task)
         out = self.gates.resume(self.T1)
         self.assertEqual(out["state"], "reviewing")
         self.assertIsNone(self.state()["pause_requested_at"])
+
+    def test_resume_after_pr_head_change_reviews_the_current_head(self):
+        task = self.to_awaiting_merge()
+        old_head = task["pr_head_sha"]
+        paused_attempt = self.gates.current_attempt(task)
+        self.assert_paused_after_exit()
+        new_head = self.outside_push(task)
+        out = self.gates.resume(self.T1)
+        # A new owned attempt and a reviewer pinned to the head GitHub shows now.
+        self.assertEqual(out["state"], "reviewing")
+        self.assertEqual(out["head"], new_head)
+        self.assertIn("reviewer", out)
+        attempt = self.gates.current_attempt(self.state())
+        self.assertNotEqual(attempt["id"], paused_attempt["id"])
+        self.assertEqual((attempt["status"], attempt["base_sha"], attempt["head_sha"]), ("active", new_head, new_head))
+        inv = self.store.conn.execute("SELECT * FROM invocations WHERE id = ?", (out["reviewer"],)).fetchone()
+        self.assertEqual((inv["role"], inv["attempt_id"]), ("reviewer", attempt["id"]))
+        self.assertEqual(json.loads(inv["context"])["review_sha"], new_head)
+        self.assertEqual(self.state()["pr_head_sha"], new_head)
+        self.assertIsNone(self.state()["approved_head_sha"], "the old approval does not carry to the new head")
+        old_review = self.store.conn.execute("SELECT result FROM evidence WHERE kind = 'review' AND sha = ?",
+                                             (old_head,)).fetchone()[0]
+        self.assertEqual(old_review, "stale")
+        self.assertEqual(self.gh.prs[task["pr_number"]].head_sha, new_head, "Factory republished no old head")
+        # The review is accepted for the current head and the task moves on to its CI.
+        out = self.step()
+        self.assertEqual(out["state"], "waiting_ci", out)
+        self.assertEqual(self.gates._review_result(self.state(), new_head), "pass")
+        self.assertEqual(self.pass_ci()["state"], "awaiting_human_merge")
+        self.assertEqual(self.state()["approved_head_sha"], new_head)
+
+    def test_resume_of_an_interrupted_review_starts_a_new_reviewer_on_the_same_head(self):
+        self.review_mode = "hang"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        self.assertIn("reviewer", self.step())
+        head = self.state()["pr_head_sha"]
+        self.assert_paused_after_exit()
+        self.review_mode = None
+        out = self.gates.resume(self.T1)
+        self.assertEqual((out["state"], out["head"]), ("reviewing", head))
+        self.assertEqual(self.gates.current_attempt(self.state())["status"], "active")
+        self.assertEqual(self.step()["state"], "waiting_ci")
+
+    def test_reviewing_task_without_a_live_attempt_is_reviewed_on_advance(self):
+        from prism_factory import credentials
+
+        task = self.to_awaiting_merge()
+        self.assert_paused_after_exit()
+        new_head = self.outside_push(task)
+        refusal = Conflict("claude_login_missing", "No Claude login.")
+        with mock.patch.object(credentials, "session_login", side_effect=refusal):
+            out = self.gates.resume(self.T1)
+        self.assertEqual((out["state"], out["held"]), ("reviewing", "claude_login_missing"))
+        self.assertEqual(self.gates.current_attempt(self.state())["status"], "abandoned", "nothing was reserved")
+        out = self.gates.advance(self.T1)  # the login is back: the next advance reviews the current head
+        self.assertEqual((out["state"], out["head"]), ("reviewing", new_head))
+        self.assertIn("reviewer", out)
+
+    def test_resume_that_moved_the_task_is_applied_even_if_a_follow_up_step_fails(self):
+        from prism_factory.github import GitHubTimeout
+
+        for failure in (GitHubTimeout("checks timed out"), Conflict("worktree_dirty", "dirty clone"),
+                        Conflict("session_failed_to_start", "no session")):
+            with self.subTest(code=failure.code):
+                self.kill_all()
+                self.tearDown()
+                self.setUp()
+                task = self.to_awaiting_merge()
+                self.assert_paused_after_exit()
+                new_head = self.outside_push(task)
+                target = "evaluate" if isinstance(failure, GitHubTimeout) else "review_current_head"
+                with mock.patch.object(self.gates, target, side_effect=failure):
+                    out = self.gates.resume(self.T1)
+                # The task left paused, so the resume happened; the failed step is held, not raised.
+                state = "awaiting_human_merge" if target == "evaluate" else "reviewing"
+                self.assertEqual((out["state"], out["resumed"], out["held"]), (state, True, failure.code))
+                self.assertEqual(self.state()["state"], state)
+                self.assertIsNone(self.state()["paused_from"])
+                self.assertTrue(any(e["type"] == "task.resume_follow_up_held" for e in self.store.events()))
+                for _ in range(2):  # later advances finish the step: observe the new head, then review it
+                    out = self.gates.advance(self.T1)
+                    if "reviewer" in out:
+                        break
+                self.assertEqual((out["state"], out["head"]), ("reviewing", new_head))
+                self.assertIn("reviewer", out)
+
+    def test_refused_retry_records_no_authorization(self):
+        from prism_factory import credentials
+
+        task = self.to_pr()
+        self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], base="release")
+        self.gates.advance(self.T1)
+        self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], base="main")
+        self.assertEqual(self.state()["state"], "blocked")
+        self.outside_push(self.state())
+        refusal = Conflict("claude_login_missing", "No Claude login.")
+        for _ in range(2):
+            with mock.patch.object(credentials, "session_login", side_effect=refusal):
+                with self.assertRaises(Conflict):
+                    self.gates.authorize_retry(self.T1, owner="checkout-team")
+        authorized = [e for e in self.store.events() if e["type"] == "task.retry_authorized"]
+        self.assertEqual(authorized, [], "a refused retry writes nothing")
+        self.assertEqual(self.state()["pr_head_sha"], task["pr_head_sha"], "nor marks the review stale")
+        out = self.gates.authorize_retry(self.T1, owner="checkout-team")
+        self.assertEqual(out["reason"], "owner_retry")
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "task.retry_authorized"]), 1)
 
     def test_resume_after_human_merge_during_pause_uses_observed_sha(self):
         task = self.to_awaiting_merge()

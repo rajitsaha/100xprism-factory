@@ -278,6 +278,17 @@ class ProvisioningTests(IsolatedTestCase):
         self.assertEqual((report["previous_schema_version"], report["schema_version"]), (1, latest))
         self.assertEqual(report["applied_migrations"], list(range(2, latest + 1)))
 
+    def test_postgres_migrations_create_every_required_table_after_released_v1(self):
+        # A deployed PostgreSQL database stays at its version; new tables must arrive in new
+        # migrations, never by editing 0001 (which an existing database never re-runs).
+        import re
+
+        pg = store_mod.bundled_migrations("postgres")
+        created = {name: m.version for m in pg
+                   for name in re.findall(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+)", m.sql)}
+        self.assertEqual([t for t in store_mod.REQUIRED_TABLES if t != "schema_migrations" and t not in created], [])
+        self.assertGreater(created["owner_requests"], 1)
+
     def test_newer_schema_is_incompatible(self):
         db = self.tmp / "new.sqlite3"
         provision_sqlite(db)

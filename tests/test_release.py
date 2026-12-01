@@ -136,6 +136,7 @@ class StageTests(ReleaseTestCase):
         self.assertEqual(self.provider.running["staging"], rel["artifact_digest"])
         ev = self.evidence(rel)
         self.assertEqual((ev["observed"]["samples"], ev["observed"]["failures"]), (5, 0))
+        self.assertEqual((ev["kind"], ev["revision"]), ("release", 1), "cleanup checks the revision it staged")
         self.assertIn("release.verified", [e["type"] for e in self.store.events()])
 
     def test_drill_measures_breach_alerts_and_restores_baseline(self):
