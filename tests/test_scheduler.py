@@ -350,6 +350,52 @@ class RevisionHoldTests(SchedulerTestCase):
         revs = {r[0] for r in self.store.conn.execute("SELECT DISTINCT revision FROM evidence WHERE kind = 'local_check'")}
         self.assertEqual(revs, {1}, "historical evidence is kept, never rewritten")
 
+    def test_a_no_commit_retry_after_a_revision_needs_a_new_independent_review(self):
+        """An old-revision review on an unchanged PR head never counts under the new contract."""
+        task = self.to_awaiting_merge(self.A)
+        head = task["pr_head_sha"]
+        self.revise("Show card availability and why it is unavailable, announced to screen readers")
+        self.assert_held(self.A)
+        self.assertIsNone(self.state(self.A)["approved_head_sha"])
+        self.mode = "success-nocommit"  # the fix worker adds no commit: the PR head stays the same
+        self.gates.authorize_retry(self.A, owner="checkout-team")
+        self.wait_handoffs(self.A)
+        out = self.gates.advance(self.A)
+        self.assertEqual(self.state(self.A)["pr_head_sha"], head)
+        self.assertEqual(out["state"], "reviewing", out)
+        self.assertIn("reviewer", out, "a reviewer is launched against the new contract")
+        self.wait_handoffs(self.A)
+        out = self.gates.advance(self.A)
+        self.assertEqual(out["state"], "awaiting_human_merge", out)
+        revisions = [r["revision"] for r in self.store.conn.execute(
+            "SELECT e.revision FROM evidence e JOIN tasks t ON t.id = e.task_pk WHERE t.task_id = ?"
+            " AND e.kind = 'review' AND e.sha = ? ORDER BY e.id", (self.A, head))]
+        self.assertEqual(revisions, [1, 2], "the revision-1 review is kept but a revision-2 review was required")
+        reviewers = self.store.conn.execute(
+            "SELECT COUNT(*) FROM invocations i JOIN attempts a ON a.id = i.attempt_id JOIN tasks t"
+            " ON t.id = a.task_pk WHERE t.task_id = ? AND i.role = 'reviewer'", (self.A,)).fetchone()[0]
+        self.assertEqual(reviewers, 2)
+
+    def test_a_revision_mid_release_stops_a_resumed_release_before_deploy(self):
+        from prism_factory.release import ReleaseController
+
+        for task_id in (self.A, self.B, self.C):
+            self.store.conn.execute("UPDATE tasks SET state = 'verified', merge_sha = ? WHERE task_id = ?",
+                                    ("a" * 40, task_id))
+        releases = ReleaseController(self.store, object(), repo=REPO, lock=self.lock)
+        epic = self.store.conn.execute("SELECT id FROM epics WHERE epic_id = 'EPIC-2'").fetchone()
+        with self.store.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO releases (epic_pk, target, sha, baseline_digest, status, policy, evidence, started_at)"
+                " VALUES (?, 'staging', ?, 'sha256:base', 'in_progress', '{}', ?, '2026-01-01T00:00:00Z')",
+                (epic["id"], "a" * 40, json.dumps({"pinned": "a" * 40, "kind": "release", "built": True})))
+        release_id = int(cur.lastrowid)
+        self.revise("Show card availability and why it is unavailable, announced to screen readers")
+        with self.assertRaises(Conflict) as caught:
+            releases.run(release_id, mock.Mock())
+        self.assertEqual(caught.exception.code, "tasks_not_verified")
+        self.assertLessEqual({self.A, self.B}, set(caught.exception.details["tasks"]))
+
     def test_unchanged_contract_keeps_verified_tasks_and_dependents_ready(self):
         self.to_awaiting_merge(self.A)
         self.merge_and_regress(self.A)

@@ -318,12 +318,7 @@ class ReleaseController:
     def pin(self, epic_id: str, sha: str | None = None) -> str:
         """Pick the single merged SHA that contains every required task's merge."""
         epic = self._epic(epic_id)
-        rows = self.store.conn.execute("SELECT task_id, state, merge_sha FROM tasks WHERE epic_pk = ?"
-                                       " AND removed_rev IS NULL AND state != 'cancelled'", (epic["id"],)).fetchall()
-        unverified = [r["task_id"] for r in rows if r["state"] != "verified"]
-        if unverified:
-            raise Conflict("tasks_not_verified", f"{epic_id} has unverified tasks: {', '.join(unverified)}.",
-                           tasks=unverified)
+        rows = self._require_verified(epic["id"], epic_id)
         merges = [r["merge_sha"] for r in rows if r["merge_sha"]]
         candidate = sha or (merges[-1] if merges else None)
         if candidate is None:
@@ -339,6 +334,16 @@ class ReleaseController:
             if contains is not None and not contains(candidate, merge):
                 raise Conflict("pin_missing_merge", f"{candidate[:12]} does not contain task merge {merge[:12]}.")
         return candidate
+
+    def _require_verified(self, epic_pk: int, epic_id: str) -> list:
+        """Every live task must be verified; a plan revision that unverifies one holds staging."""
+        rows = self.store.conn.execute("SELECT task_id, state, merge_sha FROM tasks WHERE epic_pk = ?"
+                                       " AND removed_rev IS NULL AND state != 'cancelled'", (epic_pk,)).fetchall()
+        unverified = [r["task_id"] for r in rows if r["state"] != "verified"]
+        if unverified:
+            raise Conflict("tasks_not_verified", f"{epic_id} has unverified tasks: {', '.join(unverified)}.",
+                           tasks=unverified)
+        return rows
 
     # -- release -------------------------------------------------------------
 
@@ -385,6 +390,14 @@ class ReleaseController:
         if rel["status"] != "in_progress":
             return rel
         ev = json.loads(rel["evidence"])
+        if ev.get("kind") != "baseline" and "deployed" not in ev:
+            # A resumed release re-checks verification before it deploys: a plan revision
+            # approved after pin() that unverifies a task holds the release here (it stays
+            # in_progress and resumes once the task is verified again). Once deployed, the
+            # release runs to its verdict so observation and rollback are never interrupted.
+            epic_id = self.store.conn.execute("SELECT epic_id FROM epics WHERE id = ?",
+                                              (rel["epic_pk"],)).fetchone()[0]
+            self._require_verified(rel["epic_pk"], epic_id)
         if "built" not in ev:
             digest = self.provider.build(rel["sha"])
             rel = self._save(release_id, built=True, artifact_digest=digest)

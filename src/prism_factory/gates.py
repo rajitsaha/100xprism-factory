@@ -126,10 +126,25 @@ class Gates:
             "SELECT 1 FROM evidence WHERE task_pk = ? AND kind = ? AND sha = ? AND result = ?",
             (task["id"], kind, sha, result)).fetchone() is not None
 
+    def _floor(self, task) -> int:
+        if "epic_id" not in task.keys():  # a bare tasks row: load the epic's approved revision
+            task = self.task(task["task_id"])
+        return contract_floor(self.store, self.repo, task["epic_id"], task["task_id"], int(task["approved_revision"]))
+
+    def _review_row(self, task, head: str):
+        """The latest live independent review of ``head`` under the task's current contract.
+
+        A review recorded under a revision older than the contract floor judged the
+        work against different requirements, so it never counts, even when the PR
+        head is unchanged (e.g. a fix attempt that added no commit after a plan revision).
+        """
+        return self.store.conn.execute(
+            "SELECT result, detail FROM evidence WHERE task_pk = ? AND kind = 'review' AND sha = ?"
+            " AND result != 'stale' AND revision >= ? ORDER BY id DESC LIMIT 1",
+            (task["id"], head, self._floor(task))).fetchone()
+
     def _review_result(self, task, head: str) -> str | None:
-        row = self.store.conn.execute(
-            "SELECT result FROM evidence WHERE task_pk = ? AND kind = 'review' AND sha = ? AND result != 'stale'"
-            " ORDER BY id DESC LIMIT 1", (task["id"], head)).fetchone()
+        row = self._review_row(task, head)
         return row["result"] if row else None
 
     def _stale(self, conn, task, *, kind: str, sha: str | None) -> None:
@@ -143,7 +158,7 @@ class Gates:
         """Which of the task's approved acceptance checks have current passing evidence."""
         doc = self.doc(task)
         catalog = task_acceptance_checks(doc, task["task_id"])
-        floor = contract_floor(self.store, self.repo, task["epic_id"], task["task_id"], int(task["approved_revision"]))
+        floor = self._floor(task)
         shas = [s for s in (task["approved_head_sha"], task["merge_sha"]) if s]
         passed, missing = [], []
         for check in catalog:
@@ -460,9 +475,7 @@ class Gates:
         return "\n".join(lines)
 
     def _review_notes(self, task, head: str) -> str:
-        row = self.store.conn.execute(
-            "SELECT detail FROM evidence WHERE task_pk = ? AND kind = 'review' AND sha = ? ORDER BY id DESC LIMIT 1",
-            (task["id"], head)).fetchone()
+        row = self._review_row(task, head)
         findings = json.loads(row["detail"]).get("findings", []) if row else []
         lines = ["The independent reviewer requested changes on your last head. Address every finding:"]
         for f in findings:
@@ -478,7 +491,7 @@ class Gates:
                 problems.append(f"merged into {pr.base}, not {doc['target_branch']}")
             if not task["approved_head_sha"] or pr.head_sha != task["approved_head_sha"]:
                 problems.append("the merged head was not the reviewed head with passing candidate CI")
-            elif not self._has_evidence(task, kind="review", sha=pr.head_sha) or \
+            elif self._review_result(task, pr.head_sha) != "pass" or \
                     not (task["candidate_sha"] and self._has_evidence(task, kind="ci", sha=task["candidate_sha"])):
                 problems.append("review or candidate CI evidence is missing")
             if not pr.merge_commit or not self.gh.commit_in_branch(pr.merge_commit, doc["target_branch"]):
