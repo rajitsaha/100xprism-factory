@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 
 from . import worktrees
-from .errors import Conflict, NotFound
+from .errors import Conflict, FactoryError, NotFound
 from .github import marker
 from .plan import load_revision
 from .store import Store, begin_action, finish_action, utcnow
@@ -615,6 +615,13 @@ class Gates:
         return {"task_id": task_id, "state": "paused", "paused_from": task["state"]}
 
     def resume(self, task_id: str) -> dict:
+        """Take a paused task back to where it was.
+
+        Once the task has left ``paused`` the resume has happened. A follow-up step that then
+        fails (a GitHub timeout, a refused login, a dirty clone, a reviewer that did not start)
+        does not undo it: the result reports the failure as ``held`` and the controller's next
+        advance retries that step, so a retried resume is never refused as ``not_paused``.
+        """
         self.lock.require()
         task = self.task(task_id)
         if task["state"] != "paused":
@@ -631,7 +638,7 @@ class Gates:
         if pr.state == "MERGED":
             self.transition(task, "awaiting_human_merge" if task["approved_head_sha"] else "reviewing",
                             "resumed_after_merge", paused_from=None)
-            return self._after_merge(self.task(task_id), pr, doc)
+            return self._resumed_then(task_id, lambda: self._after_merge(self.task(task_id), pr, doc))
         if pr.state == "CLOSED":
             return self.block(task, "pr_closed", decision="human_declined", action="Reopen the PR or cancel the task.")
         if origin == "blocked":
@@ -643,19 +650,32 @@ class Gates:
             return {"task_id": task_id, "state": "queued", "head": pr.head_sha}
         target = origin if origin in ACTIVE_GATES and origin != "merged_waiting_regression" else "reviewing"
         self.transition(task, target, "resumed", paused_from=None)
-        out = self.evaluate(task_id)
-        if out.get("next_action") == "launch_reviewer":
-            # The pause ended the attempt that owned the review: review the current head anew.
-            from .runner import ENVIRONMENT_REFUSALS
 
+        def follow_up() -> dict:
+            out = self.evaluate(task_id)
+            if out.get("next_action") != "launch_reviewer":
+                return out
+            # The pause ended the attempt that owned the review: review the current head anew.
             try:
                 return self.review_current_head(task_id)
-            except Conflict as exc:
-                if exc.code not in ENVIRONMENT_REFUSALS:
-                    raise
-                # The resume stands; the controller's next advance launches the reviewer.
-                return {**out, "held": exc.code}
-        return out
+            except FactoryError as exc:
+                return {**out, **self._held(task_id, exc)}
+
+        return self._resumed_then(task_id, follow_up)
+
+    def _held(self, task_id: str, exc: FactoryError) -> dict:
+        with self.store.transaction() as conn:
+            Store.append_event(conn, "task.resume_follow_up_held", repo_id=self.repo_id, entity_type="task",
+                               entity_id=task_id, payload={"code": exc.code, "message": exc.message})
+        return {"task_id": task_id, "state": self.task(task_id)["state"], "resumed": True, "held": exc.code,
+                "held_message": exc.message}
+
+    def _resumed_then(self, task_id: str, step) -> dict:
+        """Run a follow-up step after a committed resume; its failure is held, not raised."""
+        try:
+            return step()
+        except FactoryError as exc:
+            return self._held(task_id, exc)
 
     def cancel(self, task_id: str, *, reason: str, successor: str | None = None, owner: str | None = None) -> dict:
         self.lock.require()
@@ -685,6 +705,13 @@ class Gates:
             raise Conflict("task_cancelled", f"{task_id} is cancelled; continue in a successor task.")
         if task["state"] != "blocked":
             raise Conflict("not_blocked", f"{task_id} is {task['state']}; only blocked tasks need authorization.")
+        pr = None
+        if not task["merge_sha"]:
+            # Check what can refuse or time out before recording anything, so a deferred retry that is
+            # tried again on a later tick does not write a second authorization or stale the review.
+            self.runner.preflight()
+            if task["pr_number"]:
+                pr = self.gh.get_pr(task["pr_number"])
         with self.store.transaction() as conn:
             Store.append_event(conn, "task.retry_authorized", repo_id=self.repo_id, entity_type="task",
                                entity_id=task_id, payload={"owner": owner, "reason": task["blocked_reason"]})
@@ -692,8 +719,7 @@ class Gates:
             # Post-merge: retry regression on the observed merged SHA.
             self.transition(task, "merged_waiting_regression", "regression_retry", blocked_reason=None)
             return self.check_regression(self.task(task_id))
-        if task["pr_number"]:
-            pr = self.gh.get_pr(task["pr_number"])
+        if pr is not None:
             if pr.head_sha != task["pr_head_sha"]:
                 with self.store.transaction() as conn:
                     self._stale(conn, task, kind="review", sha=task["pr_head_sha"])

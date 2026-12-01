@@ -363,8 +363,44 @@ class OwnerActionsDuringRunTests(SchedulerTestCase):
         self.assertEqual(self.gates.task(self.A)["state"], "blocked")
         self.sched.tick()
         self.assertEqual(self.request(retry)["status"], "applied", self.request(retry)["result"])
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "task.retry_authorized"]), 1,
+                         "the deferred try recorded no authorization")
         for task_id in (self.A, self.B):
             self.gates.cancel(task_id, reason="test cleanup")
+
+    def test_a_deferred_request_holds_later_requests_for_the_same_task(self):
+        from support import git
+
+        from prism_factory.github import GitHubTimeout
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        self.sched.tick()
+        pause = self.submit("pause", self.A)
+        self.sched.tick()
+        self.assertEqual((self.request(pause)["status"], self.gates.task(self.A)["state"]), ("applied", "paused"))
+
+        # The owner resumes, then pauses again. The resume times out, so the pause must wait behind it.
+        resume = self.submit("resume", self.A)
+        pause_again = self.submit("pause", self.A)
+        cancel_b = self.submit("cancel", self.B, "--reason", "not needed")
+        with mock.patch.object(self.gates, "resume", side_effect=GitHubTimeout("GitHub timed out")):
+            out = self.sched.tick()
+        self.assertEqual([(r["request_id"], r["status"]) for r in out["owner_requests"]],
+                         [(resume, "deferred"), (pause_again, "deferred"), (cancel_b, "applied")],
+                         "other tasks' requests are not held")
+        self.assertEqual(out["owner_requests"][1]["result"]["code"], "behind_deferred_request")
+        self.assertEqual((self.request(resume)["status"], self.request(pause_again)["status"]), ("pending", "pending"))
+        self.assertEqual(self.gates.task(self.A)["state"], "paused")
+
+        # Next tick: both apply in submission order, so the owner's last action (pause) wins.
+        out = self.sched.tick()
+        self.assertEqual([(r["request_id"], r["status"]) for r in out["owner_requests"]],
+                         [(resume, "applied"), (pause_again, "applied")])
+        self.assertIsNotNone(self.gates.task(self.A)["pause_requested_at"])
+        self.assertEqual(self.gates.task(self.A)["state"], "paused")
+        applied = [e["payload"]["request_id"] for e in self.store.events() if e["type"] == "owner.request_applied"]
+        self.assertEqual(applied, [pause, cancel_b, resume, pause_again])
+        self.gates.cancel(self.A, reason="test cleanup")
 
     def test_tick_line_reports_owner_requests(self):
         from prism_factory.cli import tick_line

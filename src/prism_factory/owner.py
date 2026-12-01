@@ -3,7 +3,8 @@
 A ``run`` holds the repo-keyed controller lock for its whole life, so an owner
 command cannot take the lock and act itself. Instead it records a request in
 the store. The running controller applies pending requests in submission order,
-under its lock, at the start of each tick. Each request is applied at most once,
+under its lock, at the start of each tick. A request that hits a transient failure
+stays pending, and every later request for the same task waits behind it. Each request is applied at most once,
 and its outcome (the gate result or the refusal) is saved on the row.
 """
 
@@ -70,8 +71,16 @@ def apply_pending(store: Store, gates, lock) -> list[dict]:
 
     lock.require()
     applied = []
+    held_tasks: set[str] = set()  # tasks with a deferred request; later requests for them wait behind it
     for row in store.conn.execute("SELECT * FROM owner_requests WHERE repo_id = ? AND status = 'pending' ORDER BY id",
                                   (gates.repo_id,)).fetchall():
+        if row["task_id"] in held_tasks:
+            # Keep submission order per task: never apply a later request ahead of a deferred one.
+            applied.append({"request_id": int(row["id"]), "task_id": row["task_id"], "action": row["action"],
+                            "status": "deferred",
+                            "result": {"code": "behind_deferred_request",
+                                       "message": f"An earlier request for {row['task_id']} is still pending."}})
+            continue
         try:
             result, status = _apply_one(gates, row), "applied"
         except FactoryError as exc:
@@ -80,6 +89,7 @@ def apply_pending(store: Store, gates, lock) -> list[dict]:
                 # Transient: the request stays pending and the next tick tries again.
                 applied.append({"request_id": int(row["id"]), "task_id": row["task_id"], "action": row["action"],
                                 "status": "deferred", "result": result})
+                held_tasks.add(row["task_id"])
                 continue
             status = "refused"
         with store.transaction() as conn:

@@ -510,6 +510,55 @@ class OwnerControlTests(GatesTestCase):
         self.assertEqual((out["state"], out["head"]), ("reviewing", new_head))
         self.assertIn("reviewer", out)
 
+    def test_resume_that_moved_the_task_is_applied_even_if_a_follow_up_step_fails(self):
+        from prism_factory.github import GitHubTimeout
+
+        for failure in (GitHubTimeout("checks timed out"), Conflict("worktree_dirty", "dirty clone"),
+                        Conflict("session_failed_to_start", "no session")):
+            with self.subTest(code=failure.code):
+                self.kill_all()
+                self.tearDown()
+                self.setUp()
+                task = self.to_awaiting_merge()
+                self.assert_paused_after_exit()
+                new_head = self.outside_push(task)
+                target = "evaluate" if isinstance(failure, GitHubTimeout) else "review_current_head"
+                with mock.patch.object(self.gates, target, side_effect=failure):
+                    out = self.gates.resume(self.T1)
+                # The task left paused, so the resume happened; the failed step is held, not raised.
+                state = "awaiting_human_merge" if target == "evaluate" else "reviewing"
+                self.assertEqual((out["state"], out["resumed"], out["held"]), (state, True, failure.code))
+                self.assertEqual(self.state()["state"], state)
+                self.assertIsNone(self.state()["paused_from"])
+                self.assertTrue(any(e["type"] == "task.resume_follow_up_held" for e in self.store.events()))
+                for _ in range(2):  # later advances finish the step: observe the new head, then review it
+                    out = self.gates.advance(self.T1)
+                    if "reviewer" in out:
+                        break
+                self.assertEqual((out["state"], out["head"]), ("reviewing", new_head))
+                self.assertIn("reviewer", out)
+
+    def test_refused_retry_records_no_authorization(self):
+        from prism_factory import credentials
+
+        task = self.to_pr()
+        self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], base="release")
+        self.gates.advance(self.T1)
+        self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], base="main")
+        self.assertEqual(self.state()["state"], "blocked")
+        self.outside_push(self.state())
+        refusal = Conflict("claude_login_missing", "No Claude login.")
+        for _ in range(2):
+            with mock.patch.object(credentials, "session_login", side_effect=refusal):
+                with self.assertRaises(Conflict):
+                    self.gates.authorize_retry(self.T1, owner="checkout-team")
+        authorized = [e for e in self.store.events() if e["type"] == "task.retry_authorized"]
+        self.assertEqual(authorized, [], "a refused retry writes nothing")
+        self.assertEqual(self.state()["pr_head_sha"], task["pr_head_sha"], "nor marks the review stale")
+        out = self.gates.authorize_retry(self.T1, owner="checkout-team")
+        self.assertEqual(out["reason"], "owner_retry")
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "task.retry_authorized"]), 1)
+
     def test_resume_after_human_merge_during_pause_uses_observed_sha(self):
         task = self.to_awaiting_merge()
         self.assert_paused_after_exit()
