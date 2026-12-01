@@ -438,6 +438,7 @@ class ReleaseController:
                 " VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?)",
                 (epic["id"], policy.target, pinned, prior, json.dumps({**policy.as_dict(), "digest": policy.digest()}),
                  json.dumps({"pinned": pinned, "baseline": prior, "kind": "baseline" if baseline else "release",
+                             "revision": epic["approved_revision"],
                              **({"contains": contains} if contains else {})}),
                  self.clock()))
             release_id = int(cur.lastrowid)
