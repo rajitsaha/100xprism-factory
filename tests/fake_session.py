@@ -89,7 +89,8 @@ if role == "worker":
 else:
     doc.update(result="changes_requested" if "reject" in mode else "approve",
                sha=os.environ.get("FAKE_REVIEW_SHA") or git("rev-parse", "HEAD"),
-               findings=[], next_action="ci")
+               findings=[], next_action="ci", merge_risk="high" if "riskyreview" in mode else "low",
+               merge_reason="fake review")
 
 if "sibling" in mode:  # try to publish straight into another session's inbox
     sibling = probes[0]

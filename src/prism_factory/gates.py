@@ -1,10 +1,11 @@
-"""EXEC-01 gates: review, CI repair, human merge, regression, pause, cancel.
+"""EXEC-01 gates: review, CI repair, merge, regression, pause, cancel.
 
-The controller never merges. It publishes only a locally checked head, keeps
+The controller merges only when the EXEC-03 merge decision allows it (see
+``merge.py``); otherwise a human merges. It publishes only a locally checked head, keeps
 independent-review evidence (bound to the exact PR head) separate from CI
 evidence (bound to the exact merge candidate), schedules at most one fix per
 new failed check within the plan's fix budget, and marks a task ``verified``
-only after observing the human merge of the approved head into the intended
+only after observing the merge of the approved head into the intended
 target and passing regression on the resulting merged SHA. Only ``verified``
 tasks unlock dependents.
 
@@ -25,8 +26,9 @@ import json
 from pathlib import Path
 
 from . import worktrees
-from .errors import Conflict, NotFound
+from .errors import Conflict, FactoryError, NotFound
 from .github import marker
+from .merge import MODES, ChangedFile, Observation, clean_text, decide
 from .plan import contract_floor, load_revision, task_acceptance_checks
 from .store import Store, begin_action, finish_action, utcnow
 
@@ -34,6 +36,14 @@ ACTIVE_GATES = ("reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiti
 PAUSABLE = ("queued", "running", "reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression",
             "blocked")
 TERMINAL = ("verified", "cancelled")
+DEFAULT_CONFLICT_BUDGET = 5  # automatic merge-conflict resolutions per task
+# Merge failures worth another try on the next tick rather than a hand-off to the owner.
+_RETRYABLE_MERGE = ("timed out", "timeout", "base branch was modified", "tls handshake", "connection reset",
+                    "502", "503", "504")
+
+
+def _retryable_merge_error(exc: FactoryError) -> bool:
+    return exc.code == "github_timeout" or any(t in str(exc.message).lower() for t in _RETRYABLE_MERGE)
 PASSING = ("success", "neutral")
 
 
@@ -246,8 +256,9 @@ class Gates:
                 body = (f"{closes}Factory task **{task_id}** · {spec['title']}\n\n"
                         f"Epic {task['epic_id']} · plan revision {task['approved_revision']} · "
                         f"requirements {', '.join(spec['requirement_ids'])}\n\n"
-                        "Factory never merges. A human merges after independent review and CI pass on this exact "
-                        "head and merge candidate.\n\n" + marker(op_key))
+                        "Factory merges only after independent review, the local check, and CI pass on this exact "
+                        "head and merge candidate, and only when its merge decision allows it. Otherwise a human "
+                        "merges.\n\n" + marker(op_key))
                 pr = self.gh.create_pr(base=doc["target_branch"], head=branch,
                                        title=f"{task_id}: {spec['title']}"[:250], body=body)
             with self.store.transaction() as conn:
@@ -267,9 +278,22 @@ class Gates:
     # ------------------------------------------------------------ fixes
 
     def schedule_fix(self, task, *, reason: str, notes: str, authorized_by: str | None = None) -> dict:
-        """End the current attempt and launch a fix attempt on the same worktree."""
+        """End the current attempt and launch a fix attempt on the same worktree.
+
+        A merge conflict comes from other merges into the target, not from the task's own work, so it
+        draws on ``conflict_budget`` (resolutions per task) instead of ``fix_budget``.
+        """
         policy = self.policy(task)
-        if authorized_by is None and task["fix_attempts"] >= policy["fix_budget"]:
+        conflict = reason == "merge_conflict"
+        if authorized_by is None and conflict:
+            used = self.store.conn.execute(
+                "SELECT COUNT(*) FROM ci_failures WHERE task_pk = ? AND check_name = 'merge_conflict'",
+                (task["id"],)).fetchone()[0]
+            if used > int(policy.get("conflict_budget", DEFAULT_CONFLICT_BUDGET)):
+                return self.block(task, "conflict_budget_exhausted", decision=reason,
+                                  action=f"Owner authorizes a retry (`task retry {task['task_id']}`) or cancels "
+                                         "the task.")
+        elif authorized_by is None and task["fix_attempts"] >= policy["fix_budget"]:
             return self.block(task, "fix_budget_exhausted", decision=reason,
                               action=f"Owner authorizes a retry (`task retry {task['task_id']}`) or cancels the task.")
         # Before anything changes: a refused login must not spend the budget or drop these notes.
@@ -281,7 +305,7 @@ class Gates:
             self._sync_worktree(task, task["pr_head_sha"])
         with self.store.transaction() as conn:
             conn.execute("UPDATE tasks SET fix_attempts = fix_attempts + ? WHERE id = ?",
-                         (0 if authorized_by else 1, task["id"]))
+                         (0 if authorized_by or conflict else 1, task["id"]))
             Store.append_event(conn, "task.fix_scheduled", repo_id=self.repo_id, entity_type="task",
                                entity_id=task["task_id"], payload={"reason": reason, "authorized_by": authorized_by})
         task = self.task(task["task_id"])
@@ -343,7 +367,8 @@ class Gates:
         if pr.mergeable == "CONFLICTING":
             # GitHub builds no merge candidate (and runs no CI) for a conflicted PR.
             return self._conflict(task, pr, doc)
-        candidate, runs = self.gh.candidate_checks(pr.number)
+        # Only a candidate built from the head observed above is evidence for it.
+        candidate, runs = self.gh.candidate_checks(pr.number, head_sha=pr.head_sha)
         if candidate != task["candidate_sha"]:
             with self.store.transaction() as conn:
                 self._stale(conn, task, kind="ci", sha=task["candidate_sha"])
@@ -363,7 +388,8 @@ class Gates:
         if review == "fail":
             return self.schedule_fix(task, reason="review_changes_requested",
                                      notes=self._review_notes(task, pr.head_sha))
-        ci = self._ci(task, candidate, runs, doc["policy"]["required_checks"], app=doc["policy"].get("check_app"))
+        ci = self._ci(task, candidate, runs, doc["policy"]["required_checks"], app=doc["policy"].get("check_app"),
+                      head=pr.head_sha)
         if ci["status"] == "fail":
             new = ci["new_failures"]
             if not new:
@@ -379,19 +405,182 @@ class Gates:
             return {"task_id": task_id, "state": "waiting_ci", "candidate": candidate}
         if task["state"] != "awaiting_human_merge" or task["approved_head_sha"] != pr.head_sha:
             with self.store.transaction() as conn:
+                # The approval binds the head and the candidate (``candidate_sha``) its CI passed on.
                 conn.execute("UPDATE tasks SET approved_head_sha = ? WHERE id = ?", (pr.head_sha, task["id"]))
                 self._transition(conn, task, "awaiting_human_merge", "review_and_ci_passed",
-                                 approved_head_sha=pr.head_sha)
+                                 approved_head_sha=pr.head_sha, candidate_sha=candidate)
         return {"task_id": task_id, "state": "awaiting_human_merge", "head": pr.head_sha, "candidate": candidate}
 
-    def _ci(self, task, candidate: str | None, runs, required: list[str], *, app: str | None = None) -> dict:
+    # ------------------------------------------------------------ EXEC-03 merge decision
+
+    def _merge_key(self, task_id: str, head: str) -> str:
+        return f"{self.repo}#{task_id}:merge:{head}"
+
+    def merge_mode(self, task) -> str:
+        mode = task["merge_mode"] if "merge_mode" in task.keys() else None
+        return mode or self.policy(task).get("merge", "human")
+
+    def set_merge_mode(self, task_id: str, mode: str | None, *, owner: str) -> dict:
+        """The owner's per-task merge mode; ``None`` follows the plan policy again."""
+        self.lock.require()
+        if mode is not None and mode not in MODES:
+            raise Conflict("invalid_merge_mode", f"Merge mode must be one of {', '.join(MODES)} or policy.")
+        task = self.task(task_id)
+        if task["state"] in TERMINAL:
+            raise Conflict("task_finished", f"{task_id} is {task['state']}; its merge mode no longer applies.")
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE tasks SET merge_mode = ? WHERE id = ?", (mode, task["id"]))
+            # A new owner decision allows another try at a head GitHub refused to merge.
+            conn.execute("DELETE FROM external_actions WHERE kind = 'task_merge' AND target = ? AND status = 'failed'"
+                         " AND repo_id = ?", (task_id, self.repo_id))
+            Store.append_event(conn, "task.merge_mode", repo_id=self.repo_id, entity_type="task", entity_id=task_id,
+                               payload={"from": task["merge_mode"], "to": mode, "owner": owner})
+        task = self.task(task_id)
+        return {"task_id": task_id, "merge_mode": mode or "policy", "effective": self.merge_mode(task)}
+
+    def observe_merge(self, task, pr) -> Observation:
+        doc = self.doc(task)
+        head = pr.head_sha
+        review = self.store.conn.execute(
+            "SELECT detail FROM evidence WHERE task_pk = ? AND kind = 'review' AND sha = ? AND result = 'pass'"
+            " ORDER BY id DESC LIMIT 1", (task["id"], head)).fetchone()
+        detail = json.loads(review["detail"]) if review and review["detail"] else {}
+        spec = next((t for t in doc["tasks"] if t["id"] == task["task_id"]), {})
+        kinds = {c["id"]: c.get("kind") for c in doc.get("checks", [])}
+        wanted = {c for r in doc.get("requirements", []) if r["id"] in spec.get("requirement_ids", [])
+                  for c in r.get("acceptance_check_ids", []) if kinds.get(c) == "human_review"}
+        attested = {r["check_id"] for r in self.store.conn.execute(
+            "SELECT check_id FROM evidence WHERE task_pk = ? AND kind = 'acceptance' AND result = 'pass' AND sha = ?"
+            " AND revision = ?", (task["id"], head, task["approved_revision"])).fetchall()}
+        ci = self.store.conn.execute(
+            "SELECT COUNT(DISTINCT check_id) AS n FROM evidence WHERE task_pk = ? AND kind = 'ci' AND sha = ?"
+            " AND result = 'pass'", (task["id"], task["candidate_sha"])).fetchone()["n"]
+        # Conflict resolutions come from other merges, so they are not churn in the task's own work.
+        attempts = self.store.conn.execute(
+            "SELECT COUNT(*) AS n FROM attempts WHERE task_pk = ? AND COALESCE(outcome, '') != 'merge_conflict'",
+            (task["id"],)).fetchone()["n"]
+        mode = self.merge_mode(task)
+        files = [ChangedFile(*f) for f in self.gh.pr_files(pr.number)] if mode != "human" else []
+        return Observation(
+            mode=mode, mergeable=pr.mergeable, human_changes_requested=pr.review_decision == "CHANGES_REQUESTED",
+            findings=detail.get("findings") or [], merge_risk=detail.get("merge_risk"),
+            merge_reason=detail.get("merge_reason"), human_review_checks=sorted(wanted - attested), files=files,
+            planned_paths=spec.get("paths") or [], sensitive_extra=doc["policy"].get("merge_sensitive_paths") or [],
+            fix_attempts=int(task["fix_attempts"] or 0), attempts=int(attempts), ci_checks=int(ci))
+
+    def merge_step(self, task_id: str, *, allow_merge: bool = True) -> dict | None:
+        """Decide who merges an approved head and, when Factory may, merge it.
+
+        Returns None when there is nothing to decide yet.
+        """
+        task = self.task(task_id)
+        if task["state"] != "awaiting_human_merge" or task["pause_requested_at"] or not task["pr_number"] \
+                or task["epic_status"] != "approved":
+            return None  # a pending plan revision (status draft) holds every merge decision
+        head = task["approved_head_sha"]
+        if self.merge_mode(task) == "human":
+            return {"task_id": task_id, "outcome": "human", "reasons": ["merge mode is human"], "quiet": True}
+        doc = self.doc(task)
+        pr = self.gh.get_pr(task["pr_number"])
+        if pr.state != "OPEN" or pr.head_sha != head or pr.base != doc["target_branch"] or pr.repo != self.repo:
+            return None  # evaluate() handles the merge, the close, a new head, or a changed base next tick
+        decision = decide(self.observe_merge(task, pr))
+        if decision.outcome == "wait":
+            return None
+        if decision.outcome == "merge" and not allow_merge:
+            return {"task_id": task_id, "outcome": "queued", "reasons": ["another PR merged this tick"]}
+        if decision.outcome == "merge" and not self.gh.candidate_is_current(
+                pr.number, task["candidate_sha"], doc["target_branch"]):
+            return None  # the target moved after CI ran; evaluate() picks up the new candidate and reruns CI
+        if decision.outcome == "merge":
+            key = self._merge_key(task_id, head)
+            action = begin_action(self.store, repo_id=self.repo_id, op_key=key, kind="task_merge", target=task_id,
+                                  detail={"head": head, "pr": pr.number})
+            if action["status"] == "failed":
+                refusal = json.loads(action["detail"] or "{}").get("refusal") or "unknown error"
+                decision.outcome = "human"
+                decision.reasons = [f"GitHub refused the merge: {refusal}"]
+            elif action["status"] != "done":
+                try:
+                    self.gh.merge_pr(pr.number, head_sha=head)
+                except FactoryError as exc:
+                    if _retryable_merge_error(exc):
+                        return None  # the action stays pending; the next tick re-reads the PR and tries again
+                    lines = str(exc.message).strip().splitlines()
+                    refusal = clean_text(lines[-1] if lines else "unknown error", limit=200)
+                    with self.store.transaction() as conn:
+                        finish_action(conn, key, status="failed")
+                        conn.execute("UPDATE external_actions SET detail = ? WHERE op_key = ?",
+                                     (json.dumps({"head": head, "pr": pr.number, "refusal": refusal}), key))
+                    decision.outcome = "human"
+                    decision.reasons = [f"GitHub refused the merge: {refusal}"]
+                else:
+                    with self.store.transaction() as conn:
+                        finish_action(conn, key, status="done", remote_id=str(pr.number), remote_url=pr.url)
+                        self._evidence(conn, task, kind="merge_decision", check_id="merge_decision", result="pass",
+                                       sha=head, sha_kind="head", source="factory", url=pr.url,
+                                       detail=decision.as_detail())
+                        Store.append_event(conn, "task.merged_by_factory", repo_id=self.repo_id, entity_type="task",
+                                           entity_id=task_id, payload={"pr": pr.number, "head": head,
+                                                                       "mode": decision.mode, "admin": True})
+            if decision.outcome == "merge":
+                return {"task_id": task_id, "outcome": "merged", "pr": pr.number, "head": head, "reasons": []}
+        fresh = self._record_human_decision(task, pr, decision)
+        return {"task_id": task_id, "outcome": "human", "pr": pr.number, "reasons": decision.reasons, "fresh": fresh}
+
+    def _record_human_decision(self, task, pr, decision) -> bool:
+        """Record a decision to leave the merge to a human; True when it is new for this head."""
+        detail = decision.as_detail()
+        last = self.store.conn.execute(
+            "SELECT detail FROM evidence WHERE task_pk = ? AND kind = 'merge_decision' AND sha = ?"
+            " ORDER BY id DESC LIMIT 1", (task["id"], pr.head_sha)).fetchone()
+        if last and json.loads(last["detail"]).get("reasons") == detail["reasons"]:
+            return False
+        with self.store.transaction() as conn:
+            self._evidence(conn, task, kind="merge_decision", check_id="merge_decision", result="fail",
+                           sha=pr.head_sha, sha_kind="head", source="factory", url=pr.url, detail=detail)
+        key = f"{self.repo}#{task['task_id']}:merge-note:{pr.head_sha}"
+        action = begin_action(self.store, repo_id=self.repo_id, op_key=key, kind="task_merge_note",
+                              target=task["task_id"])
+        if action["status"] == "done":
+            return True
+        tid = task["task_id"]
+        if decision.signals.get("hard_gates"):
+            hint = ("These hold in every merge mode. Resolve them (for a `human_review` check, record it with "
+                    f"`100xprism-factory task accept {tid} --check <id> --owner <you>`), or merge it yourself.")
+        else:
+            hint = (f"Merge it yourself, or run `100xprism-factory task merge-mode {tid} auto` to let Factory merge "
+                    "this head.")
+        body = (f"Factory left **{tid}** for a human to merge (merge mode `{decision.mode}`):\n\n"
+                + "\n".join(f"- {r}" for r in decision.reasons) + f"\n\n{hint}\n\n" + marker(key))
+        try:
+            self.gh.comment_pr(pr.number, body)
+        except Exception:  # the decision is already recorded; the note is best effort
+            return True
+        with self.store.transaction() as conn:
+            finish_action(conn, key, status="done")
+        return True
+
+    def _ci(self, task, candidate: str | None, runs, required: list[str], *, app: str | None = None,
+            head: str | None = None) -> dict:
+        """Status of the required checks for exactly ``candidate``.
+
+        A run reported on the candidate SHA is bound to it exactly. A run
+        reported on the PR head (``pull_request`` workflows) counts only if it
+        started after Factory first saw this candidate for an unchanged head
+        (``candidate_since``). With ``head`` given, runs on any other SHA are
+        ignored.
+        """
         since = _ts(task["candidate_since"]) if "candidate_since" in task.keys() else None
         by_name: dict[str, list] = {}
         for run in runs:
             if app and run.app != app:
                 continue  # only the pinned producer counts
+            on_candidate = bool(candidate) and run.head_sha == candidate
+            if head and not on_candidate and run.head_sha != head:
+                continue  # reported for some other commit
             started = _ts(run.started_at)
-            if since and (started is None or started < since):
+            if since and not on_candidate and (started is None or started < since):
                 continue  # ran against an earlier candidate
             by_name.setdefault(run.name, []).append(run)
         names = required or sorted(by_name)
@@ -463,8 +652,12 @@ class Gates:
         if not new:
             return {"task_id": task["task_id"], "state": task["state"], "note": "conflict already being fixed"}
         notes = (f"Your PR conflicts with `{target}`. Merge `{tip}` (the current `{target}` tip; it is already in "
-                 "your clone's object store) into your branch, resolve every conflict, run the tests, and commit "
-                 "the merge.")
+                 "your clone's object store) into your branch with `git merge`, not a rebase. Resolve every conflict "
+                 "so that both your change and the target's change keep working, and leave no conflict markers. "
+                 "Then run the project's FULL test suite, not only the tests near your change, because the merge "
+                 "combines code that was never tested together. Fix anything the merge broke, commit the merge, and "
+                 "report every check you ran in `checks`. Factory publishes the new head only if those checks pass, "
+                 "and it gets a fresh independent review and CI.")
         return self.schedule_fix(task, reason="merge_conflict", notes=notes)
 
     def _ci_notes(self, failures) -> str:
@@ -494,19 +687,41 @@ class Gates:
             elif self._review_result(task, pr.head_sha) != "pass" or \
                     not (task["candidate_sha"] and self._has_evidence(task, kind="ci", sha=task["candidate_sha"])):
                 problems.append("review or candidate CI evidence is missing")
+            elif not self._merged_matches_candidate(pr.merge_commit, task["candidate_sha"]):
+                problems.append(f"the merged result does not match the approved candidate {task['candidate_sha'][:12]}"
+                                " (the target moved after CI passed)")
             if not pr.merge_commit or not self.gh.commit_in_branch(pr.merge_commit, doc["target_branch"]):
                 problems.append("the merge commit is not on the target branch")
             if problems:
                 return self.block(task, "unverified_merge", decision="; ".join(problems),
                                   action="Investigate the merge; dependents and release stay held.")
+            # Factory merged it if it set out to merge this head and GitHub names Factory's identity as the
+            # merger, even when a timeout or crash left the action unfinished.
+            tried = self.store.conn.execute("SELECT 1 FROM external_actions WHERE op_key = ?",
+                                            (self._merge_key(task_id, pr.head_sha),)).fetchone() is not None
+            merged_by_factory = tried and pr.merged_by == self.gh.viewer()
             with self.store.transaction() as conn:
-                self._evidence(conn, task, kind="merge", check_id="human_merge", result="pass", sha=pr.merge_commit,
+                self._evidence(conn, task, kind="merge", check_id="factory_merge" if merged_by_factory else "human_merge",
+                               result="pass", sha=pr.merge_commit,
                                sha_kind="merged", source="github", url=pr.url,
                                detail={"merged_by": pr.merged_by, "head": pr.head_sha})
-                self._transition(conn, task, "merged_waiting_regression", "human_merge_observed",
+                self._transition(conn, task, "merged_waiting_regression",
+                                 "factory_merge_observed" if merged_by_factory else "human_merge_observed",
                                  merge_sha=pr.merge_commit)
             task = self.task(task_id)
         return self.check_regression(task)
+
+    def _merged_matches_candidate(self, merged: str | None, candidate: str) -> bool:
+        """The merge produced exactly the tree CI passed on (merge, squash, or rebase alike).
+
+        If the target moved between the approval and the human merge (even
+        between two polling ticks), the merged tree differs from the approved
+        candidate's and the merge is not verified.
+        """
+        if not merged:
+            return False
+        got, want = self.gh.commit(merged), self.gh.commit(candidate)
+        return got is not None and want is not None and got.tree == want.tree
 
     def check_regression(self, task) -> dict:
         merge_sha = task["merge_sha"]
@@ -576,6 +791,13 @@ class Gates:
                     self.runner.accept_handoff(inv["id"])
             task = self.task(task_id)
         attempt = self.current_attempt(task)
+        if task["state"] == "reviewing" and task["pr_number"] and (attempt is None or attempt["status"] != "active"):
+            # No live attempt owns this review (e.g. after a pause). Observe the PR first, then
+            # review whatever head it has now under a new attempt.
+            out = self.evaluate(task_id)
+            if out.get("next_action") != "launch_reviewer":
+                return out
+            return self.review_current_head(task_id)
         if task["state"] == "reviewing" and attempt is not None and attempt["status"] == "active":
             head = attempt["head_sha"]
             task_base = self.store.conn.execute("SELECT base_sha FROM worktrees WHERE id = ?",
@@ -604,6 +826,30 @@ class Gates:
         if task["state"] in ACTIVE_GATES:
             return self.evaluate(task_id)
         return {"task_id": task_id, "state": task["state"]}
+
+    def review_current_head(self, task_id: str) -> dict:
+        """Start a new owned attempt that reviews the PR's current head.
+
+        Used when a task needs review but no active attempt owns it (a pause ended the old
+        one). The task clone is moved to the observed head first, and the reviewer is pinned
+        to exactly that SHA; an old head is never reviewed or republished.
+        """
+        self.lock.require()
+        task = self.task(task_id)
+        head = task["pr_head_sha"]
+        if task["state"] != "reviewing" or not head:
+            raise Conflict("not_reviewing", f"{task_id} is {task['state']}; nothing to review.")
+        self.runner.preflight()  # a refused login reserves nothing; a later tick retries
+        self._sync_worktree(task, head)
+        attempt = self.runner.start_attempt(task_id, reuse_worktree=True, base_sha=head, allow_states=("reviewing",))
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE attempts SET head_sha = ?, next_action = 'launch_reviewer' WHERE id = ?",
+                         (head, attempt["id"]))
+            Store.append_event(conn, "task.review_resumed", repo_id=self.repo_id, entity_type="task",
+                               entity_id=task_id, payload={"attempt": attempt["number"], "head": head})
+        inv = self.runner.launch(attempt["id"], "reviewer", review_sha=head)
+        return {"task_id": task_id, "state": "reviewing", "reviewer": inv["id"], "attempt": attempt["number"],
+                "head": head}
 
     # ------------------------------------------------------------ owner actions
 
@@ -637,6 +883,13 @@ class Gates:
         return {"task_id": task_id, "state": "paused", "paused_from": task["state"]}
 
     def resume(self, task_id: str) -> dict:
+        """Take a paused task back to where it was.
+
+        Once the task has left ``paused`` the resume has happened. A follow-up step that then
+        fails (a GitHub timeout, a refused login, a dirty clone, a reviewer that did not start)
+        does not undo it: the result reports the failure as ``held`` and the controller's next
+        advance retries that step, so a retried resume is never refused as ``not_paused``.
+        """
         self.lock.require()
         task = self.task(task_id)
         if task["state"] != "paused":
@@ -653,7 +906,7 @@ class Gates:
         if pr.state == "MERGED":
             self.transition(task, "awaiting_human_merge" if task["approved_head_sha"] else "reviewing",
                             "resumed_after_merge", paused_from=None)
-            return self._after_merge(self.task(task_id), pr, doc)
+            return self._resumed_then(task_id, lambda: self._after_merge(self.task(task_id), pr, doc))
         if pr.state == "CLOSED":
             return self.block(task, "pr_closed", decision="human_declined", action="Reopen the PR or cancel the task.")
         if origin == "blocked":
@@ -665,7 +918,32 @@ class Gates:
             return {"task_id": task_id, "state": "queued", "head": pr.head_sha}
         target = origin if origin in ACTIVE_GATES and origin != "merged_waiting_regression" else "reviewing"
         self.transition(task, target, "resumed", paused_from=None)
-        return self.evaluate(task_id)
+
+        def follow_up() -> dict:
+            out = self.evaluate(task_id)
+            if out.get("next_action") != "launch_reviewer":
+                return out
+            # The pause ended the attempt that owned the review: review the current head anew.
+            try:
+                return self.review_current_head(task_id)
+            except FactoryError as exc:
+                return {**out, **self._held(task_id, exc)}
+
+        return self._resumed_then(task_id, follow_up)
+
+    def _held(self, task_id: str, exc: FactoryError) -> dict:
+        with self.store.transaction() as conn:
+            Store.append_event(conn, "task.resume_follow_up_held", repo_id=self.repo_id, entity_type="task",
+                               entity_id=task_id, payload={"code": exc.code, "message": exc.message})
+        return {"task_id": task_id, "state": self.task(task_id)["state"], "resumed": True, "held": exc.code,
+                "held_message": exc.message}
+
+    def _resumed_then(self, task_id: str, step) -> dict:
+        """Run a follow-up step after a committed resume; its failure is held, not raised."""
+        try:
+            return step()
+        except FactoryError as exc:
+            return self._held(task_id, exc)
 
     def cancel(self, task_id: str, *, reason: str, successor: str | None = None, owner: str | None = None) -> dict:
         self.lock.require()
@@ -695,6 +973,13 @@ class Gates:
             raise Conflict("task_cancelled", f"{task_id} is cancelled; continue in a successor task.")
         if task["state"] != "blocked":
             raise Conflict("not_blocked", f"{task_id} is {task['state']}; only blocked tasks need authorization.")
+        pr = None
+        if not task["merge_sha"]:
+            # Check what can refuse or time out before recording anything, so a deferred retry that is
+            # tried again on a later tick does not write a second authorization or stale the review.
+            self.runner.preflight()
+            if task["pr_number"]:
+                pr = self.gh.get_pr(task["pr_number"])
         with self.store.transaction() as conn:
             Store.append_event(conn, "task.retry_authorized", repo_id=self.repo_id, entity_type="task",
                                entity_id=task_id, payload={"owner": owner, "reason": task["blocked_reason"]})
@@ -702,8 +987,7 @@ class Gates:
             # Post-merge: retry regression on the observed merged SHA.
             self.transition(task, "merged_waiting_regression", "regression_retry", blocked_reason=None)
             return self.check_regression(self.task(task_id))
-        if task["pr_number"]:
-            pr = self.gh.get_pr(task["pr_number"])
+        if pr is not None:
             if pr.head_sha != task["pr_head_sha"]:
                 with self.store.transaction() as conn:
                     self._stale(conn, task, kind="review", sha=task["pr_head_sha"])

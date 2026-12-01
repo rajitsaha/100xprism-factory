@@ -231,7 +231,9 @@ def _task_id(value: str) -> str:
 def _open_controller(ctx: Context, args):
     from .controller import open_controller
 
-    return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "headless"), open_store=_open_store)
+    idle = getattr(args, "idle_minutes", None)
+    return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "headless"), open_store=_open_store,
+                           idle_timeout=None if idle is None else round(idle * 60))
 
 
 @command("task.start", capability=WORKER_LAUNCH)
@@ -252,34 +254,74 @@ def _task_advance(ctx: Context, args) -> dict:
         return envelope(ctx, "ok", "task_advanced", repo=c.repo.canonical, **out)
 
 
+def _owner_action(ctx: Context, args, action: str, code: str, apply, *, owner: str | None = None,
+                  fields: dict | None = None) -> dict:
+    """Apply an owner action now, or hand it to the controller that holds the lock.
+
+    A running ``run`` keeps the repo-keyed controller lock for its whole life. Rather than
+    refuse, the action is saved as an owner request; that controller applies it under its
+    lock at the start of its next tick.
+    """
+    try:
+        with _open_controller(ctx, args) as c:
+            return envelope(ctx, "ok", code, repo=c.repo.canonical, **apply(c))
+    except Conflict as exc:
+        if exc.code != "controller_locked":
+            raise
+    from . import owner as owner_mod
+    from .repo import discover_repo
+
+    repo = discover_repo(args.repo)
+    store = _open_store(ctx)
+    try:
+        request = owner_mod.submit(store, repo.canonical, args.task_id, action, owner=owner, args=fields)
+    finally:
+        store.close()
+    diag(f"factory: a controller is running for {repo.canonical}; it applies this {action} on its next tick.")
+    request["request_status"] = request.pop("status")
+    return envelope(ctx, "ok", "owner_action_submitted", repo=repo.canonical, **request)
+
+
 @command("task.pause", capability=WORKER_LAUNCH)
 def _task_pause(ctx: Context, args) -> dict:
-    with _open_controller(ctx, args) as c:
-        return envelope(ctx, "ok", "task_paused", repo=c.repo.canonical, **c.gates.pause(args.task_id, owner=args.owner))
+    return _owner_action(ctx, args, "pause", "task_paused", lambda c: c.gates.pause(args.task_id, owner=args.owner),
+                         owner=args.owner)
 
 
 @command("task.resume", capability=WORKER_LAUNCH)
 def _task_resume(ctx: Context, args) -> dict:
     ctx.require(GITHUB_WRITE)
-    with _open_controller(ctx, args) as c:
-        return envelope(ctx, "ok", "task_resumed", repo=c.repo.canonical, **c.gates.resume(args.task_id))
+    return _owner_action(ctx, args, "resume", "task_resumed", lambda c: c.gates.resume(args.task_id),
+                         owner=args.owner)
 
 
 @command("task.cancel", capability=WORKER_LAUNCH)
 def _task_cancel(ctx: Context, args) -> dict:
-    with _open_controller(ctx, args) as c:
-        out = c.gates.cancel(args.task_id, reason=args.reason, successor=args.successor, owner=args.owner)
-        return envelope(ctx, "ok", "task_cancelled", repo=c.repo.canonical, **out)
+    return _owner_action(ctx, args, "cancel", "task_cancelled",
+                         lambda c: c.gates.cancel(args.task_id, reason=args.reason, successor=args.successor,
+                                                  owner=args.owner),
+                         owner=args.owner, fields={"reason": args.reason, "successor": args.successor})
 
 
 @command("task.retry", capability=WORKER_LAUNCH)
 def _task_retry(ctx: Context, args) -> dict:
-    ctx.require(GITHUB_WRITE)
-    with _open_controller(ctx, args) as c:
-        import getpass
+    import getpass
 
-        out = c.gates.authorize_retry(args.task_id, owner=args.owner or getpass.getuser())
-        return envelope(ctx, "ok", "retry_authorized", repo=c.repo.canonical, **out)
+    ctx.require(GITHUB_WRITE)
+    owner = args.owner or getpass.getuser()
+    return _owner_action(ctx, args, "retry", "retry_authorized",
+                         lambda c: c.gates.authorize_retry(args.task_id, owner=owner), owner=owner)
+
+
+@command("task.merge-mode", capability=WORKER_LAUNCH)
+def _task_merge_mode(ctx: Context, args) -> dict:
+    import getpass
+
+    owner = args.owner or getpass.getuser()
+    mode = None if args.mode == "policy" else args.mode
+    return _owner_action(ctx, args, "merge_mode", "merge_mode_set",
+                         lambda c: c.gates.set_merge_mode(args.task_id, mode, owner=owner), owner=owner,
+                         fields={"mode": mode})
 
 
 @command("task.accept", capability=WORKER_LAUNCH)
@@ -289,11 +331,13 @@ def _task_accept(ctx: Context, args) -> dict:
     owner = (args.owner or "").strip()
     if not owner:
         raise InvalidInput("invalid_arguments", "task accept records an owner attestation; pass --owner <name>.")
-    with _open_controller(ctx, args) as c:
-        out = c.gates.record_acceptance(args.task_id, args.check, owner=owner,
-                                        result="fail" if args.fail else "pass", sha=args.sha, url=args.url,
-                                        note=args.note)
-        return envelope(ctx, "ok", "acceptance_recorded", repo=c.repo.canonical, **out)
+    fields = {"check": args.check, "result": "fail" if args.fail else "pass", "sha": args.sha, "url": args.url,
+              "note": args.note}
+    return _owner_action(ctx, args, "accept", "acceptance_recorded",
+                         lambda c: c.gates.record_acceptance(args.task_id, args.check, owner=owner,
+                                                             result=fields["result"], sha=args.sha, url=args.url,
+                                                             note=args.note),
+                         owner=owner, fields=fields)
 
 
 @command("run", capability=WORKER_LAUNCH)
@@ -382,6 +426,21 @@ def _cleanup(ctx: Context, args) -> dict:
         return envelope(ctx, "ok", "release_cleanup", repo=c.repo.canonical, **out)
 
 
+MIN_IDLE_MINUTES = 2  # below this, ordinary model thinking time would look idle
+
+
+def _idle_minutes(value: str) -> float:
+    import math
+
+    try:
+        minutes = float(value)
+    except ValueError:
+        minutes = math.nan
+    if not math.isfinite(minutes) or (minutes != 0 and minutes < MIN_IDLE_MINUTES):
+        raise argparse.ArgumentTypeError(f"--idle-minutes must be 0 (off) or at least {MIN_IDLE_MINUTES} minutes")
+    return minutes
+
+
 def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
     """One human line per controller tick: state counts, then what changed."""
     states: dict[str, str] = summary.get("states") or {}
@@ -389,14 +448,24 @@ def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
     for state in states.values():
         counts[state] = counts.get(state, 0) + 1
     parts = [f"tick {number}", ", ".join(f"{n} {state}" for state, n in sorted(counts.items())) or "no tasks"]
+    for req in summary.get("owner_requests") or []:
+        parts.append(f"owner {req['action']} {req['task_id']} {req['status']}")
+    if summary.get("error"):
+        parts.append(f"tick failed ({summary['failed_ticks']} in a row), retrying next tick: {summary['error']}")
     if summary.get("held"):
         parts.append(f"launches held: {summary['held']} (fix the Claude login; the run resumes by itself)")
     reconcile = summary.get("reconcile") or {}
     for key, label in (("accepted", "handoff accepted"), ("exited", "session exited")):
         if reconcile.get(key):
             parts.append(f"{label} {', '.join(reconcile[key])}")
+    if summary.get("idle"):
+        parts.append("stopped idle " + ", ".join(summary["idle"]))
     if summary.get("launched"):
         parts.append("launched " + ", ".join(summary["launched"]))
+    if summary.get("merged"):
+        parts.append("merged " + ", ".join(summary["merged"]))
+    for task, reasons in (summary.get("needs_merge") or {}).items():
+        parts.append(f"needs your merge: {task} · " + "; ".join(reasons))
     changes = [f"{task} {previous[task]}→{state}" for task, state in states.items()
                if task in previous and previous[task] != state]
     if changes:
@@ -587,7 +656,8 @@ def build_parser() -> argparse.ArgumentParser:
                            ("resume", "Resume a paused task after reconciling GitHub"),
                            ("cancel", "Cancel a task (terminal)"),
                            ("retry", "Owner-authorize a retry of a blocked task"),
-                           ("accept", "Record an owner's result for one approved acceptance check")):
+                           ("accept", "Record an owner's result for one approved acceptance check"),
+                           ("merge-mode", "Choose who merges a task: auto, human, decide, or policy")):
         p = task.add_parser(name, help=helptext)
         p.add_argument("task_id", type=_task_id)
         p.add_argument("--repo", default=".")
@@ -607,6 +677,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--sha", default=None, help="Merged SHA or current head (default: the newest)")
             p.add_argument("--url", default=None, help="Link to the evidence")
             p.add_argument("--note", default=None)
+        if name == "merge-mode":
+            p.add_argument("mode", choices=["auto", "human", "decide", "policy"])
         p.set_defaults(handler="task.start" if name == "run" else f"task.{name}")
 
     p = sub.add_parser("status", help="Print the dashboard snapshot for an epic")
@@ -638,6 +710,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=float, default=30.0)
     p.add_argument("--max-ticks", type=int, default=None)
     p.add_argument("--launcher", choices=["headless", "iterm"], default="headless")
+    p.add_argument("--idle-minutes", type=_idle_minutes, default=None,
+                   help="stop a session whose log has not grown for this many minutes (default 20, minimum 2; "
+                        "0 disables)")
     p.add_argument("--json", action="store_true", help="JSON output (always on)")
     p.set_defaults(handler="run")
 

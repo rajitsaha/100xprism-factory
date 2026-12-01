@@ -24,6 +24,7 @@ import os
 import secrets
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -44,6 +45,9 @@ REVIEWER_TOOLS = "Read,Glob,Grep,Bash"
 # launch path checks this first (Runner.preflight), before it changes anything, so a refusal
 # leaves attempts, fix budgets, and notes untouched and the next tick simply tries again.
 ENVIRONMENT_REFUSALS = frozenset({"claude_login_expiring", "claude_login_missing", "claude_login_unreadable"})
+# A running session whose stream-json log has not grown for this long is stopped. Long tool
+# calls (a full test run) are silent until they finish, so this stays well above them.
+DEFAULT_IDLE_TIMEOUT = 20 * 60
 
 
 def _parse_ts(value: str) -> _dt.datetime:
@@ -149,7 +153,8 @@ class Runner:
                  launcher=None, command: Callable[[LaunchSpec], list[str]] | None = None,
                  lease_seconds: int = 3600, session_timeout: int = 3600, grace: float = 10.0,
                  notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None,
-                 carry_login: bool = True):
+                 carry_login: bool = True, idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+                 monotonic: Callable[[], float] | None = None):
         self.store = store
         self.repo = repo
         self.root = Path(root)
@@ -161,6 +166,11 @@ class Runner:
         self.command = command or session_command_override() or claude_command
         self.lease_seconds = lease_seconds
         self.session_timeout = session_timeout
+        self.idle_timeout = idle_timeout  # seconds without new session.log output; 0 disables
+        # Idle time is measured from this controller's own observations on a monotonic clock,
+        # which does not advance while macOS sleeps: a closed lid never makes sessions look idle.
+        self.monotonic = monotonic or time.monotonic
+        self._log_seen: dict[str, tuple[int, float]] = {}  # invocation -> (log size, monotonic time it changed)
         self.grace = grace
         self.notifier = notifier or (lambda event: None)
         self.carry_login = carry_login  # sessions use the operator's Claude Code subscription login
@@ -355,7 +365,9 @@ class Runner:
                       "```diff", redact_text(diff)[:200_000], "```", "",
                       "## Hand off",
                       f"Publish one handoff JSON to `{inbox}` with {identity}, `result` approve|changes_requested, "
-                      f"`sha` `{review_sha}`, `findings` ([{{severity, file, message}}]), `summary`, and "
+                      f"`sha` `{review_sha}`, `findings` ([{{severity, file, message}}]), `summary`, "
+                      "`merge_risk` (low|medium|high: how risky merging this head without a human would be), "
+                      "`merge_reason` (one line), and "
                       f"`next_action`. Use the same command:", "", "```bash", handoff_cmd, "```"]
         if notes:
             lines += ["", "## Why this attempt exists", redact_text(notes)]
@@ -402,8 +414,10 @@ class Runner:
         try:
             handle, env, log_path = self._launch_session(task, attempt, wt, role, inv_id, inbox, brief_path, context,
                                                          claude_home, model, review_sha, setup, login)
-        except Exception as exc:
+        except BaseException as exc:
             self._clean_failed_launch(role, inbox, claude_home, setup)
+            if not isinstance(exc, Exception):
+                raise  # interrupted: cleaned up; reconcile settles any recorded invocation
             error = redact_text(getattr(exc, "message", None) or str(exc) or type(exc).__name__)[:300]
             message = f"The {role} session for {task['task_id']} did not start: {error}"
             reason = exc.code if isinstance(exc, Conflict) else "session_failed_to_start"
@@ -443,13 +457,15 @@ class Runner:
         """Undo a launch that failed: stop a session that did start, then remove the carried login and temp dirs."""
         from . import credentials
 
-        if setup["handle"] is not None:  # started, then failed while being recorded: never leave it untracked
-            sessions.shutdown(setup["handle"], launcher=self.launcher, grace=self.grace)
-        credentials.remove(claude_home)
-        if setup["tmpdir"] is not None:
-            shutil.rmtree(setup["tmpdir"], ignore_errors=True)
-        if role == "reviewer":
-            shutil.rmtree(inbox / "review", ignore_errors=True)  # a plain clone, not a registered worktree
+        try:
+            if setup["handle"] is not None:  # started, then failed while being recorded: never leave it untracked
+                sessions.shutdown(setup["handle"], launcher=self.launcher, grace=self.grace)
+        finally:
+            credentials.remove(claude_home)  # even if stopping the session failed
+            if setup["tmpdir"] is not None:
+                shutil.rmtree(setup["tmpdir"], ignore_errors=True)
+            if role == "reviewer":
+                shutil.rmtree(inbox / "review", ignore_errors=True)  # a plain clone, not a registered worktree
 
     def block_task(self, task_id: str, reason: str, *, decision: str, action: str = "retry_or_cancel") -> bool:
         """Block a task for its owner. Returns whether it newly became blocked.
@@ -618,7 +634,8 @@ class Runner:
                     "INSERT INTO evidence (task_pk, attempt_id, kind, check_id, result, sha, sha_kind, source, revision,"
                     " detail, created_at) VALUES (?, ?, 'review', 'independent_review', ?, ?, 'head', ?, ?, ?, ?)",
                     (task["id"], attempt["id"], verdict, sha, f"reviewer:{invocation_id}", attempt["plan_revision"],
-                     json.dumps(redact({"findings": doc.get("findings", [])})), now))
+                     json.dumps(redact({"findings": doc.get("findings", []), "merge_risk": doc.get("merge_risk"),
+                                        "merge_reason": doc.get("merge_reason")})), now))
                 conn.execute("UPDATE attempts SET next_action = ? WHERE id = ?",
                              ("publish_or_await_ci" if verdict == "pass" else "fix_review_findings", attempt["id"]))
             event = self._event(conn, "handoff.accepted", "task", task["task_id"],
@@ -698,12 +715,20 @@ class Runner:
                                       inv["terminal_id"])
 
     def shutdown_invocation(self, invocation_id: str) -> dict:
+        from . import credentials
+
         inv = self._invocation(invocation_id)
+        claude_home = Path(inv["inbox"]) / "claude-config"
         if inv["cleanup_status"] == "confirmed":
+            credentials.remove(claude_home)  # idempotent; heals a copy an older controller left behind
             return {"confirmed": True, "steps": ["already_confirmed"]}
         handle = self._handle(inv)
         outcome = {"confirmed": True, "steps": ["never_started"]} if handle is None else \
             sessions.shutdown(handle, launcher=self.launcher, grace=self.grace)
+        if outcome["confirmed"]:
+            # Before the exit is recorded: a restart in between finds the invocation still
+            # unconfirmed and runs this again, so the carried login is never left behind.
+            credentials.remove(claude_home)
         with self.store.transaction() as conn:
             if outcome["confirmed"]:
                 exit_code = None
@@ -720,9 +745,6 @@ class Runner:
                 conn.execute("UPDATE invocations SET cleanup_status = 'pending' WHERE id = ?", (invocation_id,))
                 self._event(conn, "session.cleanup_pending", "invocation", invocation_id, {"steps": outcome["steps"]})
         if exited:
-            from . import credentials
-
-            credentials.remove(Path(inv["inbox"]) / "claude-config")  # never leave a carried login behind
             _remove_session_tmpdir(inv)
             self._meter_exit(invocation_id)
         return outcome
@@ -765,7 +787,7 @@ class Runner:
             prior = self.store.conn.execute(
                 "SELECT outcome FROM attempts WHERE task_pk = ? AND id != ? AND status != 'active'"
                 " ORDER BY id DESC LIMIT 1", (attempt["task_pk"], attempt["id"])).fetchone()
-            repeated = prior is not None and prior["outcome"] == "exited_without_handoff"
+            repeated = prior is not None and prior["outcome"] in ("exited_without_handoff", "session_timeout")
         else:
             repeated = self.store.conn.execute(
                 "SELECT 1 FROM events e JOIN invocations i ON i.id = e.entity_id WHERE e.type = 'session.no_handoff'"
@@ -807,6 +829,63 @@ class Runner:
             self.end_attempt(inv["attempt_id"], status="failed", outcome="session_timeout", task_state="queued")
             timed_out.append(inv["id"])
         return timed_out
+
+    def enforce_idle(self) -> list[str]:
+        """Stop this repo's sessions whose log has not grown for ``idle_timeout`` seconds.
+
+        Growth is observed by this controller on a monotonic clock, so sleep and controller
+        restarts never count as idle time (a restarted controller starts a fresh baseline).
+        An idle session is settled like one that exited without a handoff: a worker's task is
+        requeued once and blocked if it happens again, and a reviewer is relaunched on the same
+        attempt. A session whose handoff is waiting to be judged is left for reconcile; a
+        handoff that appears while the session is being stopped is still accepted.
+        """
+        if not self.idle_timeout:
+            return []
+        now = self.monotonic()
+        rows = self.store.conn.execute(
+            "SELECT i.id FROM invocations i JOIN attempts a ON a.id = i.attempt_id JOIN tasks t ON t.id = a.task_pk"
+            " WHERE t.repo_id = ? AND i.status = 'running' AND i.pid IS NOT NULL AND i.cleanup_status != 'pending'",
+            (self.repo_id,)).fetchall()
+        live = {row["id"] for row in rows}
+        for gone in set(self._log_seen) - live:
+            del self._log_seen[gone]
+        stopped = []
+        for inv_id in sorted(live):
+            inv = self._invocation(inv_id)
+            try:
+                size = (Path(inv["inbox"]) / "session.log").stat().st_size
+            except OSError:
+                size = -1
+            seen = self._log_seen.get(inv_id)
+            if seen is None or seen[0] != size:
+                self._log_seen[inv_id] = (size, now)
+                continue
+            if now - seen[1] < self.idle_timeout or self._handoff_pending(inv):
+                continue
+            with self.store.transaction() as conn:
+                self._event(conn, "session.idle_timeout", "invocation", inv_id,
+                            {"role": inv["role"], "idle_seconds": int(now - seen[1]), "limit_seconds": self.idle_timeout})
+            if not self.shutdown_invocation(inv_id)["confirmed"]:
+                continue  # cleanup is pending; reconcile retries it and settles the session
+            del self._log_seen[inv_id]
+            stopped.append(inv_id)
+            if self.handoff_path(inv_id).is_file():  # written while it was being stopped
+                try:
+                    self.accept_handoff(inv_id, shutdown=False)
+                    continue
+                except (Conflict, InvalidInput):
+                    pass
+            self._settle_without_handoff(self._invocation(inv_id))
+        return stopped
+
+    def _handoff_pending(self, inv) -> bool:
+        """A handoff file exists and has not been rejected since it was written."""
+        path = Path(inv["inbox"]) / f"{inv['worktree_name']}{worktrees.HANDOFF_SUFFIX}"
+        if not path.is_file():
+            return False
+        return self.store.conn.execute(
+            "SELECT 1 FROM events WHERE type = 'handoff.rejected' AND entity_id = ?", (inv["id"],)).fetchone() is None
 
     def expire_leases(self) -> list[int]:
         expired = []
@@ -900,4 +979,28 @@ class Runner:
                 report.setdefault("blocked", []).append(row["task_id"])
         report["expired"] = self.expire_leases()
         report["cleanup"] = worktrees.reconcile_cleanup(self.store, main_root=self.root)
+        removed = self._sweep_carried_logins()
+        if removed:
+            report["credentials_removed"] = removed
         return report
+
+    def _sweep_carried_logins(self) -> list[str]:
+        """Remove carried logins no live session owns (left by a crash or restart mid-launch/cleanup).
+
+        A login is kept only while its invocation is recorded and its exit is not yet
+        confirmed; one with no invocation row (a crash between install and recording)
+        or a confirmed exit is deleted.
+        """
+        from . import credentials
+
+        removed = []
+        for inv_id, claude_home in credentials.carried(worktrees.inboxes_root(self.repo)):
+            row = self.store.conn.execute("SELECT cleanup_status FROM invocations WHERE id = ?", (inv_id,)).fetchone()
+            if row is not None and row["cleanup_status"] != "confirmed":
+                continue
+            if credentials.remove(claude_home):
+                removed.append(inv_id)
+        if removed:
+            with self.store.transaction() as conn:
+                self._event(conn, "credentials.swept", "repo", self.repo, {"invocation_ids": removed})
+        return removed

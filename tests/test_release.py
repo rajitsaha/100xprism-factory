@@ -43,6 +43,19 @@ class FakeProvider:
         self.wrong_digest = False
         self.alerts: dict[str, str] = {}
         self.deliver = True
+        # A linear target branch: 0 <- 1 <- 2 <- 3 (commit -> parents).
+        self.parents: dict[str, list[str]] = {f"{i}" * 40: [f"{i - 1}" * 40] if i else [] for i in range(4)}
+
+    def contains(self, sha, ancestor):
+        seen, todo = set(), [sha]
+        while todo:
+            commit = todo.pop()
+            if commit == ancestor:
+                return True
+            if commit not in seen:
+                seen.add(commit)
+                todo.extend(self.parents.get(commit, []))
+        return False
 
     def current_digest(self, target):
         return self.running.get(target)
@@ -123,6 +136,7 @@ class StageTests(ReleaseTestCase):
         self.assertEqual(self.provider.running["staging"], rel["artifact_digest"])
         ev = self.evidence(rel)
         self.assertEqual((ev["observed"]["samples"], ev["observed"]["failures"]), (5, 0))
+        self.assertEqual((ev["kind"], ev["revision"]), ("release", 1), "cleanup checks the revision it staged")
         self.assertIn("release.verified", [e["type"] for e in self.store.events()])
 
     def test_drill_measures_breach_alerts_and_restores_baseline(self):
@@ -218,6 +232,131 @@ class StageTests(ReleaseTestCase):
         self.assertEqual(self.provider.builds.count("3" * 40), 1)
         self.assertEqual(restarted.run(rel["id"], self.policy)["status"], "verified", "completed releases are final")
 
+    def _crash_on(self, method: str, *, after: int = 0, before_effect: bool = True):
+        """Make ``provider.<method>`` kill the controller once, on its ``after``-th call."""
+        original = getattr(self.provider, method)
+        calls = {"n": 0}
+
+        def crashing(*args):
+            calls["n"] += 1
+            if calls["n"] == after + 1:
+                if not before_effect:
+                    original(*args)
+                raise KeyboardInterrupt(f"controller died in {method}")
+            return original(*args)
+
+        setattr(self.provider, method, crashing)
+        return lambda: setattr(self.provider, method, original)
+
+    def _restart_and_resume(self, rel_id: int, *, healthy_after_restart: list[bool] | None = None):
+        if healthy_after_restart is not None:
+            self.provider.health = list(healthy_after_restart)
+        restarted = ReleaseController(self.store, self.provider, repo=REPO, lock=self.lock, sleep=lambda s: None)
+        return restarted.stage("EPIC-1", self.policy, drill=True), restarted
+
+    def _breach_evidence(self, rel_id: int) -> dict:
+        row = self.store.conn.execute("SELECT * FROM releases WHERE id = ?", (rel_id,)).fetchone()
+        return json.loads(row["evidence"])
+
+    def test_restart_before_rollback_acknowledgement_resumes_recovery(self):
+        base = self.baseline()
+        # The rollback deploy reaches the target, then the controller dies before recording the acknowledgement.
+        restore = self._crash_on("deploy", after=1, before_effect=False)
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        before = self._breach_evidence(rel_id)
+        self.assertEqual(before["recovery_phase"], "rolling_back")
+        self.assertEqual(before["rollback_requested"]["to"], base["artifact_digest"])
+        self.assertNotIn("rolled_back", before)
+        self.assertEqual(self.provider.running["staging"], base["artifact_digest"])
+        deploys, alerts, builds = len(self.provider.deploys), dict(self.provider.alerts), list(self.provider.builds)
+        rel, _ = self._restart_and_resume(rel_id, healthy_after_restart=[True] * 5)
+        self.assertEqual(rel["id"], rel_id, "the in-progress release resumes")
+        self.assertEqual(rel["status"], "rolled_back")
+        ev = self.evidence(rel)
+        self.assertEqual(len(self.provider.deploys), deploys, "the acknowledged rollback is not redeployed")
+        self.assertEqual(self.provider.alerts, alerts, "no second alert")
+        self.assertEqual(self.provider.builds, builds, "nothing rebuilt")
+        self.assertEqual(ev["breach"], before["breach"], "the breach evidence is retained")
+        self.assertEqual(ev["alerted"], before["alerted"], "the alert evidence is retained")
+        self.assertTrue(ev["receipt_verified"])
+        self.assertEqual(ev["rolled_back"]["to"], base["artifact_digest"])
+        self.assertEqual(ev["restored_digest"], base["artifact_digest"])
+        self.assertEqual(ev["recovered"]["baseline"], base["artifact_digest"])
+        self.assertEqual((ev["recovered"]["samples"], ev["recovered"]["failures"]), (5, 0))
+        self.assertEqual(ev["recovery_phase"], "done")
+        self.assertEqual(self.provider.health, [], "fresh samples were taken after the restart")
+
+    def test_restart_before_rollback_reaches_the_target_redeploys_the_recorded_baseline(self):
+        base = self.baseline()
+        restore = self._crash_on("deploy", after=1, before_effect=True)
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        self.assertNotEqual(self.provider.running["staging"], base["artifact_digest"], "the candidate is still up")
+        rel, _ = self._restart_and_resume(rel_id)
+        self.assertEqual(rel["status"], "rolled_back")
+        self.assertEqual(self.provider.deploys[-1], ("staging", base["artifact_digest"]))
+        self.assertEqual(self.provider.running["staging"], base["artifact_digest"])
+        self.assertEqual(self.evidence(rel)["breach"]["error_rate"], 1.0)
+
+    def test_restart_after_rollback_acknowledgement_takes_fresh_samples(self):
+        base = self.baseline()
+        # Die while sampling the restored baseline: the rollback was acknowledged and the digest verified.
+        restore = self._crash_on("sample", after=5 + 2)  # 5 breach samples, then 2 of the recovery samples
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        before = self._breach_evidence(rel_id)
+        self.assertEqual(before["recovery_phase"], "sampling")
+        self.assertEqual(before["rolled_back"]["to"], base["artifact_digest"])
+        self.assertNotIn("recovered", before)
+        deploys, alerts = len(self.provider.deploys), dict(self.provider.alerts)
+        # After the restart the baseline is unhealthy: a fresh judgement, not the pre-crash samples.
+        rel, _ = self._restart_and_resume(rel_id, healthy_after_restart=[False] * 5)
+        self.assertEqual(rel["status"], "failed")
+        ev = self.evidence(rel)
+        self.assertIn("unhealthy", ev["decision"])
+        self.assertEqual((ev["recovered"]["samples"], ev["recovered"]["failures"]), (5, 5))
+        self.assertEqual(len(self.provider.deploys), deploys, "no redeploy after acknowledgement")
+        self.assertEqual(self.provider.alerts, alerts, "no second alert")
+        self.assertEqual((ev["breach"], ev["alerted"]), (before["breach"], before["alerted"]))
+        self.assertEqual(ev["recovered"]["baseline"], base["artifact_digest"])
+
+    def test_restart_after_rollback_still_rechecks_the_restored_digest(self):
+        base = self.baseline()
+        restore = self._crash_on("sample", after=5)
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        self.assertEqual(self._breach_evidence(rel_id)["recovery_phase"], "sampling")
+        self.provider.running["staging"] = "sha256:drifted"  # something replaced the baseline while we were down
+        rel, _ = self._restart_and_resume(rel_id)
+        self.assertEqual(rel["status"], "failed")
+        self.assertIn(base["artifact_digest"], self.evidence(rel)["decision"])
+        self.assertEqual(self.evidence(rel)["breach"]["error_rate"], 1.0)
+
+    def test_restart_after_breach_before_alert_never_reobserves_the_candidate(self):
+        self.baseline()
+        restore = self._crash_on("alert")
+        with self.assertRaises(KeyboardInterrupt):
+            self.ctl.stage("EPIC-1", self.policy, drill=True)
+        restore()
+        rel_id = self.store.conn.execute("SELECT MAX(id) FROM releases").fetchone()[0]
+        before = self._breach_evidence(rel_id)
+        self.assertEqual(before["recovery_phase"], "alerting")
+        self.provider.faulty = False  # the candidate looks healthy now; the recorded breach still stands
+        rel, _ = self._restart_and_resume(rel_id)
+        self.assertEqual(rel["status"], "rolled_back")
+        ev = self.evidence(rel)
+        self.assertEqual(ev["breach"], before["breach"])
+        self.assertEqual(len(self.provider.alerts), 1)
+
     def test_preconditions(self):
         with self.assertRaises(Conflict) as caught:
             self.ctl.stage("EPIC-1", self.policy)
@@ -264,11 +403,98 @@ class StageTests(ReleaseTestCase):
             self.ctl.pin("EPIC-1")
         self.assertEqual(caught.exception.code, "pin_not_on_target")
         self.ctl.gh = Gh(True)
-        self.provider.contains = lambda pinned, merge: merge != "1" * 40
+        self.provider.parents["2" * 40] = []  # TASK-1's merge is no longer in the history of 2 or 3
         with self.assertRaises(Conflict) as caught:
             self.ctl.pin("EPIC-1")
         self.assertEqual(caught.exception.code, "pin_missing_merge")
 
+
+class ReleaseAncestryTests(ReleaseTestCase):
+    """R4 · release-ancestry: the release SHA must contain every required task merge."""
+
+    def test_release_records_every_required_merge_it_contains(self):
+        self.baseline()
+        rel = self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(rel["status"], "verified")
+        self.assertEqual(self.evidence(rel)["contains"],
+                         {"TASK-1": "1" * 40, "TASK-2": "2" * 40, "TASK-3": "3" * 40})
+
+    def test_out_of_order_merges_pin_the_descendant_of_every_merge(self):
+        # TASK-3 merged first, TASK-1 last: the newest commit belongs to TASK-1.
+        self.store.conn.execute("UPDATE tasks SET merge_sha = CASE task_id WHEN 'TASK-1' THEN ? WHEN 'TASK-2'"
+                                " THEN ? ELSE ? END", ("3" * 40, "2" * 40, "1" * 40))
+        self.assertEqual(self.ctl.pin("EPIC-1"), "3" * 40, "the commit that contains all three merges")
+
+    def test_out_of_order_merges_cannot_produce_an_incomplete_release(self):
+        # TASK-3's merge lives on a side branch off TASK-1's merge, so neither 2 nor 4 contains every merge.
+        side = "4" * 40
+        self.provider.parents[side] = ["1" * 40]
+        self.store.conn.execute("UPDATE tasks SET merge_sha = ? WHERE task_id = 'TASK-3'", (side,))
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1")
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+        self.baseline()
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.stage("EPIC-1", self.policy)
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.stage("EPIC-1", self.policy, sha="3" * 40)  # an explicit pin that misses TASK-3's merge
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+        self.assertIn("TASK-3", str(caught.exception))
+        self.assertEqual(self.provider.builds, ["0" * 40], "nothing incomplete was built or deployed")
+        # Merging the side branch forward produces a commit that contains everything.
+        joined = "5" * 40
+        self.provider.parents[joined] = ["3" * 40, side]
+        self.assertEqual(self.ctl.pin("EPIC-1", joined), joined)
+
+    def test_explicit_pin_older_than_a_merge_is_refused(self):
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1", "2" * 40)
+        self.assertEqual(caught.exception.code, "pin_missing_merge")
+        self.assertIn("TASK-3", str(caught.exception))
+
+    def test_ancestry_is_mandatory_not_best_effort(self):
+        self.provider = type("NoAncestry", (FakeProvider,), {"contains": None})()
+        self.ctl = ReleaseController(self.store, self.provider, repo=REPO, lock=self.lock, sleep=lambda s: None)
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1")
+        self.assertEqual(caught.exception.code, "ancestry_unverifiable")
+
+    def test_every_required_task_needs_a_recorded_merge(self):
+        self.store.conn.execute("UPDATE tasks SET merge_sha = NULL WHERE task_id = 'TASK-2'")
+        with self.assertRaises(Conflict) as caught:
+            self.ctl.pin("EPIC-1", "3" * 40)
+        self.assertEqual(caught.exception.code, "task_merge_unknown")
+        self.assertIn("TASK-2", str(caught.exception))
+
+    def test_cancelled_tasks_are_not_required(self):
+        self.store.conn.execute("UPDATE tasks SET state = 'cancelled', merge_sha = '9999' WHERE task_id = 'TASK-3'")
+        self.assertEqual(self.ctl.pin("EPIC-1"), "2" * 40)
+
+
+class DockerAncestryTests(IsolatedTestCase):
+    def test_git_ancestry_fetches_server_merges_and_fails_closed(self):
+        remote = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        local = make_repo(self.tmp / "local", origin=str(remote))
+        git(local, "push", "-q", "origin", "HEAD:refs/heads/main")
+        first = git(local, "rev-parse", "HEAD")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(remote), str(other)], check=True)
+        (other / "merged.txt").write_text("merged on the server\n")
+        git(other, "add", "merged.txt")
+        git(other, "commit", "-qm", "server-side merge")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        second = git(other, "rev-parse", "HEAD")
+        provider = DockerProvider(repo_root=local, docker=str(self.bin / "docker"))
+        self.assertTrue(provider.contains(second, first))
+        self.assertFalse(provider.contains(first, second))
+        with self.assertRaises(Conflict) as caught:
+            provider.contains(second, "e" * 40)
+        self.assertEqual(caught.exception.code, "ancestry_unverifiable")
+
+
+class DashboardReleaseTests(ReleaseTestCase):
     def test_dashboard_shows_the_release_trace(self):
         self.baseline()
         self.ctl.stage("EPIC-1", self.policy, drill=True)

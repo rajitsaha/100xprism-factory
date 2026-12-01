@@ -26,7 +26,8 @@ class Controller:
 
 
 @contextlib.contextmanager
-def open_controller(ctx, repo_path: str, *, launcher: str = "headless", open_store=None, github=None):
+def open_controller(ctx, repo_path: str, *, launcher: str = "headless", open_store=None, github=None,
+                    idle_timeout: int | None = None):
     """Resolve the repo, take the repo-keyed lock, and build the controller."""
     from . import sessions
     from .gates import Gates
@@ -47,7 +48,8 @@ def open_controller(ctx, repo_path: str, *, launcher: str = "headless", open_sto
             raise Conflict("invalid_launcher", f"Unknown launcher {launcher!r}; use headless or iterm.")
         gh = github or ctx.github or GhCli(repo.slug)
         runner = Runner(store, repo=repo.canonical, root=Path(repo.root), lock=lock, launcher=chosen,
-                        sandbox=getattr(ctx, "sandbox", None), command=getattr(ctx, "command", None))
+                        sandbox=getattr(ctx, "sandbox", None), command=getattr(ctx, "command", None),
+                        **({} if idle_timeout is None else {"idle_timeout": idle_timeout}))
         gates = Gates(store, gh, runner, repo=repo.canonical, root=Path(repo.root), lock=lock)
         yield Controller(repo, store, lock, runner, gates, gh)
     finally:

@@ -7,6 +7,12 @@ live lease or running session, not be reserved for reuse, and be backed by a
 durable handoff (or an explicit closeout). A breach, rollback, or blocked
 release keeps every worktree for remediation. History stays in SQLite.
 
+Only a verified **candidate** release authorizes cleanup: one that staged the
+epic's own pinned artifact (not a baseline), under the epic's currently
+approved plan revision, to the requested target, with its digest verified and
+its health observed without a breach. While any release for the target is
+still staging or recovering, every worktree stays.
+
 An owner can also request cleanup of a cancelled task or of an abandoned
 attempt without a verified release; an attempt that died without a handoff
 first gets a durable closeout with its outcome, last known SHA, and evidence.
@@ -29,6 +35,48 @@ def latest_release(store: Store, epic_pk: int, target: str | None = None):
         sql += " AND target = ?"
         args.append(target)
     return store.conn.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
+
+
+def verified_candidate(store: Store, epic, target: str):
+    """Return the release that authorizes cleanup of ``epic`` for ``target``, or raise ``Conflict``.
+
+    Fails closed: anything short of a completed, verified candidate release for
+    the epic's approved revision and this target keeps the worktrees.
+    """
+    epic_id = epic["epic_id"]
+    rows = [(r, json.loads(r["evidence"] or "{}")) for r in store.conn.execute(
+        "SELECT * FROM releases WHERE epic_pk = ? AND target = ? ORDER BY id DESC", (epic["id"], target)).fetchall()]
+    open_rows = [(r, ev) for r, ev in rows if r["status"] == "in_progress"]
+    if open_rows:
+        row, ev = open_rows[0]
+        recovering = "breach" in ev and ev.get("recovery_phase") != "done"
+        code = "recovery_incomplete" if recovering else "staging_incomplete"
+        what = (f"is recovering (phase: {ev.get('recovery_phase') or 'alerting'})" if recovering
+                else "is still staging")
+        raise Conflict(code, f"{epic_id} release {row['id']} to {target} {what}; worktrees stay until it completes.",
+                       release_id=row["id"], release_status=row["status"])
+    candidates = [(r, ev) for r, ev in rows if ev.get("kind") == "release"]
+    if not candidates:
+        status = "baseline_only" if rows else "none"
+        raise Conflict("release_not_verified", f"{epic_id} has no verified {target} candidate release (latest: "
+                       f"{status}); a baseline release cannot authorize cleanup, so worktrees stay available.",
+                       release_status=status)
+    row, ev = candidates[0]
+    if row["status"] != "verified":
+        raise Conflict("release_not_verified", f"{epic_id} has no verified {target} candidate release (latest: "
+                       f"{row['status']}); worktrees stay available for remediation.",
+                       release_id=row["id"], release_status=row["status"])
+    approved = epic["approved_revision"]
+    if approved is None or ev.get("revision") != approved:
+        raise Conflict("release_revision_mismatch", f"{epic_id} release {row['id']} was staged for plan revision "
+                       f"{ev.get('revision')}, but revision {approved} is approved; stage the approved revision "
+                       "before cleanup.", release_id=row["id"], release_status=row["status"],
+                       release_revision=ev.get("revision"), approved_revision=approved)
+    if not ev.get("digest_verified") or not ev.get("observed") or "breach" in ev:
+        raise Conflict("release_not_verified", f"{epic_id} release {row['id']} has no complete verification "
+                       "evidence (digest and healthy observation); worktrees stay available.",
+                       release_id=row["id"], release_status=row["status"])
+    return row
 
 
 def _epic(store: Store, repo: str, epic_id: str):
@@ -58,11 +106,7 @@ def cleanup_after_release(store: Store, *, repo: str, epic_id: str, main_root: P
                           target: str = "staging") -> dict:
     """Remove the epic's eligible worktrees once its release to ``target`` is verified."""
     epic = _epic(store, repo, epic_id)
-    release = latest_release(store, int(epic["id"]), target)
-    if release is None or release["status"] != "verified":
-        status = release["status"] if release else "none"
-        raise Conflict("release_not_verified", f"{epic_id} has no verified {target} release (latest: {status}); "
-                       "worktrees stay available for remediation.", release_status=status)
+    release = verified_candidate(store, epic, target)
     removed, skipped = [], []
     rows = store.conn.execute(
         "SELECT w.* FROM worktrees w JOIN tasks t ON t.id = w.task_pk WHERE t.epic_pk = ?"

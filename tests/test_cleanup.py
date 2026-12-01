@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import unittest
 from pathlib import Path
@@ -25,11 +26,19 @@ class CleanupTestCase(RunnerTestCase):
         self.store.conn.execute("UPDATE tasks SET state = ? WHERE task_id = ?", (state, task_id))
         return attempt, inv
 
-    def release(self, status="verified"):
-        epic = self.store.conn.execute("SELECT id FROM epics WHERE epic_id = 'EPIC-1'").fetchone()[0]
-        self.store.conn.execute(
-            "INSERT INTO releases (epic_pk, target, sha, artifact_digest, status, started_at, completed_at)"
-            " VALUES (?, 'staging', ?, 'sha256:abc', ?, ?, ?)", (epic, "a" * 40, status, utcnow(), utcnow()))
+    def release(self, status="verified", *, kind="release", revision=None, target="staging", **evidence):
+        epic, approved = self.store.conn.execute(
+            "SELECT id, approved_revision FROM epics WHERE epic_id = 'EPIC-1'").fetchone()
+        ev = {"kind": kind, "revision": approved if revision is None else revision}
+        if status == "verified":
+            ev.update(digest_verified=True, observed={"samples": 3, "failures": 0, "error_rate": 0.0})
+        ev.update(evidence)
+        ev = {k: v for k, v in ev.items() if v is not None}
+        cur = self.store.conn.execute(
+            "INSERT INTO releases (epic_pk, target, sha, artifact_digest, status, evidence, started_at, completed_at)"
+            " VALUES (?, ?, ?, 'sha256:abc', ?, ?, ?, ?)",
+            (epic, target, "a" * 40, status, json.dumps(ev), utcnow(), None if status == "in_progress" else utcnow()))
+        return cur.lastrowid
 
     def wt(self, attempt):
         return self.store.conn.execute("SELECT * FROM worktrees WHERE id = ?", (attempt["worktree_id"],)).fetchone()
@@ -95,13 +104,74 @@ class ReleaseCleanupTests(CleanupTestCase):
     def test_rollback_or_missing_release_retains_worktrees(self):
         for status in (None, "rolled_back", "in_progress", "failed"):
             with self.subTest(status=status):
+                self.store.conn.execute("DELETE FROM releases")
                 if status:
                     self.release(status)
                 with self.assertRaises(Conflict) as caught:
                     cleanup.cleanup_after_release(self.store, repo=REPO, epic_id="EPIC-1", main_root=self.main)
-                self.assertEqual(caught.exception.code, "release_not_verified")
+                self.assertEqual(caught.exception.code,
+                                 "staging_incomplete" if status == "in_progress" else "release_not_verified")
         for attempt in (self.a1, self.a2, self.a3):
             self.assertTrue(Path(self.wt(attempt)["path"]).exists())
+
+    def assert_refused(self, code):
+        with self.assertRaises(Conflict) as caught:
+            cleanup.cleanup_after_release(self.store, repo=REPO, epic_id="EPIC-1", main_root=self.main)
+        self.assertEqual(caught.exception.code, code)
+        for attempt in (self.a1, self.a2, self.a3):
+            self.assertTrue(Path(self.wt(attempt)["path"]).exists())
+        self.assertNotIn("cleanup.after_release", [e["type"] for e in self.store.events()])
+        return caught.exception
+
+    def test_baseline_only_release_cannot_authorize_cleanup(self):
+        self.release("verified", kind="baseline")
+        err = self.assert_refused("release_not_verified")
+        self.assertEqual(err.details["release_status"], "baseline_only")
+        # A later candidate (not the baseline) is what authorizes cleanup.
+        self.release("verified")
+        out = cleanup.cleanup_after_release(self.store, repo=REPO, epic_id="EPIC-1", main_root=self.main)
+        self.assertEqual({r["worktree_id"] for r in out["removed"]}, {self.a1["worktree_id"], self.a2["worktree_id"]})
+
+    def test_untyped_release_row_fails_closed(self):
+        self.release("verified", kind=None)
+        self.assert_refused("release_not_verified")
+
+    def test_worktrees_retained_while_staging_is_incomplete(self):
+        self.release("verified")  # an earlier verified candidate does not cover a newer, open release
+        self.release("in_progress", deployed=True)
+        self.assert_refused("staging_incomplete")
+
+    def test_worktrees_retained_while_recovery_is_incomplete(self):
+        for phase in ("alerting", "rolling_back", "verifying_restore", "sampling"):
+            with self.subTest(phase=phase):
+                self.store.conn.execute("DELETE FROM releases")
+                self.release("verified")
+                self.release("in_progress", breach={"error_rate": 1.0}, recovery_phase=phase)
+                self.assert_refused("recovery_incomplete")
+        # Once recovery finishes as a rollback, cleanup is still refused: the epic needs remediation.
+        self.store.conn.execute("DELETE FROM releases")
+        self.release("rolled_back", breach={"error_rate": 1.0}, recovery_phase="done")
+        self.assert_refused("release_not_verified")
+
+    def test_release_must_match_approved_revision(self):
+        approved = self.store.conn.execute("SELECT approved_revision FROM epics WHERE epic_id = 'EPIC-1'").fetchone()[0]
+        self.release("verified", revision=approved + 1)
+        self.assert_refused("release_revision_mismatch")
+        self.store.conn.execute("DELETE FROM releases")
+        self.release("verified")  # a release row written before revisions were recorded
+        self.store.conn.execute("UPDATE releases SET evidence = json_remove(evidence, '$.revision')")
+        self.assert_refused("release_revision_mismatch")
+
+    def test_release_must_match_target(self):
+        self.release("verified", target="production")
+        self.assert_refused("release_not_verified")
+        out = cleanup.cleanup_after_release(self.store, repo=REPO, epic_id="EPIC-1", main_root=self.main,
+                                            target="production")
+        self.assertEqual(len(out["removed"]), 2)
+
+    def test_verified_status_without_verification_evidence_fails_closed(self):
+        self.release("verified", digest_verified=False)
+        self.assert_refused("release_not_verified")
 
     def test_unknown_epic(self):
         from prism_factory.errors import NotFound

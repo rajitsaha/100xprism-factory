@@ -7,7 +7,8 @@ import itertools
 from dataclasses import replace
 from pathlib import Path
 
-from prism_factory.github import MARKER_RE, CheckRun, GitHubTimeout, Issue, PullRequest
+from prism_factory.errors import FactoryError
+from prism_factory.github import MARKER_RE, CheckRun, Commit, GitHubTimeout, Issue, PullRequest
 
 
 def fake_sha(*parts: object) -> str:
@@ -32,8 +33,13 @@ class FakeGitHub:
         self.calls: list[tuple] = []
         self.candidates: dict[int, str] = {}
         self.target_commits: dict[str, set[str]] = {}
+        self.commits: dict[str, Commit] = {}  # explicit commits; others get a tree derived from their SHA
         self.fail_next: dict[str, Exception] = {}
         self.timeout_after_create: set[str] = set()
+        self.changed_files: dict[int, list[tuple[str, int, int]]] = {}
+        self.merged_by_factory: list[tuple[int, str]] = []
+        self.comments: list[tuple[int, str]] = []
+        self.stale_bases: set[int] = set()  # PRs whose test merge GitHub has not rebuilt on the moved target yet
 
     # helpers
     def _maybe_fail(self, name: str) -> None:
@@ -110,11 +116,18 @@ class FakeGitHub:
         self._maybe_fail("check_runs")
         return list(self.checks.get(sha, []))
 
-    def candidate_checks(self, number: int):
+    def candidate_checks(self, number: int, head_sha: str | None = None):
         self._maybe_fail("candidate_checks")
         pr = self.prs[int(number)]
+        if head_sha is not None and pr.head_sha != head_sha:
+            return None, []
         candidate = self.candidates.get(pr.number) or fake_sha("candidate", pr.number, pr.head_sha)
-        return candidate, list(self.checks.get(candidate, []))
+        # Like GhCli: runs on the candidate first, then pull_request runs reported on the head.
+        return candidate, list(self.checks.get(candidate, [])) + list(self.checks.get(pr.head_sha, []))
+
+    def commit(self, sha: str) -> Commit | None:
+        self._maybe_fail("commit")
+        return self.commits.get(sha) or Commit(sha, fake_sha("tree", sha), [])
 
     def candidate(self, number: int) -> str:
         return self.candidate_checks(number)[0]
@@ -159,11 +172,36 @@ class FakeGitHub:
         self._maybe_fail("latest_review")
         return self.reviews.get((int(number), head_sha))
 
+    def pr_files(self, number: int) -> list[tuple[str, int, int]]:
+        self._maybe_fail("pr_files")
+        return list(self.changed_files.get(int(number), []))
+
+    def candidate_is_current(self, number: int, candidate_sha: str | None, base: str) -> bool:
+        self._maybe_fail("candidate_is_current")
+        current = self.candidates.get(int(number)) or fake_sha("candidate", number, self.prs[int(number)].head_sha)
+        return bool(candidate_sha) and candidate_sha == current and int(number) not in self.stale_bases
+
+    def merge_pr(self, number: int, *, head_sha: str) -> None:
+        self._maybe_fail("merge_pr")
+        pr = self.prs[int(number)]
+        if pr.state != "OPEN" or pr.head_sha != head_sha:
+            raise FactoryError("github_error", "Head branch was modified. Review and try the merge again.")
+        self.merged_by_factory.append((int(number), head_sha))
+        self.merge(int(number))
+        self.prs[int(number)] = replace(self.prs[int(number)], merged_by=self.login)
+
+    def comment_pr(self, number: int, body: str) -> None:
+        self._maybe_fail("comment_pr")
+        self.comments.append((int(number), body))
+
     # test controls ("the human")
     def merge(self, number: int, *, base: str | None = None, files: dict[str, str] | None = None,
               merge_sha: str | None = None) -> str:
         pr = self.prs[number]
         sha = merge_sha or fake_sha("merge", number, pr.head_sha)
+        # The merge builds what GitHub's current candidate holds (the target as it is now).
+        current = self.candidates.get(number) or fake_sha("candidate", number, pr.head_sha)
+        self.commits[sha] = Commit(sha, self.commit(current).tree, [current, pr.head_sha])
         contents = dict(self.branch_files.get(pr.head_ref, {}))
         contents.update(files or {})
         for path, content in contents.items():

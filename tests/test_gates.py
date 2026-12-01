@@ -8,6 +8,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from fakes import FakeGitHub
 from support import git
@@ -22,14 +23,16 @@ from prism_factory.plan import publish_plan, save_draft, sync_plan
 
 class GatesTestCase(RunnerTestCase):
     sandbox = PassThroughSandbox()
-    policy = {"required_checks": ["test"], "regression_checks": ["test"], "fix_budget": 2}
+    policy = {"required_checks": ["test"], "regression_checks": ["test"], "fix_budget": 2, "merge": "human"}
+    plan_changes: dict = {}
 
     def setUp(self):
         super().setUp()
         # Re-plan with an explicit policy (the base fixture approved the default one).
         self.gh = FakeGitHub(REPO)
         self.store.conn.execute("DELETE FROM external_actions")
-        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(policy=self.policy), confirm_repo=REPO)
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(policy=self.policy, **self.plan_changes),
+                   confirm_repo=REPO)
         publish_plan(self.store, self.gh, self.lock, repo=REPO, root=self.main, epic_id="EPIC-2")
         self.gh.merge(next(iter(self.gh.prs)))
         sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-2")
@@ -519,13 +522,130 @@ class OwnerControlTests(GatesTestCase):
                 with self.assertRaises(Conflict):
                     self.runner.start_attempt(self.T1)
 
+    def outside_push(self, task):
+        """A human pushes a real commit to the PR branch outside Factory."""
+        base = task["pr_head_sha"]
+        tree = git(self.main, "rev-parse", f"{base}^{{tree}}")
+        sha = subprocess.run(["git", "-C", str(self.main), "-c", "user.name=h", "-c", "user.email=h@x",
+                              "commit-tree", tree, "-p", base, "-m", "human tweak during pause"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        self.gh.push_head(task["pr_number"], sha)
+        return sha
+
     def test_resume_after_head_change_during_pause(self):
         task = self.to_awaiting_merge()
         self.assert_paused_after_exit()
-        self.gh.push_head(task["pr_number"], "d" * 40)
+        self.outside_push(task)
         out = self.gates.resume(self.T1)
         self.assertEqual(out["state"], "reviewing")
         self.assertIsNone(self.state()["pause_requested_at"])
+
+    def test_resume_after_pr_head_change_reviews_the_current_head(self):
+        task = self.to_awaiting_merge()
+        old_head = task["pr_head_sha"]
+        paused_attempt = self.gates.current_attempt(task)
+        self.assert_paused_after_exit()
+        new_head = self.outside_push(task)
+        out = self.gates.resume(self.T1)
+        # A new owned attempt and a reviewer pinned to the head GitHub shows now.
+        self.assertEqual(out["state"], "reviewing")
+        self.assertEqual(out["head"], new_head)
+        self.assertIn("reviewer", out)
+        attempt = self.gates.current_attempt(self.state())
+        self.assertNotEqual(attempt["id"], paused_attempt["id"])
+        self.assertEqual((attempt["status"], attempt["base_sha"], attempt["head_sha"]), ("active", new_head, new_head))
+        inv = self.store.conn.execute("SELECT * FROM invocations WHERE id = ?", (out["reviewer"],)).fetchone()
+        self.assertEqual((inv["role"], inv["attempt_id"]), ("reviewer", attempt["id"]))
+        self.assertEqual(json.loads(inv["context"])["review_sha"], new_head)
+        self.assertEqual(self.state()["pr_head_sha"], new_head)
+        self.assertIsNone(self.state()["approved_head_sha"], "the old approval does not carry to the new head")
+        old_review = self.store.conn.execute("SELECT result FROM evidence WHERE kind = 'review' AND sha = ?",
+                                             (old_head,)).fetchone()[0]
+        self.assertEqual(old_review, "stale")
+        self.assertEqual(self.gh.prs[task["pr_number"]].head_sha, new_head, "Factory republished no old head")
+        # The review is accepted for the current head and the task moves on to its CI.
+        out = self.step()
+        self.assertEqual(out["state"], "waiting_ci", out)
+        self.assertEqual(self.gates._review_result(self.state(), new_head), "pass")
+        self.assertEqual(self.pass_ci()["state"], "awaiting_human_merge")
+        self.assertEqual(self.state()["approved_head_sha"], new_head)
+
+    def test_resume_of_an_interrupted_review_starts_a_new_reviewer_on_the_same_head(self):
+        self.review_mode = "hang"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        self.assertIn("reviewer", self.step())
+        head = self.state()["pr_head_sha"]
+        self.assert_paused_after_exit()
+        self.review_mode = None
+        out = self.gates.resume(self.T1)
+        self.assertEqual((out["state"], out["head"]), ("reviewing", head))
+        self.assertEqual(self.gates.current_attempt(self.state())["status"], "active")
+        self.assertEqual(self.step()["state"], "waiting_ci")
+
+    def test_reviewing_task_without_a_live_attempt_is_reviewed_on_advance(self):
+        from prism_factory import credentials
+
+        task = self.to_awaiting_merge()
+        self.assert_paused_after_exit()
+        new_head = self.outside_push(task)
+        refusal = Conflict("claude_login_missing", "No Claude login.")
+        with mock.patch.object(credentials, "session_login", side_effect=refusal):
+            out = self.gates.resume(self.T1)
+        self.assertEqual((out["state"], out["held"]), ("reviewing", "claude_login_missing"))
+        self.assertEqual(self.gates.current_attempt(self.state())["status"], "abandoned", "nothing was reserved")
+        out = self.gates.advance(self.T1)  # the login is back: the next advance reviews the current head
+        self.assertEqual((out["state"], out["head"]), ("reviewing", new_head))
+        self.assertIn("reviewer", out)
+
+    def test_resume_that_moved_the_task_is_applied_even_if_a_follow_up_step_fails(self):
+        from prism_factory.github import GitHubTimeout
+
+        for failure in (GitHubTimeout("checks timed out"), Conflict("worktree_dirty", "dirty clone"),
+                        Conflict("session_failed_to_start", "no session")):
+            with self.subTest(code=failure.code):
+                self.kill_all()
+                self.tearDown()
+                self.setUp()
+                task = self.to_awaiting_merge()
+                self.assert_paused_after_exit()
+                new_head = self.outside_push(task)
+                target = "evaluate" if isinstance(failure, GitHubTimeout) else "review_current_head"
+                with mock.patch.object(self.gates, target, side_effect=failure):
+                    out = self.gates.resume(self.T1)
+                # The task left paused, so the resume happened; the failed step is held, not raised.
+                state = "awaiting_human_merge" if target == "evaluate" else "reviewing"
+                self.assertEqual((out["state"], out["resumed"], out["held"]), (state, True, failure.code))
+                self.assertEqual(self.state()["state"], state)
+                self.assertIsNone(self.state()["paused_from"])
+                self.assertTrue(any(e["type"] == "task.resume_follow_up_held" for e in self.store.events()))
+                for _ in range(2):  # later advances finish the step: observe the new head, then review it
+                    out = self.gates.advance(self.T1)
+                    if "reviewer" in out:
+                        break
+                self.assertEqual((out["state"], out["head"]), ("reviewing", new_head))
+                self.assertIn("reviewer", out)
+
+    def test_refused_retry_records_no_authorization(self):
+        from prism_factory import credentials
+
+        task = self.to_pr()
+        self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], base="release")
+        self.gates.advance(self.T1)
+        self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], base="main")
+        self.assertEqual(self.state()["state"], "blocked")
+        self.outside_push(self.state())
+        refusal = Conflict("claude_login_missing", "No Claude login.")
+        for _ in range(2):
+            with mock.patch.object(credentials, "session_login", side_effect=refusal):
+                with self.assertRaises(Conflict):
+                    self.gates.authorize_retry(self.T1, owner="checkout-team")
+        authorized = [e for e in self.store.events() if e["type"] == "task.retry_authorized"]
+        self.assertEqual(authorized, [], "a refused retry writes nothing")
+        self.assertEqual(self.state()["pr_head_sha"], task["pr_head_sha"], "nor marks the review stale")
+        out = self.gates.authorize_retry(self.T1, owner="checkout-team")
+        self.assertEqual(out["reason"], "owner_retry")
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "task.retry_authorized"]), 1)
 
     def test_resume_after_human_merge_during_pause_uses_observed_sha(self):
         task = self.to_awaiting_merge()
@@ -774,6 +894,118 @@ class CiBindingTests(GatesTestCase):
         self.assertEqual(brief.count("+card status"), 2, "both the original and the fix commits are reviewed")
 
 
+class CandidateCiBindingTests(GatesTestCase):
+    """candidate-ci-binding: CI evidence is bound to the exact merge candidate."""
+
+    def test_ci_evidence_is_read_for_the_candidate_sha(self):
+        task = self.to_pr()
+        cand = self.gh.candidate(task["pr_number"])
+        # A passing run on some other commit is not evidence.
+        self.gh.set_checks("f" * 40, test="success")
+        self.assertEqual(self.gates.evaluate(self.T1)["state"], "waiting_ci")
+        self.gh.set_checks(cand, test="success")
+        out = self.gates.evaluate(self.T1)
+        self.assertEqual((out["state"], out["candidate"]), ("awaiting_human_merge", cand))
+        rows = self.store.conn.execute("SELECT sha, sha_kind FROM evidence WHERE kind = 'ci' AND result = 'pass'"
+                                       ).fetchall()
+        self.assertEqual({(r["sha"], r["sha_kind"]) for r in rows}, {(cand, "candidate")})
+        approval = self.store.conn.execute(
+            "SELECT payload FROM events WHERE type = 'task.state' AND payload LIKE '%review_and_ci_passed%'"
+            " ORDER BY seq DESC LIMIT 1").fetchone()
+        payload = json.loads(approval["payload"])
+        self.assertEqual((payload["approved_head_sha"], payload["candidate_sha"]), (task["pr_head_sha"], cand))
+
+    def test_runs_on_other_commits_are_ignored_and_candidate_runs_bind_exactly(self):
+        from prism_factory.github import CheckRun
+
+        task = self.to_pr()
+        cand, head = self.gh.candidate(task["pr_number"]), task["pr_head_sha"]
+        self.store.conn.execute("UPDATE tasks SET candidate_since = '2026-11-30T10:03:00Z' WHERE id = ?", (task["id"],))
+        t = self.gates.task(self.T1)
+
+        def run(sha, started):
+            return [CheckRun("test", "completed", "success", sha, "u", "1", started, "github-actions")]
+
+        # Some other commit: never evidence, whatever its timing.
+        self.assertEqual(self.gates._ci(t, cand, run("9" * 40, "2026-11-30T10:04:00Z"), ["test"], head=head)["status"],
+                         "pending")
+        # The head (pull_request runs): only after the candidate was observed.
+        self.assertEqual(self.gates._ci(t, cand, run(head, "2026-11-30T10:00:00Z"), ["test"], head=head)["status"],
+                         "pending")
+        self.assertEqual(self.gates._ci(t, cand, run(head, "2026-11-30T10:04:00Z"), ["test"], head=head)["status"],
+                         "pass")
+        # The candidate SHA itself is bound exactly, regardless of when it started.
+        self.store.conn.execute("DELETE FROM evidence WHERE kind = 'ci'")
+        self.assertEqual(self.gates._ci(t, cand, run(cand, "2026-11-30T10:00:00Z"), ["test"], head=head)["status"],
+                         "pass")
+
+    def test_base_only_change_rejects_the_old_candidates_ci(self):
+        task = self.to_awaiting_merge()
+        old = task["candidate_sha"]
+        new = self.gh.move_base(task["pr_number"])  # target moved; head unchanged
+        self.gh.checks[new] = list(self.gh.checks[old])  # old green runs re-reported: still old evidence
+        out = self.gates.evaluate(self.T1)
+        self.assertEqual(out["state"], "waiting_ci")
+        task = self.state()
+        self.assertEqual(task["candidate_sha"], new)
+        self.assertIsNone(task["approved_head_sha"], "the approval no longer stands")
+        stale = self.store.conn.execute("SELECT result FROM evidence WHERE kind = 'ci' AND sha = ?", (old,)).fetchall()
+        self.assertTrue(stale and all(r["result"] == "stale" for r in stale))
+        # A merge now, before CI on the new candidate passes, is not verified.
+        self.gh.merge(task["pr_number"])
+        out = self.gates.advance(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "unverified_merge"))
+
+    def test_merge_between_polling_ticks_after_base_move_is_rejected(self):
+        task = self.to_awaiting_merge()
+        # The target moves and the human merges before Factory polls again:
+        # Factory never saw the new candidate, but the merged tree is not what CI passed.
+        self.gh.move_base(task["pr_number"])
+        self.gh.merge(task["pr_number"])
+        out = self.gates.advance(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "unverified_merge"))
+        self.assertIn("does not match the approved candidate", self.state()["blocked_decision"])
+        with self.assertRaises(Conflict):
+            self.runner.start_attempt(self.T3)
+
+    def test_merge_of_the_approved_candidate_is_verified(self):
+        task = self.to_awaiting_merge()
+        sha = self.gh.merge(task["pr_number"])
+        self.assertEqual(self.gh.commit(sha).tree, self.gh.commit(task["candidate_sha"]).tree)
+        self.assertEqual(self.gates.advance(self.T1)["state"], "merged_waiting_regression")
+
+    def test_gh_cli_only_returns_a_candidate_built_from_the_expected_head(self):
+        from unittest import mock
+
+        from prism_factory.github import CheckRun, GhCli
+
+        head, cand, old_head = "a" * 40, "c" * 40, "b" * 40
+        gh = GhCli("example/checkout")
+        pull = {"merge_commit_sha": cand, "head": {"sha": head}}
+        runs = {cand: [CheckRun("test", "completed", "success", cand, "u1", "1", "t", "github-actions")],
+                head: [CheckRun("test", "completed", "success", head, "u2", "2", "t", "github-actions")]}
+
+        def fake_json(args):
+            path = args[1]
+            if path.endswith("/pulls/7"):
+                return pull
+            if path.endswith(f"/git/commits/{cand}"):
+                return {"sha": cand, "tree": {"sha": "t" * 40}, "parents": [{"sha": "d" * 40}, {"sha": parent}]}
+            raise AssertionError(path)
+
+        with mock.patch.object(gh, "_json", side_effect=fake_json), \
+                mock.patch.object(gh, "check_runs", side_effect=lambda sha: list(runs.get(sha, []))):
+            parent = head
+            got, found = gh.candidate_checks(7, head_sha=head)
+            self.assertEqual(got, cand)
+            self.assertEqual([r.head_sha for r in found], [cand, head], "candidate runs first")
+            # The caller observed another head: no candidate.
+            self.assertEqual(gh.candidate_checks(7, head_sha=old_head), (None, []))
+            # GitHub has not recomputed the test merge yet (it merges an earlier head).
+            parent = old_head
+            self.assertEqual(gh.candidate_checks(7, head_sha=head), (None, []))
+
+
 class CiBindingHardeningTests(GatesTestCase):
     def test_empty_candidate_in_between_does_not_reopen_old_runs(self):
         from unittest import mock
@@ -785,9 +1017,13 @@ class CiBindingHardeningTests(GatesTestCase):
         new_cand = self.gh.move_base(task["pr_number"])
         self.gates.evaluate(self.T1)
         self.assertIsNotNone(self.state()["candidate_since"], "only a head change clears candidate_since")
-        # A run that started before the base moved never counts for the new candidate.
-        self.gh.set_checks(new_cand, test="success", started_at="2000-01-01T00:00:00Z")
+        # A pull_request run (reported on the head) that started before the base
+        # moved never counts for the new candidate.
+        self.gh.set_checks(task["pr_head_sha"], test="success", started_at="2000-01-01T00:00:00Z")
         self.assertEqual(self.gates.evaluate(self.T1)["state"], "waiting_ci")
+        # One reported on the new candidate SHA itself is bound to it exactly.
+        self.gh.set_checks(new_cand, test="success", started_at="2000-01-01T00:00:00Z")
+        self.assertEqual(self.gates.evaluate(self.T1)["state"], "awaiting_human_merge")
 
     def test_timestamps_compare_as_instants(self):
         from prism_factory.github import CheckRun
@@ -833,13 +1069,36 @@ class MergeConflictTests(GatesTestCase):
         self.assertEqual((out["state"], out["reason"]), ("running", "merge_conflict"))
         tip = git(self.main, "rev-parse", "origin/main")
         inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
-        self.assertIn(f"Merge `{tip}`", (Path(inbox) / "brief.md").read_text())
+        brief = (Path(inbox) / "brief.md").read_text()
+        self.assertIn(f"Merge `{tip}`", brief)
+        self.assertIn("FULL test suite", brief)
         ev = self.store.conn.execute("SELECT check_id, result FROM evidence WHERE check_id = 'merge_conflict'").fetchone()
         self.assertEqual(tuple(ev), ("merge_conflict", "fail"))
         again = self.gates._conflict(self.gates.task(self.T1), self.gh.prs[number],
                                     self.gates.doc(self.gates.task(self.T1)))
         self.assertEqual(again["note"], "conflict already being fixed")
-        self.assertEqual(self.state()["fix_attempts"], 1)
+        self.assertEqual(self.state()["fix_attempts"], 0, "a conflict does not spend the fix budget")
+
+    def test_a_conflict_is_resolved_even_after_the_fix_budget_is_spent(self):
+        task = self.to_pr()
+        number = task["pr_number"]
+        self.store.conn.execute("UPDATE tasks SET fix_attempts = 2 WHERE task_id = ?", (self.T1,))
+        self.gh.prs[number] = replace(self.gh.prs[number], mergeable="CONFLICTING")
+        out = self.gates.evaluate(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("running", "merge_conflict"))
+        self.assertEqual(self.state()["fix_attempts"], 2)
+
+    def test_the_conflict_budget_bounds_automatic_resolutions(self):
+        task = self.to_pr()
+        number = task["pr_number"]
+        with self.store.transaction() as conn:
+            for i in range(5):
+                conn.execute("INSERT INTO ci_failures (task_pk, check_name, sha, run_id, kind, action, created_at)"
+                             " VALUES (?, 'merge_conflict', ?, ?, 'candidate', 'seen', 'x')",
+                             (task["id"], f"{i}" * 40, f"tip{i}"))
+        self.gh.prs[number] = replace(self.gh.prs[number], mergeable="CONFLICTING")
+        out = self.gates.evaluate(self.T1)
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "conflict_budget_exhausted"))
 
 
 if __name__ == "__main__":

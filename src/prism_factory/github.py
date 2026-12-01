@@ -17,6 +17,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import quote
 
 from .errors import Conflict, FactoryError
 
@@ -78,6 +79,13 @@ class CheckRun:
     app: str | None = None         # producing GitHub App slug, e.g. github-actions
 
 
+@dataclass
+class Commit:
+    sha: str
+    tree: str
+    parents: list[str] = field(default_factory=list)
+
+
 class GitHub(Protocol):
     def viewer(self) -> str: ...
 
@@ -106,11 +114,21 @@ class GitHub(Protocol):
 
     def set_deployment_status(self, deployment_id: int, *, state: str, description: str) -> None: ...
 
-    def candidate_checks(self, number: int) -> tuple[str | None, list[CheckRun]]: ...
+    def candidate_checks(self, number: int, head_sha: str | None = None) -> tuple[str | None, list[CheckRun]]: ...
+
+    def commit(self, sha: str) -> Commit | None: ...
 
     def commit_in_branch(self, sha: str, branch: str) -> bool: ...
 
     def latest_review(self, number: int, head_sha: str) -> str | None: ...
+
+    def pr_files(self, number: int) -> list[tuple[str, int, int]]: ...
+
+    def candidate_is_current(self, number: int, candidate_sha: str | None, base: str) -> bool: ...
+
+    def merge_pr(self, number: int, *, head_sha: str) -> None: ...
+
+    def comment_pr(self, number: int, body: str) -> None: ...
 
 
 _SAFE_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.?(?:/|$))[A-Za-z0-9._/-]+$")
@@ -246,24 +264,85 @@ class GhCli:
         states = [r["state"] for r in reviews if r.get("commit_id") == head_sha and r.get("state") != "COMMENTED"]
         return states[-1] if states else None
 
+    def pr_files(self, number: int) -> list[tuple[str, int, int]]:
+        """Each changed path of the PR as ``(path, additions, deletions)``; a rename lists both paths."""
+        pages = self._json(["api", "--paginate", "--slurp", f"repos/{self.slug}/pulls/{int(number)}/files?per_page=100"])
+        rows = [r for page in pages or [] for r in (page if isinstance(page, list) else [page])]
+        files = []
+        for r in rows:
+            files.append((r["filename"], int(r.get("additions") or 0), int(r.get("deletions") or 0)))
+            if r.get("previous_filename"):  # a rename also changes its old path (e.g. moving a workflow away)
+                files.append((r["previous_filename"], 0, 0))
+        return files
+
+    def candidate_is_current(self, number: int, candidate_sha: str | None, base: str) -> bool:
+        """True when ``candidate_sha`` is still GitHub's test merge and was built on ``base``'s current tip."""
+        if not candidate_sha:
+            return False
+        data = self._json(["api", f"repos/{self.slug}/pulls/{int(number)}"]) or {}
+        if data.get("merge_commit_sha") != candidate_sha:
+            return False
+        tip = ((self._json(["api", f"repos/{self.slug}/branches/{quote(base, safe='')}"]) or {}).get("commit")
+               or {}).get("sha")
+        commit = self.commit(candidate_sha)
+        return bool(tip and commit and commit.parents and commit.parents[0] == tip)
+
+    def merge_pr(self, number: int, *, head_sha: str) -> None:
+        """Squash-merge exactly ``head_sha``; ``--admin`` bypasses branch protection's review requirement."""
+        if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+            raise Conflict("invalid_sha", f"Refusing to merge an invalid head {head_sha!r}.")
+        self._run(["pr", "merge", str(int(number)), "--repo", self.slug, "--squash", "--admin",
+                   "--match-head-commit", head_sha])
+
+    def comment_pr(self, number: int, body: str) -> None:
+        self._run(["pr", "comment", str(int(number)), "--repo", self.slug, "--body-file", "-"], stdin=body)
+
     def check_runs(self, sha: str) -> list[CheckRun]:
         data = self._json(["api", f"repos/{self.slug}/commits/{sha}/check-runs?per_page=100"]) or {}
         return [CheckRun(r["name"], r["status"], r.get("conclusion"), r["head_sha"], r.get("html_url", ""),
                          str(r.get("id")), r.get("started_at"), (r.get("app") or {}).get("slug"))
                 for r in data.get("check_runs", [])]
 
-    def candidate_checks(self, number: int) -> tuple[str | None, list[CheckRun]]:
-        """The PR's current merge candidate and the checks reported for it.
+    def candidate_checks(self, number: int, head_sha: str | None = None) -> tuple[str | None, list[CheckRun]]:
+        """The PR's current merge candidate and the checks that can be evidence for it.
 
         GitHub computes a test merge commit (``merge_commit_sha``) for an open
-        PR; Actions ``pull_request`` runs build that candidate and report their
-        check runs on the PR head. A new candidate (base moved) or head yields a
-        new candidate SHA, which invalidates earlier CI evidence.
+        PR. It is computed asynchronously, so a candidate is returned only when
+        it is a merge of the expected head (``head_sha``, the head the caller
+        observed); otherwise ``(None, [])`` and CI stays pending.
+
+        Runs reported on the candidate SHA itself (merge-queue / candidate
+        workflows) come first and are bound exactly. Actions ``pull_request``
+        runs build the candidate but report on the PR head; those are returned
+        too and the gate accepts them only by the candidate's observation time.
         """
         data = self._json(["api", f"repos/{self.slug}/pulls/{int(number)}"]) or {}
         candidate = data.get("merge_commit_sha")
         head = (data.get("head") or {}).get("sha")
-        return candidate, (self.check_runs(head) if head else [])
+        if not candidate or not head or (head_sha is not None and head != head_sha):
+            return None, []
+        commit = self.commit(candidate)
+        if commit is None or head not in commit.parents[1:]:
+            return None, []  # a stale test merge of an earlier head
+        runs = self.check_runs(candidate)
+        seen = {r.run_id for r in runs}
+        runs += [r for r in self.check_runs(head) if r.run_id not in seen]
+        return candidate, runs
+
+    def commit(self, sha: str) -> Commit | None:
+        """Tree and parents of a commit (None if GitHub does not know it)."""
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha or ""):
+            return None
+        try:
+            data = self._json(["api", f"repos/{self.slug}/git/commits/{sha}"]) or {}
+        except FactoryError as exc:
+            if "404" in exc.message or "Not Found" in exc.message or "422" in exc.message:
+                return None
+            raise
+        tree = (data.get("tree") or {}).get("sha")
+        if not tree:
+            return None
+        return Commit(data.get("sha") or sha, tree, [p["sha"] for p in data.get("parents") or []])
 
     def commit_in_branch(self, sha: str, branch: str) -> bool:
         data = self._json(["api", f"repos/{self.slug}/compare/{branch}...{sha}"]) or {}

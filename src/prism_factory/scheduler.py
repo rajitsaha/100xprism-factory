@@ -2,6 +2,8 @@
 
 Every tick:
 
+0. **Owner actions** submitted while this controller holds the lock (pause,
+   resume, cancel, retry) are applied first, in order, under the lock.
 1. **Reconcile** before scheduling anything: accept handoffs saved while the
    controller was down, settle owned sessions, expire stale leases, finish
    interrupted cleanups, and re-read GitHub for every task with a PR.
@@ -22,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .errors import Conflict
+from .errors import Conflict, FactoryError
 from .plan import load_revision
 from .runner import ENVIRONMENT_REFUSALS
 from .store import Store
@@ -36,6 +38,10 @@ def _overlap(a: list[str], b: list[str]) -> bool:
 
     return any(norm(x).startswith(norm(y)) or norm(y).startswith(norm(x)) for x in a for y in b)
 
+
+# GitHub failures that a later tick can get past (a network blip, a rate limit, an outage).
+TRANSIENT_GITHUB = ("github_error", "github_timeout")
+MAX_FAILED_TICKS = 20
 
 class Scheduler:
     def __init__(self, store: Store, gates, *, repo: str, epic_id: str, lock):
@@ -145,13 +151,25 @@ class Scheduler:
             return exc.code
         return None
 
+    def apply_owner_requests(self) -> list[dict]:
+        """Apply owner actions submitted by other processes while this controller holds the lock."""
+        from .owner import apply_pending
+
+        return apply_pending(self.store, self.gates, self.lock)
+
     def tick(self) -> dict:
         self.lock.require()
+        owner = self.apply_owner_requests()
         hold = self._launch_hold()
         summary: dict = {"reconcile": self.reconcile(), "advanced": {}, "launched": [], "skipped": {}}
+        if owner:
+            summary["owner_requests"] = owner
         if hold:
             summary["held"] = hold
         self.runner.enforce_timeouts()
+        idle = self.runner.enforce_idle()
+        if idle:
+            summary["idle"] = idle
         for row in self.tasks():
             if row["state"] in ("running", "reviewing", "waiting_ci", "awaiting_human_merge",
                                 "merged_waiting_regression") or row["pause_requested_at"]:
@@ -159,6 +177,11 @@ class Scheduler:
                     summary["advanced"][row["task_id"]] = self.gates.advance(row["task_id"])["state"]
                 except Conflict as exc:
                     summary["skipped"][row["task_id"]] = exc.code
+                except FactoryError as exc:
+                    if exc.code not in TRANSIENT_GITHUB:
+                        raise
+                    summary["skipped"][row["task_id"]] = exc.code
+        self._merge_pass(summary)
         for task_id in [] if hold else self.ready():
             try:
                 attempt = self.runner.start_attempt(task_id, reserve=self._reserve)
@@ -178,6 +201,31 @@ class Scheduler:
         summary["blockers"] = self.blockers()
         return summary
 
+    def _merge_pass(self, summary: dict) -> None:
+        """EXEC-03: decide who merges each approved head; Factory merges at most one PR per tick.
+
+        After a merge the target moves, so the other open PRs get a new candidate and rerun CI
+        before their own decision.
+        """
+        merged = False
+        for row in self.tasks():
+            if row["state"] != "awaiting_human_merge":
+                continue
+            try:
+                result = self.gates.merge_step(row["task_id"], allow_merge=not merged)
+            except FactoryError as exc:
+                if not isinstance(exc, Conflict) and exc.code not in TRANSIENT_GITHUB:
+                    raise
+                summary["skipped"][row["task_id"]] = exc.code
+                continue
+            if not result:
+                continue
+            if result["outcome"] == "merged":
+                merged = True
+                summary.setdefault("merged", []).append(f"{row['task_id']} (#{result['pr']})")
+            elif result["outcome"] == "human" and result.get("fresh"):
+                summary.setdefault("needs_merge", {})[row["task_id"]] = result["reasons"]
+
     def done(self) -> bool:
         return all(r["state"] in ("verified", "cancelled") for r in self.tasks())
 
@@ -185,9 +233,20 @@ class Scheduler:
             on_tick: Callable[[int, dict], None] | None = None) -> dict:
         """Tick until every task is verified or cancelled (or ``max_ticks``)."""
         ticks = 0
+        failed = 0
         last: dict = {}
         while True:
-            last = self.tick()
+            try:
+                last = self.tick()
+                failed = 0
+            except FactoryError as exc:
+                # One unreachable GitHub call must not end the run; a long outage still does.
+                failed += 1
+                if exc.code not in TRANSIENT_GITHUB or failed >= MAX_FAILED_TICKS:
+                    raise
+                last = {"error": f"{exc.code}: {exc.message}", "failed_ticks": failed,
+                        "states": {r["task_id"]: r["state"] for r in self.tasks()}, "launched": [],
+                        "blockers": self.blockers()}
             ticks += 1
             if on_tick is not None:
                 on_tick(ticks, last)
