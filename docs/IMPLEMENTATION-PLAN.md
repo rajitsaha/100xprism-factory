@@ -23,7 +23,7 @@ Every task below has its code and automated tests on `main`, and CI runs them on
 | T09 · Staging drill and cleanup | `release.py`, `cleanup.py` | `test_release.py`, `test_cleanup.py` |
 | T10 · PostgreSQL | `pg.py`, `migrations/postgres/` | `test_postgres.py` |
 
-Distribution (PyPI, npm, and the release workflow) is described in [RELEASING.md](../RELEASING.md).
+Distribution (PyPI, GHCR, npm, and the release workflow) is described in [RELEASING.md](../RELEASING.md).
 
 ## Milestones
 

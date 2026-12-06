@@ -1,10 +1,10 @@
 # Factory design specification
 
-This specification defines the behavior of the `/factory` skill and the `100xprism-factory` CLI, from install and intake through execution, release, and cleanup. Release 0.1.0 implements it; the [implementation plan](IMPLEMENTATION-PLAN.md) maps each section to its code and tests. The [architecture](ARCHITECTURE.md) explains where state and authority live.
+The first milestone is a local, installable `/factory` skill that resolves the current repo, guides intake, and saves a draft for human review. This specification describes planned behavior. The [architecture](ARCHITECTURE.md) explains where state and authority live.
 
 ## SETUP-01 · Install the skill
 
-Install the CLI from PyPI (`pipx install 100xprism-factory` or `uv tool install 100xprism-factory`) or npm (`npm install -g 100xprism-factory`), or from a checkout for an unreleased revision ([runbook](RUNBOOK.md#1--install)). Each route exposes `100xprism-factory` on `PATH`. The npm package bundles the same pure-Python source and runs it with a local Python 3.11+.
+Install a release with `pipx install 100xprism-factory` (the [runbook](RUNBOOK.md#1--install) lists the npm and container channels). Bootstrap the CLI from a checked-out revision with `pipx install .`, or with `uv tool install .` or a virtualenv `pip install .` where pipx is unavailable ([runbook](RUNBOOK.md#1--install)). The package exposes `100xprism-factory`. This is a proposed bootstrap for the demo.
 
 ```bash
 100xprism-factory install
@@ -55,7 +55,7 @@ Use `/factory-dev` because an installed personal `/factory` can take precedence 
 
 Trim outer whitespace only for classification. An ID occupies the entire input and matches ASCII case-insensitive `^(EPIC|TASK)-[1-9][0-9]*$`. Normalize a matched ID to uppercase. A single token beginning with either reserved prefix that fails this pattern returns `invalid_input` with exit 2. A valid ID absent from the current repo returns `not_found` with exit 4. If the first token is a valid ID followed by more text, as in `TASK-107 continue`, return `ambiguous_input` with exit 2. The skill asks the user to enter the ID alone or restate the feature request. Other multiword descriptions, such as `Task-based retry for checkout`, are feature text. Preserve the original multiline description and pass it on stdin. Malformed or missing IDs prompt for a corrected ID or repo. None of these errors creates a draft or launches a worker.
 
-### CLI contract for intake and drafts
+### CLI contract for the first milestone
 
 | Command | Input | Result |
 |---|---|---|

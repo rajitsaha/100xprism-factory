@@ -27,7 +27,7 @@ class Controller:
 
 @contextlib.contextmanager
 def open_controller(ctx, repo_path: str, *, launcher: str = "headless", open_store=None, github=None,
-                    idle_timeout: int | None = None):
+                    idle_timeout: int | None = None, session_timeout: int | None = None):
     """Resolve the repo, take the repo-keyed lock, and build the controller."""
     from . import sessions
     from .gates import Gates
@@ -47,9 +47,12 @@ def open_controller(ctx, repo_path: str, *, launcher: str = "headless", open_sto
         else:
             raise Conflict("invalid_launcher", f"Unknown launcher {launcher!r}; use headless or iterm.")
         gh = github or ctx.github or GhCli(repo.slug)
+        limits = {} if idle_timeout is None else {"idle_timeout": idle_timeout}
+        if session_timeout is not None:
+            # The lease must outlive the session it covers, or a long session's handoff is stale.
+            limits.update(session_timeout=session_timeout, lease_seconds=max(3600, session_timeout))
         runner = Runner(store, repo=repo.canonical, root=Path(repo.root), lock=lock, launcher=chosen,
-                        sandbox=getattr(ctx, "sandbox", None), command=getattr(ctx, "command", None),
-                        **({} if idle_timeout is None else {"idle_timeout": idle_timeout}))
+                        sandbox=getattr(ctx, "sandbox", None), command=getattr(ctx, "command", None), **limits)
         gates = Gates(store, gh, runner, repo=repo.canonical, root=Path(repo.root), lock=lock)
         yield Controller(repo, store, lock, runner, gates, gh)
     finally:

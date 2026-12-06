@@ -41,4 +41,4 @@ The automated suite runs with a temporary home, disposable Git fixtures, a scrip
 
 ## Release
 
-Maintainers publish to PyPI and npm by pushing a `vX.Y.Z` tag. [RELEASING.md](RELEASING.md) covers the one-time registry setup, the version bump, and recovery from a failed publish.
+Maintainers publish to PyPI, GHCR, and npm by pushing a `vX.Y.Z` tag. [RELEASING.md](RELEASING.md) covers the one-time registry setup, the version bump, and recovery from a failed publish.

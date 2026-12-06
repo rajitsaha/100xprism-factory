@@ -38,9 +38,11 @@ HANDOFF_SUFFIX = ".handoff.json"
 CHECKPOINT_SUFFIX = ".checkpoint.json"
 
 # Controller-side Git never runs hooks or an fsmonitor and ignores the
-# untracked cache.
+# untracked cache. It also never starts background maintenance: a detached
+# `git gc` after a fetch would keep writing packs into the operator's checkout
+# (or a task clone being removed) after the command that Factory ran has returned.
 HARDENED = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
-            "-c", "protocol.ext.allow=never")
+            "-c", "protocol.ext.allow=never", "-c", "gc.auto=0", "-c", "maintenance.auto=false")
 
 _sandbox = None  # the sandbox used for Git inside untrusted clones (default: the OS sandbox)
 

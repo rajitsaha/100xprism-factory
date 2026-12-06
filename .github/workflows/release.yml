@@ -1,7 +1,12 @@
 name: release
 
-# Push a tag vX.Y.Z on main to publish that version to PyPI and npm and create
-# the GitHub release. See RELEASING.md for the one-time registry setup.
+# Pushing a tag vX.Y.Z publishes that version to PyPI, GHCR, and npm, then
+# creates the GitHub release. One-time setup:
+#   PyPI: a trusted publisher for this repo, workflow release.yml, environment pypi
+#   npm:  an NPM_TOKEN repository secret that may publish 100xprism-factory
+# Nothing is published unless PyPI succeeds first. After fixing a failed job,
+# use "Re-run failed jobs" on the same run; do not move the tag.
+
 on:
   push:
     tags: ["v*.*.*"]
@@ -9,118 +14,158 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE: 100xprism-factory
+
 jobs:
   verify:
-    name: verify and build
+    name: verify tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Tag matches the package version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          declared="$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
+          if [ "$version" != "$declared" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match pyproject.toml version $declared"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Python, npm, and module versions agree
+        run: PYTHONPATH=src:tests python -m unittest test_packaging -v
+
+  build:
+    name: build distributions
+    needs: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.11"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-      - name: Versions agree with the tag
-        run: python scripts/check_version.py --tag "$GITHUB_REF_NAME"
-      - name: Enable the bubblewrap sandbox
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Unit tests
-        run: PYTHONPATH=src python -m unittest discover -s tests -p 'test_*.py'
-      - name: Build the wheel, sdist, and npm package
+          python-version: "3.12"
+      - name: Build and check
         run: |
           python -m pip install --upgrade pip build twine
-          python -m build --outdir dist
-          python -m twine check --strict dist/*
-          mkdir -p npm-dist
-          npm pack --pack-destination npm-dist
-      - name: Smoke-test both artifacts outside the checkout
+          python -m build
+          twine check --strict dist/*
+      - name: Install the wheel and run it outside the checkout
         run: |
-          scripts/smoke_install.sh wheel dist/*.whl
-          scripts/smoke_install.sh npm npm-dist/*.tgz
-      - uses: actions/upload-artifact@v4
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/venv/bin/$PACKAGE" --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: python-dist
+          name: dist
           path: dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: npm-dist
-          path: npm-dist/
+          if-no-files-found: error
 
   pypi:
     name: publish to PyPI
-    needs: verify
+    needs: [verify, build]
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/100xprism-factory/
+      url: https://pypi.org/project/100xprism-factory/${{ needs.verify.outputs.version }}/
     permissions:
-      id-token: write  # trusted publishing; no API token stored
+      id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: python-dist
+          name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+
+  docker:
+    name: publish image to GHCR
+    needs: [verify, pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ needs.verify.outputs.version }}
+            ghcr.io/${{ github.repository }}:latest
+      - name: Run the published image
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:${{ needs.verify.outputs.version }}
+        run: docker run --rm "$IMAGE" --version
 
   npm:
     name: publish to npm
-    needs: verify
+    needs: [verify, pypi]
     runs-on: ubuntu-latest
-    environment:
-      name: npm
-      url: https://www.npmjs.com/package/100xprism-factory
     permissions:
-      id-token: write  # npm provenance
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          name: npm-dist
-          path: npm-dist/
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Run the launcher against the published PyPI release
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          for attempt in $(seq 1 15); do
+            if out="$(node npm/bin/100xprism-factory.js --version)"; then
+              echo "$out"
+              echo "$out" | grep -q "\"version\": \"$VERSION\""
+              exit 0
+            fi
+            echo "PyPI does not serve $PACKAGE==$VERSION yet (attempt $attempt/15)"
+            sleep 20
+          done
+          exit 1
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish npm-dist/*.tgz --access public --provenance
+        run: npm publish --provenance --access public
 
   github-release:
     name: GitHub release
-    needs: [pypi, npm]
+    needs: [verify, pypi, docker, npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: artifacts/
-      - name: Release notes from CHANGELOG.md
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          awk -v v="$version" '
-            $0 ~ "^## \\[" v "\\]" { on = 1; next }
-            /^## \[/ { on = 0 }
-            on' CHANGELOG.md > notes.md
-          cat >> notes.md <<EOF
-
-          ## Install
-
-          \`\`\`bash
-          pipx install 100xprism-factory==${version}     # or: uv tool install 100xprism-factory==${version}
-          npm install -g 100xprism-factory@${version}
-          100xprism-factory install
-          \`\`\`
-          EOF
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: ${{ github.ref_name }}
-          body_path: notes.md
-          files: |
-            artifacts/python-dist/*
-            artifacts/npm-dist/*
+          name: dist
+          path: dist/
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

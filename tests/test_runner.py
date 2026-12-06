@@ -184,6 +184,47 @@ class SandboxEnforcementTests(RunnerTestCase):
         self.runner.accept_handoff(inv["id"])
         self.assertFalse(tmp.exists())
 
+    def test_package_caches_point_at_writable_dirs_outside_home(self):
+        # npm, uv, and pip default to caches under $HOME, which the policy protects.
+        attempt, inv = self.run_worker()
+        caches = json.loads((Path(inv["inbox"]) / "probe.json").read_text())["caches"]
+        root = Path(os.path.realpath(self.runner._invocation(inv["id"])["worktree_path"]))
+        self.assertEqual(set(caches), set(runner_mod.CACHE_ENV))
+        for name, sub in runner_mod.CACHE_ENV.items():
+            self.assertEqual(os.path.realpath(caches[name]["path"]), str(root / ".git" / "factory-cache" / sub), name)
+            self.assertTrue(caches[name]["writable"], name)
+        git = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True)
+        self.assertNotIn("factory-cache", git.stdout)  # inside .git: never part of the task's diff
+        self.runner.accept_handoff(inv["id"])
+        self.assertTrue((root / ".git" / "factory-cache" / "npm").is_dir())  # kept for the task's next attempt
+
+    def test_reviewer_caches_live_in_the_session_temp_dir(self):
+        self.assertEqual(runner_mod.session_cache_root("reviewer", self.main, Path("/tmp/factory-INV-x")),
+                         Path("/tmp/factory-INV-x/cache"))
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, Path("/tmp/factory-INV-x")),
+                         self.main / ".git" / "factory-cache")
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main / "no-git-here", Path("/tmp/t")),
+                         Path("/tmp/t/cache"))
+
+    def test_a_planted_symlink_in_the_clone_cache_is_never_followed(self):
+        # The controller creates cache dirs unsandboxed; an earlier session could leave a symlink.
+        outside = self.home / "outside"
+        outside.mkdir()
+        root = self.main / ".git" / "factory-cache"
+        fallback = Path("/tmp/factory-INV-y/cache")
+        root.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, fallback.parent), fallback)
+        root.unlink()
+        root.mkdir()
+        (root / "npm").symlink_to(outside, target_is_directory=True)
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, fallback.parent), fallback)
+        (root / "npm").unlink()
+        (root / "uv").write_text("a file, not a directory")
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, fallback.parent), fallback)
+        (root / "uv").unlink()
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, fallback.parent), root)
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_home_claude_config_and_git_config_are_not_writable(self):
         claude_home = self.home / ".claude"
         claude_home.mkdir()

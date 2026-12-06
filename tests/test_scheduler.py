@@ -15,7 +15,7 @@ from test_plan import ORIGIN, REPO, sample
 from prism_factory.context import Context
 from prism_factory.errors import Conflict
 from prism_factory.gates import Gates
-from prism_factory.plan import publish_plan, save_draft, sync_plan
+from prism_factory.plan import load_revision, publish_plan, save_draft, sync_plan
 from prism_factory.runner import Runner
 from prism_factory.scheduler import Scheduler, _overlap
 from prism_factory.store import ControllerLock
@@ -225,6 +225,24 @@ class IdleFlagTests(SchedulerTestCase):
             self.assertEqual(c.runner.idle_timeout, DEFAULT_IDLE_TIMEOUT)
         self.lock.acquire()
 
+    def test_session_minutes_reach_the_runner_with_a_lease_that_outlives_the_session(self):
+        import argparse
+
+        from support import git
+
+        from prism_factory import cli
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        self.lock.release()
+        ctx = Context(state_dir=self.state_root, github=self.gh, sandbox=self.runner.sandbox, command=self.command)
+        for minutes, timeout, lease in ((180, 10800, 10800), (30, 1800, 3600), (7.5, 450, 3600)):
+            args = argparse.Namespace(repo=str(self.main), launcher="headless", session_minutes=minutes)
+            with cli._open_controller(ctx, args) as c:
+                self.assertEqual((c.runner.session_timeout, c.runner.lease_seconds), (timeout, lease))
+        with cli._open_controller(ctx, argparse.Namespace(repo=str(self.main))) as c:
+            self.assertEqual((c.runner.session_timeout, c.runner.lease_seconds), (3600, 3600))
+        self.lock.acquire()
+
 
 class TickReportTests(SchedulerTestCase):
     def test_run_reports_every_tick(self):
@@ -300,6 +318,187 @@ class TickReportTests(SchedulerTestCase):
         self.assertEqual(tick_line(1, {}, {}), "factory: tick 1 · no tasks")
 
 
+class RevisionHoldTests(SchedulerTestCase):
+    """revision-invalidation: a re-approved revision that changes a requirement holds dependents and staging."""
+
+    def revise(self, text, **kw):
+        doc = sample(policy=self.policy)
+        doc["requirements"][0]["text"] = text
+        doc["tasks"] = [{**t, "id": tid, "depends_on": [self.A, self.B] if t["depends_on"] else []}
+                        for t, tid in zip(doc["tasks"], (self.A, self.B, self.C))]
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=doc, epic_id="EPIC-2")
+        pr = publish_plan(self.store, self.gh, self.lock, repo=REPO, root=self.main, epic_id="EPIC-2")["plan_pr"]
+        self.gh.merge(pr)
+        out = sync_plan(self.store, self.gh, self.lock, repo=REPO, epic_id="EPIC-2", **kw)
+        self.sched = Scheduler(self.store, self.gates, repo=REPO, epic_id="EPIC-2", lock=self.lock)
+        return out
+
+    def running_invocations(self):
+        return [r["id"] for r in self.store.conn.execute(
+            "SELECT id FROM invocations WHERE status IN ('starting', 'running')")]
+
+    def launch_hanging(self):
+        """A and B each have a live worker session when the revision is approved."""
+        self.mode = "hang"
+        self.assertEqual(self.sched.tick()["launched"], [self.A, self.B])
+        deadline = time.monotonic() + 10
+        while self.running_sessions() != {self.A, self.B} and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.running_sessions(), {self.A, self.B})
+
+    def assert_held(self, *task_ids):
+        for task_id in task_ids:
+            row = self.state(task_id)
+            self.assertEqual((row["state"], row["blocked_reason"]), ("blocked", "plan_revision_changed"), task_id)
+
+    def test_revision_stops_running_sessions_and_a_timeout_tick_keeps_the_hold(self):
+        self.launch_hanging()
+        out = self.revise("Show card availability and why it is unavailable", runner=self.runner)
+        self.assertEqual(len(out["sessions_stopped"]), 2)
+        self.assertEqual(self.running_invocations(), [], "the superseded sessions were shut down")
+        self.assertEqual((self.live_sessions(self.A), self.live_sessions(self.B)), (0, 0))
+        self.assert_held(self.A, self.B)
+        self.runner.session_timeout = 0  # every session started before now would time out
+        self.assertEqual(self.runner.enforce_timeouts(), [])
+        tick = self.sched.tick()
+        self.assertEqual(tick["launched"], [])
+        self.assert_held(self.A, self.B)
+        self.assertEqual(self.sched.blockers()[self.C], f"waiting for {self.A}, {self.B}")
+
+    def test_without_a_runner_the_next_tick_stops_sessions_without_requeueing(self):
+        self.launch_hanging()
+        self.revise("Show card availability and why it is unavailable")  # e.g. synced by another process
+        self.assertEqual(len(self.running_invocations()), 2, "nothing stopped them yet")
+        self.runner.session_timeout = 0  # the old sessions are past their timeout
+        self.assertEqual(self.runner.enforce_timeouts(), [], "an ended attempt is stopped, not timed out")
+        self.assertEqual(self.running_invocations(), [])
+        self.assert_held(self.A, self.B)
+        superseded = [e for e in self.store.events() if e["type"] == "session.superseded"]
+        self.assertEqual(len(superseded), 2)
+        self.sched.tick()
+        self.assert_held(self.A, self.B)
+
+    def test_an_unconfirmed_stop_is_retried_but_reported_once(self):
+        from unittest import mock
+
+        self.launch_hanging()
+        self.revise("Show card availability and why it is unavailable")
+        unconfirmed = {"confirmed": False, "steps": ["term_sent"]}
+        with mock.patch("prism_factory.runner.sessions.shutdown", return_value=unconfirmed) as stop:
+            first = self.runner.shutdown_stale_sessions()
+            second = self.runner.shutdown_stale_sessions()
+            self.runner.enforce_timeouts()
+        self.assertEqual(len(first), 2)
+        self.assertEqual(second, [], "already reported")
+        self.assertEqual(stop.call_count, 6, "each unconfirmed stop is still retried")
+        superseded = [e for e in self.store.events() if e["type"] == "session.superseded"]
+        self.assertEqual(len(superseded), 2)
+        self.assertEqual(self.runner.shutdown_stale_sessions(), [])  # the real stop now confirms
+        self.assertEqual(self.running_invocations(), [])
+        self.assertEqual(len([e for e in self.store.events() if e["type"] == "session.superseded"]), 2)
+
+    def test_ending_an_already_superseded_attempt_never_moves_the_task(self):
+        self.launch_hanging()
+        self.revise("Show card availability and why it is unavailable", runner=self.runner)
+        attempt = self.gates.current_attempt(self.gates.task(self.A))
+        self.assertEqual(attempt["status"], "superseded")
+        self.runner.end_attempt(attempt["id"], status="failed", outcome="session_timeout", task_state="queued")
+        self.assert_held(self.A)
+
+    def test_revision_holds_dependents_and_staging_until_reverified(self):
+        from prism_factory.release import ReleaseController
+
+        for task_id in (self.A, self.B):
+            self.to_awaiting_merge(task_id)
+            self.merge_and_regress(task_id)
+        self.assertEqual(self.sched.ready(), [self.C], "both prerequisites verified")
+        out = self.revise("Show card availability and why it is unavailable, announced to screen readers")
+        self.assertEqual({t: e["held"] for t, e in out["invalidated"].items()}, {self.A: True, self.B: True,
+                                                                                  self.C: False})
+        states = {r["task_id"]: r["state"] for r in self.sched.tasks()}
+        self.assertEqual(states, {self.A: "blocked", self.B: "blocked", self.C: "queued"})
+        self.assertEqual(self.sched.ready(), [], "the dependent is held")
+        self.assertEqual(self.sched.blockers()[self.C], f"waiting for {self.A}, {self.B}")
+        with self.assertRaises(Conflict) as caught:
+            self.runner.start_attempt(self.C)
+        self.assertEqual(caught.exception.code, "prerequisites_unmet")
+        tick = self.sched.tick()
+        self.assertEqual(tick["launched"], [])
+        releases = ReleaseController(self.store, object(), repo=REPO, lock=self.lock)
+        with self.assertRaises(Conflict) as caught:
+            releases.pin("EPIC-2")  # staging is held: it needs every task verified
+        self.assertEqual(caught.exception.code, "tasks_not_verified")
+        self.assertLessEqual({self.A, self.B}, set(caught.exception.details["tasks"]))
+
+        # Retrying without new evidence cannot verify: revision-1 results predate the new contract.
+        out = self.gates.authorize_retry(self.A, owner="checkout-team")
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "acceptance_incomplete"))
+        self.assertEqual(out["acceptance"]["floor"], 2)
+        self.assertEqual(out["acceptance"]["missing"], ["checkout-a11y", "checkout-accessibility", "checkout-e2e"])
+        # The owner re-runs every acceptance check against the merged SHA under the new revision.
+        for task_id in (self.A, self.B):
+            for check in ("checkout-a11y", "checkout-accessibility", "checkout-e2e"):
+                self.gates.record_acceptance(task_id, check, owner="checkout-team")
+            self.assertEqual(self.gates.authorize_retry(task_id, owner="checkout-team")["state"], "verified")
+        self.assertEqual(self.sched.ready(), [self.C])
+        revs = {r[0] for r in self.store.conn.execute("SELECT DISTINCT revision FROM evidence WHERE kind = 'local_check'")}
+        self.assertEqual(revs, {1}, "historical evidence is kept, never rewritten")
+
+    def test_a_no_commit_retry_after_a_revision_needs_a_new_independent_review(self):
+        """An old-revision review on an unchanged PR head never counts under the new contract."""
+        task = self.to_awaiting_merge(self.A)
+        head = task["pr_head_sha"]
+        self.revise("Show card availability and why it is unavailable, announced to screen readers")
+        self.assert_held(self.A)
+        self.assertIsNone(self.state(self.A)["approved_head_sha"])
+        self.mode = "success-nocommit"  # the fix worker adds no commit: the PR head stays the same
+        self.gates.authorize_retry(self.A, owner="checkout-team")
+        self.wait_handoffs(self.A)
+        out = self.gates.advance(self.A)
+        self.assertEqual(self.state(self.A)["pr_head_sha"], head)
+        self.assertEqual(out["state"], "reviewing", out)
+        self.assertIn("reviewer", out, "a reviewer is launched against the new contract")
+        self.wait_handoffs(self.A)
+        out = self.gates.advance(self.A)
+        self.assertEqual(out["state"], "awaiting_human_merge", out)
+        revisions = [r["revision"] for r in self.store.conn.execute(
+            "SELECT e.revision FROM evidence e JOIN tasks t ON t.id = e.task_pk WHERE t.task_id = ?"
+            " AND e.kind = 'review' AND e.sha = ? ORDER BY e.id", (self.A, head))]
+        self.assertEqual(revisions, [1, 2], "the revision-1 review is kept but a revision-2 review was required")
+        reviewers = self.store.conn.execute(
+            "SELECT COUNT(*) FROM invocations i JOIN attempts a ON a.id = i.attempt_id JOIN tasks t"
+            " ON t.id = a.task_pk WHERE t.task_id = ? AND i.role = 'reviewer'", (self.A,)).fetchone()[0]
+        self.assertEqual(reviewers, 2)
+
+    def test_a_revision_mid_release_stops_a_resumed_release_before_deploy(self):
+        from prism_factory.release import ReleaseController
+
+        for task_id in (self.A, self.B, self.C):
+            self.store.conn.execute("UPDATE tasks SET state = 'verified', merge_sha = ? WHERE task_id = ?",
+                                    ("a" * 40, task_id))
+        releases = ReleaseController(self.store, object(), repo=REPO, lock=self.lock)
+        epic = self.store.conn.execute("SELECT id FROM epics WHERE epic_id = 'EPIC-2'").fetchone()
+        with self.store.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO releases (epic_pk, target, sha, baseline_digest, status, policy, evidence, started_at)"
+                " VALUES (?, 'staging', ?, 'sha256:base', 'in_progress', '{}', ?, '2026-01-01T00:00:00Z')",
+                (epic["id"], "a" * 40, json.dumps({"pinned": "a" * 40, "kind": "release", "built": True})))
+        release_id = int(cur.lastrowid)
+        self.revise("Show card availability and why it is unavailable, announced to screen readers")
+        with self.assertRaises(Conflict) as caught:
+            releases.run(release_id, mock.Mock())
+        self.assertEqual(caught.exception.code, "tasks_not_verified")
+        self.assertLessEqual({self.A, self.B}, set(caught.exception.details["tasks"]))
+
+    def test_unchanged_contract_keeps_verified_tasks_and_dependents_ready(self):
+        self.to_awaiting_merge(self.A)
+        self.merge_and_regress(self.A)
+        doc = load_revision(self.store, REPO, "EPIC-2")
+        out = self.revise(doc["requirements"][0]["text"])
+        self.assertEqual(out["invalidated"], {})
+        self.assertEqual(self.state(self.A)["state"], "verified")
+
+
 class OwnerActionsDuringRunTests(SchedulerTestCase):
     """The owner acts while ``run`` holds the controller lock (here: ``self.lock``, held by ``self.sched``)."""
 
@@ -332,6 +531,26 @@ class OwnerActionsDuringRunTests(SchedulerTestCase):
         request = self.submit("accept-merge", self.A)
         self.sched.tick()
         self.assertEqual(self.request(request)["status"], "refused")
+
+    def test_accept_submitted_to_an_active_controller_records_the_owner_attestation(self):
+        from support import git
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        task = self.to_awaiting_merge(self.A)
+        request = self.submit("accept", self.A, "--check", "checkout-a11y", "--owner", "checkout-team")
+        self.assertNotIn("checkout-a11y", self.gates.acceptance(self.gates.task(self.A))["passed"])
+        self.sched.tick()
+        row = self.request(request)
+        self.assertEqual(row["status"], "applied", row)
+        self.assertEqual((row["result"]["check_id"], row["result"]["sha"]), ("checkout-a11y", task["pr_head_sha"]))
+        ev = self.store.conn.execute(
+            "SELECT source, result FROM evidence WHERE kind = 'acceptance' AND check_id = 'checkout-a11y'").fetchall()
+        self.assertEqual([tuple(r) for r in ev], [("owner:checkout-team", "pass")])
+        # An unknown check is refused when applied, with the reason saved on the request.
+        bad = self.submit("accept", self.A, "--check", "nope", "--owner", "checkout-team")
+        self.sched.tick()
+        self.assertEqual((self.request(bad)["status"], self.request(bad)["result"]["code"]),
+                         ("refused", "unknown_acceptance_check"))
 
     def test_pause_resume_retry_cancel_submitted_to_an_active_controller_apply_under_its_lock(self):
         from support import git
@@ -550,7 +769,7 @@ class CliTests(SchedulerTestCase):
         self.lock.release()  # the CLI takes the lock itself
         self.mode = "hang"
         code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--max-ticks", "1", "--interval", "0",
-                                 "--idle-minutes", "15"], ctx=self.ctx())
+                                 "--idle-minutes", "15", "--session-minutes", "90"], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (0, "epic_in_progress"), _)
         self.assertIn("factory: tick 1 · ", _)
         self.assertEqual(sorted(out["launched"]), [self.A, self.B])
@@ -567,6 +786,13 @@ class CliTests(SchedulerTestCase):
         self.assertEqual(code, 0)
         code, out, _ = self.cli(["task", "retry", self.A, "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (3, "not_blocked"))
+        accept = ["task", "accept", self.A, "--check", "checkout-a11y", "--repo", str(self.main)]
+        code, out, _ = self.cli(accept, ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (2, "invalid_arguments"), "an attestation names its owner")
+        code, out, _ = self.cli([*accept, "--owner", "  "], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (2, "invalid_arguments"))
+        code, out, _ = self.cli([*accept, "--owner", "checkout-team"], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (3, "nothing_to_accept"))
         code, out, _ = self.cli(["task", "accept-merge", self.A, "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (3, "not_unverified_merge"))
         code, out, _ = self.cli(["task", "start", "TASK-x", "--repo", str(self.main)], ctx=self.ctx())
@@ -576,7 +802,41 @@ class CliTests(SchedulerTestCase):
         for bad in ("-1", "soon", "nan", "inf", "1", "0.01"):
             code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--idle-minutes", bad], ctx=self.ctx())
             self.assertEqual(code, 2, bad)
+        def interrupted(_seconds):
+            raise KeyboardInterrupt
+
+        with mock.patch("prism_factory.cli._sleeper", return_value=interrupted):
+            code, out, err = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--interval", "0"], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (0, "run_stopped"), err)
+        self.assertIn("Running sessions keep going", err)
+        self.assertLessEqual({self.A, self.B}, set(out["states"]))
+        for bad in ("0", "4", "481", "soon", "nan", "inf", "-60"):
+            code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--session-minutes", bad],
+                                    ctx=self.ctx())
+            self.assertEqual(code, 2, bad)
         self.lock.acquire()
+
+    def test_plan_sync_stops_sessions_of_superseded_attempts(self):
+        from support import git
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        self.mode = "hang"
+        self.assertEqual(self.sched.tick()["launched"], [self.A, self.B])
+        doc = sample(policy=self.policy)
+        doc["requirements"][0]["text"] = "Show card availability and why it is unavailable"
+        doc["tasks"] = [{**t, "id": tid, "depends_on": [self.A, self.B] if t["depends_on"] else []}
+                        for t, tid in zip(doc["tasks"], (self.A, self.B, self.C))]
+        save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=doc, epic_id="EPIC-2")
+        self.gh.merge(publish_plan(self.store, self.gh, self.lock, repo=REPO, root=self.main,
+                                   epic_id="EPIC-2")["plan_pr"])
+        self.lock.release()  # the CLI takes the lock itself
+        code, out, err = self.cli(["plan", "sync", "EPIC-2", "--repo", str(self.main)], ctx=self.ctx())
+        self.lock.acquire()
+        self.assertEqual((code, out["code"]), (0, "plan_approved"), err)
+        self.assertEqual(len(out["sessions_stopped"]), 2)
+        self.assertEqual(self.store.conn.execute(
+            "SELECT COUNT(*) FROM invocations WHERE status IN ('starting', 'running')").fetchone()[0], 0)
+        self.assertEqual({self.state(t)["state"] for t in (self.A, self.B)}, {"blocked"})
 
 
 if __name__ == "__main__":

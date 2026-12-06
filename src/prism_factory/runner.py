@@ -23,6 +23,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -87,6 +88,59 @@ def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[s
     if spec.model:
         argv += ["--model", spec.model]
     return argv
+
+
+# Package managers keep their caches under $HOME by default, which the sandbox protects, so
+# `npm ci` or `uv sync` would fail in a session. Each variable gets its own directory under
+# the session's cache root.
+CACHE_ENV = {"XDG_CACHE_HOME": "xdg", "npm_config_cache": "npm", "YARN_CACHE_FOLDER": "yarn", "UV_CACHE_DIR": "uv",
+             "PIP_CACHE_DIR": "pip", "GOCACHE": "go-build", "GOMODCACHE": "go-mod"}
+
+
+def _plain_dir(path: Path) -> bool:
+    """A real directory (not a symlink), or a path that does not exist yet."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISDIR(mode)
+
+
+def session_cache_root(role: str, workdir: Path, session_tmp: Path) -> Path:
+    """Where a session's package-manager caches live.
+
+    A worker's caches sit inside its task clone's ``.git`` directory: untracked, kept across
+    the task's attempts, and removed with the clone. A reviewer's checkout is read-only, so
+    its caches live in the session temp dir and go when the session exits.
+
+    The controller creates these directories outside the sandbox, and an earlier session of
+    the task could have left a symlink in the clone. So the clone's cache is used only when
+    every existing entry on the way is a real directory inside the clone's ``.git``;
+    otherwise the session falls back to its own fresh temp dir.
+    """
+    fallback = Path(session_tmp) / "cache"
+    git_dir = Path(workdir) / ".git"
+    if role != "worker" or git_dir.is_symlink() or not git_dir.is_dir():
+        return fallback
+    root = git_dir / "factory-cache"
+    entries = [root, *(root / sub for sub in CACHE_ENV.values())]
+    if not all(_plain_dir(entry) for entry in entries):
+        return fallback
+    real_git = os.path.realpath(git_dir)
+    if any(not os.path.realpath(entry).startswith(real_git + os.sep) for entry in entries):
+        return fallback
+    return root
+
+
+def session_cache_env(root: Path) -> dict:
+    env = {}
+    for name, sub in CACHE_ENV.items():
+        path = Path(root) / sub
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env[name] = str(path)
+    return env
 
 
 def session_tmpdir(invocation_id: str) -> Path:
@@ -348,7 +402,9 @@ class Runner:
             lines += ["", "## Your job",
                       "Implement the task in the worktree only. Run the relevant tests. Commit your work on the "
                       "worktree branch (do not push; Factory publishes branches).",
-                      "Do not write outside the worktree and your inbox; the sandbox blocks it.", "",
+                      "Do not write outside the worktree and your inbox; the sandbox blocks it. Your home directory is "
+                      "read-only, so Factory points the npm, yarn, uv, pip, and Go caches (and XDG_CACHE_HOME) at a "
+                      "writable directory; set any other tool's cache or state path under $TMPDIR yourself.", "",
                       "## Hand off",
                       f"When done, publish exactly one handoff JSON (create-only) to your inbox `{inbox}`:", "",
                       "```bash", handoff_cmd, "```", "",
@@ -524,6 +580,7 @@ class Runner:
             "FACTORY_WORKTREE_NAME": wt["name"], "FACTORY_ROLE": role, "CLAUDE_CONFIG_DIR": str(claude_home),
             "TMPDIR": str(session_tmp), "CLAUDE_CODE_TMPDIR": str(session_tmp),
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
+            **session_cache_env(session_cache_root(role, workdir, session_tmp)),
         })
         context["sandbox"] = sandbox.name
         context["login"] = ("operator_subscription" if login is not None else
@@ -620,6 +677,14 @@ class Runner:
                              (sha, next_action, attempt["id"]))
                 conn.execute("UPDATE worktrees SET head_sha = COALESCE(?, head_sha) WHERE id = ?", (sha, inv["worktree_id"]))
                 conn.execute("UPDATE tasks SET state = ? WHERE id = ?", (state, task["id"]))
+                if state == "blocked":
+                    # Say why on the task itself, so the dashboard and an owner retry carry the worker's reason.
+                    said = [b for b in doc.get("blockers") or [] if isinstance(b, str) and b.strip()]
+                    decision = redact_text(" ".join(said) or str(doc.get("next_action") or doc.get("summary") or ""))
+                    plan = load_revision(self.store, self.repo, task["epic_id"], int(task["approved_revision"]))
+                    conn.execute("UPDATE tasks SET state_changed_at = ?, blocked_reason = ?, blocked_decision = ?,"
+                                 " blocked_action = 'retry_or_cancel', blocked_owner = ? WHERE id = ?",
+                                 (now, f"worker_{doc['result']}", decision[:1000], plan.get("owner"), task["id"]))
                 for check in doc.get("checks", []):
                     if isinstance(check, dict) and isinstance(check.get("id"), str):
                         conn.execute(
@@ -758,9 +823,12 @@ class Runner:
                 " OR cleanup_status = 'pending')", (attempt_id,)).fetchall():
             self.shutdown_invocation(inv["id"])
         with self.store.transaction() as conn:
-            conn.execute("UPDATE attempts SET status = ?, outcome = ?, ended_at = ? WHERE id = ? AND status = 'active'",
-                         (status, outcome, self.clock(), attempt_id))
-            if task_state:
+            ended = conn.execute(
+                "UPDATE attempts SET status = ?, outcome = ?, ended_at = ? WHERE id = ? AND status = 'active'",
+                (status, outcome, self.clock(), attempt_id)).rowcount
+            # Only the attempt that holds the task's lease may move the task. An attempt that was
+            # already ended (e.g. superseded by a plan revision hold) must not requeue a held task.
+            if task_state and ended:
                 conn.execute("UPDATE tasks SET state = ? WHERE id = ?", (task_state, attempt["task_pk"]))
             self._event(conn, f"attempt.{status}", "task", attempt["task_id"],
                         {"attempt_id": attempt_id, "outcome": outcome, "task_state": task_state})
@@ -816,6 +884,7 @@ class Runner:
     def enforce_timeouts(self) -> list[str]:
         cutoff = _iso(self._now() - _dt.timedelta(seconds=self.session_timeout))
         timed_out = []
+        self.shutdown_stale_sessions()  # an ended attempt's session is stopped, never timed out into a requeue
         for inv in self.store.conn.execute(
                 "SELECT id, attempt_id FROM invocations WHERE status IN ('starting', 'running') AND started_at < ?",
                 (cutoff,)).fetchall():
@@ -894,9 +963,37 @@ class Runner:
             expired.append(int(row["id"]))
         return expired
 
+    def shutdown_stale_sessions(self) -> list[str]:
+        """Stop every session whose attempt has already ended, without touching task state.
+
+        An attempt can end outside the runner (a plan revision supersedes it in the
+        approval transaction). Its sessions are no longer counted as busy and their
+        handoffs are stale, so they are stopped here rather than left to time out.
+
+        A stop that could not be confirmed is retried on every call, but each
+        session is reported (``session.superseded`` event and return value) once.
+        """
+        stopped = []
+        for row in self.store.conn.execute(
+                "SELECT i.id FROM invocations i JOIN attempts a ON a.id = i.attempt_id JOIN tasks t ON t.id = a.task_pk"
+                " WHERE t.repo_id = ? AND a.status != 'active' AND i.status IN ('starting', 'running')"
+                " ORDER BY i.started_at",
+                (self.repo_id,)).fetchall():
+            outcome = self.shutdown_invocation(row["id"])
+            if self.store.conn.execute(
+                    "SELECT 1 FROM events WHERE type = 'session.superseded' AND entity_type = 'invocation'"
+                    " AND entity_id = ?", (row["id"],)).fetchone() is not None:
+                continue  # already reported; this was a retry of an unconfirmed stop
+            with self.store.transaction() as conn:
+                self._event(conn, "session.superseded", "invocation", row["id"],
+                            {"confirmed": outcome["confirmed"], "steps": outcome["steps"]})
+            stopped.append(row["id"])
+        return stopped
+
     def reconcile(self) -> dict:
         """Restart recovery: accept saved handoffs, settle sessions, expire leases, finish cleanup."""
-        report = {"accepted": [], "exited": [], "still_running": [], "expired": [], "cleanup": []}
+        report = {"accepted": [], "exited": [], "still_running": [], "expired": [], "cleanup": [],
+                  "superseded": self.shutdown_stale_sessions()}
         for inv in self.store.conn.execute(
                 "SELECT id FROM invocations WHERE status IN ('starting', 'running') OR cleanup_status = 'pending'"
                 " ORDER BY started_at").fetchall():

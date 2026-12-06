@@ -232,8 +232,10 @@ def _open_controller(ctx: Context, args):
     from .controller import open_controller
 
     idle = getattr(args, "idle_minutes", None)
+    session = getattr(args, "session_minutes", None)
     return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "headless"), open_store=_open_store,
-                           idle_timeout=None if idle is None else round(idle * 60))
+                           idle_timeout=None if idle is None else round(idle * 60),
+                           session_timeout=None if session is None else round(session * 60))
 
 
 @command("task.start", capability=WORKER_LAUNCH)
@@ -324,6 +326,22 @@ def _task_merge_mode(ctx: Context, args) -> dict:
                          fields={"mode": mode})
 
 
+@command("task.accept", capability=WORKER_LAUNCH)
+def _task_accept(ctx: Context, args) -> dict:
+    # An attestation is the only evidence for human_review checks: it names its owner explicitly,
+    # never falls back to the OS user.
+    owner = (args.owner or "").strip()
+    if not owner:
+        raise InvalidInput("invalid_arguments", "task accept records an owner attestation; pass --owner <name>.")
+    fields = {"check": args.check, "result": "fail" if args.fail else "pass", "sha": args.sha, "url": args.url,
+              "note": args.note}
+    return _owner_action(ctx, args, "accept", "acceptance_recorded",
+                         lambda c: c.gates.record_acceptance(args.task_id, args.check, owner=owner,
+                                                             result=fields["result"], sha=args.sha, url=args.url,
+                                                             note=args.note),
+                         owner=owner, fields=fields)
+
+
 @command("task.accept-merge", capability=WORKER_LAUNCH)
 def _task_accept_merge(ctx: Context, args) -> dict:
     import getpass
@@ -340,8 +358,15 @@ def _run(ctx: Context, args) -> dict:
     ctx.require(GITHUB_WRITE)
     with _open_controller(ctx, args) as c:
         scheduler = c.scheduler(args.epic_id)
-        out = scheduler.run(interval=args.interval, max_ticks=args.max_ticks,
-                            sleep=_sleeper(args.interval), on_tick=_tick_reporter())
+        try:
+            out = scheduler.run(interval=args.interval, max_ticks=args.max_ticks,
+                                sleep=_sleeper(args.interval), on_tick=_tick_reporter())
+        except KeyboardInterrupt:
+            # Ctrl-C is the documented way to stop: say what happens next instead of a traceback.
+            diag("factory: stopped. Running sessions keep going; the next `run` picks them up.")
+            return envelope(ctx, "ok", "run_stopped", repo=c.repo.canonical, epic_id=args.epic_id,
+                            states={r["task_id"]: r["state"] for r in scheduler.tasks()},
+                            blockers=scheduler.blockers())
         code = "epic_verified" if out["done"] else "epic_in_progress"
         return envelope(ctx, "ok", code, repo=c.repo.canonical, epic_id=args.epic_id, ticks=out["ticks"],
                         states=out["states"], blockers=out["blockers"], launched=out["launched"])
@@ -432,6 +457,22 @@ def _idle_minutes(value: str) -> float:
         minutes = math.nan
     if not math.isfinite(minutes) or (minutes != 0 and minutes < MIN_IDLE_MINUTES):
         raise argparse.ArgumentTypeError(f"--idle-minutes must be 0 (off) or at least {MIN_IDLE_MINUTES} minutes")
+    return minutes
+
+
+MIN_SESSION_MINUTES, MAX_SESSION_MINUTES = 5, 480
+
+
+def _session_minutes(value: str) -> float:
+    import math
+
+    try:
+        minutes = float(value)
+    except ValueError:
+        minutes = math.nan
+    if not math.isfinite(minutes) or not MIN_SESSION_MINUTES <= minutes <= MAX_SESSION_MINUTES:
+        raise argparse.ArgumentTypeError(
+            f"--session-minutes must be between {MIN_SESSION_MINUTES} and {MAX_SESSION_MINUTES} minutes")
     return minutes
 
 
@@ -535,14 +576,18 @@ def _plan_publish(ctx: Context, args) -> dict:
 def _plan_sync(ctx: Context, args) -> dict:
     from .plan import sync_plan
 
-    repo, store, lock = _controller(ctx, args)
-    try:
-        result = sync_plan(store, _github(ctx, repo), lock, repo=repo.canonical, epic_id=args.epic_id,
-                           pr_number=args.pr)
-    finally:
-        lock.release()
-        store.close()
-    return envelope(ctx, "ok", "plan_approved", repo=repo.canonical, **result)
+    # The runner stops sessions of attempts a revision supersedes. The iTerm2 launcher also
+    # closes a viewer window, and is a no-op for headless sessions.
+    with _sync_controller(ctx, args) as c:
+        result = sync_plan(c.store, c.gh, c.lock, repo=c.repo.canonical, epic_id=args.epic_id,
+                           pr_number=args.pr, runner=c.runner)
+        return envelope(ctx, "ok", "plan_approved", repo=c.repo.canonical, **result)
+
+
+def _sync_controller(ctx: Context, args):
+    from .controller import open_controller
+
+    return open_controller(ctx, args.repo, launcher="iterm", open_store=_open_store)
 
 
 def _release(ctx: Context, args, action: str) -> dict:
@@ -646,6 +691,7 @@ def build_parser() -> argparse.ArgumentParser:
                            ("resume", "Resume a paused task after reconciling GitHub"),
                            ("cancel", "Cancel a task (terminal)"),
                            ("retry", "Owner-authorize a retry of a blocked task"),
+                           ("accept", "Record an owner's result for one approved acceptance check"),
                            ("merge-mode", "Choose who merges a task: auto, human, decide, or policy"),
                            ("accept-merge", "Accept a merge Factory could not verify; regression still runs")):
         p = task.add_parser(name, help=helptext)
@@ -661,6 +707,12 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--successor", type=_task_id, default=None)
         if name in ("retry", "accept-merge"):
             p.set_defaults(owner_required=True)
+        if name == "accept":
+            p.add_argument("--check", required=True, help="Approved acceptance check ID")
+            p.add_argument("--fail", action="store_true", help="Record a failing result")
+            p.add_argument("--sha", default=None, help="Merged SHA or current head (default: the newest)")
+            p.add_argument("--url", default=None, help="Link to the evidence")
+            p.add_argument("--note", default=None)
         if name == "merge-mode":
             p.add_argument("mode", choices=["auto", "human", "decide", "policy"])
         p.set_defaults(handler="task.start" if name == "run" else f"task.{name}")
@@ -697,6 +749,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--idle-minutes", type=_idle_minutes, default=None,
                    help="stop a session whose log has not grown for this many minutes (default 20, minimum 2; "
                         "0 disables)")
+    p.add_argument("--session-minutes", type=_session_minutes, default=None,
+                   help="hard limit for one worker or reviewer session, in minutes (default 60; 5 to 480). Your "
+                        "Claude login must stay valid that long, plus five minutes")
     p.add_argument("--json", action="store_true", help="JSON output (always on)")
     p.set_defaults(handler="run")
 
@@ -740,6 +795,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run(argv: list[str] | None = None, ctx: Context | None = None) -> int:
     ctx = ctx or installed_context()
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv == ["--version"]:  # conventional spelling of the `version` command
+        argv = ["version"]
     try:
         args = build_parser().parse_args(argv)
         payload = _HANDLERS[args.handler](ctx, args)

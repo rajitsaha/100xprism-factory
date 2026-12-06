@@ -4,33 +4,36 @@ This runbook takes one feature from intake to a verified staging release and a r
 
 ## 1 · Install
 
-Prerequisites: macOS or Linux, Python 3.11+ with `sqlite3`, Git, the GitHub CLI (`gh auth login`), Claude Code, and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
+Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login`), Claude Code, and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
 
 ```bash
-pipx install 100xprism-factory       # or: uv tool install 100xprism-factory, or: npm install -g 100xprism-factory
+pipx install 100xprism-factory       # the released version, from PyPI
 100xprism-factory install            # /factory skill + SQLite schema, after a Docker check
 cd /path/to/project && 100xprism init
 100xprism-factory doctor --repo . --json
 ```
 
-Every route puts `100xprism-factory` on `PATH`, which the installed `/factory` skill calls.
+Each release is published under the same version in three places.
 
-| Tool | Install a release | Add the PostgreSQL extra | Upgrade |
+| Channel | Install | What you get |
+|---|---|---|
+| PyPI | `pipx install 100xprism-factory` or `uv tool install 100xprism-factory` | The CLI in its own environment. Add the PostgreSQL driver with `'100xprism-factory[postgres]'`. |
+| npm | `npm install -g 100xprism-factory` | A launcher that runs the matching PyPI version through `uvx`, or `pipx run` when uv is absent. It needs one of them on `PATH`. `npx 100xprism-factory doctor` works for one-off commands, but the `/factory` skill calls `100xprism-factory` by name, so install it globally before `100xprism-factory install`. Set `PRISM_FACTORY_CLI` to an installed executable to bypass the runners. |
+| GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:<version> --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, and a container cannot apply the host's worker sandbox, so run epics from a host install. |
+
+Maintainers publish all three by pushing a `vX.Y.Z` tag that matches the version in `pyproject.toml`, `package.json`, and `prism_factory.__version__`. The [release workflow](../.github/workflows/release.yml) publishes to PyPI first and stops if that fails. [RELEASING.md](../RELEASING.md) has the full steps, and [CHANGELOG.md](../CHANGELOG.md) lists what each version changed.
+
+To run an unreleased revision, install from a checkout of this repo with `pipx install .`. If `pipx` is not installed, use one of these instead. Each puts `100xprism-factory` in an isolated environment; the rest of the steps are unchanged.
+
+| Tool | Install from the checkout | Add the PostgreSQL extra | Upgrade after pulling |
 |---|---|---|---|
-| pipx | `pipx install 100xprism-factory` | `pipx install --force '100xprism-factory[postgres]'` | `pipx upgrade 100xprism-factory` |
-| uv | `uv tool install 100xprism-factory` | `uv tool install --reinstall '100xprism-factory[postgres]'` | `uv tool upgrade 100xprism-factory` |
-| venv + pip | `python3.11 -m venv ~/.venvs/factory && ~/.venvs/factory/bin/pip install 100xprism-factory` | `~/.venvs/factory/bin/pip install '100xprism-factory[postgres]'` | `~/.venvs/factory/bin/pip install -U 100xprism-factory` |
-| npm | `npm install -g 100xprism-factory` | not available; use pipx or uv | `npm install -g 100xprism-factory@latest` |
+| pipx | `pipx install .` | `pipx install --force '.[postgres]'` | `pipx install --force .` |
+| uv | `uv tool install .` | `uv tool install --reinstall '.[postgres]'` | `uv tool install --reinstall .` |
+| venv + pip | `python3.11 -m venv ~/.venvs/factory && ~/.venvs/factory/bin/pip install .` | `~/.venvs/factory/bin/pip install '.[postgres]'` | `~/.venvs/factory/bin/pip install .` |
 
-**After any upgrade, run `100xprism-factory install` again.** It refreshes the skill and applies new database migrations; until then, commands stop with a schema-version error. pipx and uv keep the PostgreSQL extra across `upgrade`.
+If you installed the PostgreSQL extra, upgrade with `'.[postgres]'` in place of `.`, or the driver is dropped. uv needs `--reinstall`, not `--force`, to rebuild after a pull, because the package version does not change between commits. For the venv, use any Python 3.11+ interpreter.
 
-The npm package bundles the same pure-Python source and runs it with the first Python 3.11+ it finds that has `sqlite3` (`python3`, then `python3.13` … `python3.11`). Set `FACTORY_PYTHON` to choose an interpreter. With no suitable Python but `uv` installed, it runs the matching PyPI release through `uvx`. `npx 100xprism-factory …` works for one-off commands, but the skill needs a persistent install.
-
-`uv tool` links the executable into `~/.local/bin` by default (`uv tool dir --bin` shows where), and `uv tool update-shell` adds that directory to `PATH`. With a plain venv, link the executable yourself (`mkdir -p ~/.local/bin && ln -s ~/.venvs/factory/bin/100xprism-factory ~/.local/bin/`, with `~/.local/bin` on `PATH`) or call it by its full path. To get pipx itself, run `brew install pipx` (macOS) or `apt install pipx` (Debian/Ubuntu), then `pipx ensurepath`.
-
-**Unreleased `main`.** To run an unreleased revision, install from a checkout with `pipx install --force .` or `uv tool install --reinstall .` (`--reinstall` because the version does not change between commits), then run `100xprism-factory install`. Contributors can use [development mode](#development-mode) instead.
-
-**Database.** SQLite is the default and needs no server. `install` creates `~/.local/state/100xprism-factory/factory.sqlite3` (under `$XDG_STATE_HOME` if set), applies the migrations, and checks a write.
+`uv tool` links the executable into `~/.local/bin` by default (`uv tool dir --bin` shows where), and `uv tool update-shell` adds that directory to `PATH`. With a plain venv, link the executable yourself (`mkdir -p ~/.local/bin && ln -s ~/.venvs/factory/bin/100xprism-factory ~/.local/bin/`, with `~/.local/bin` on `PATH`) or call it by its full path. From 0.1.1, `python -m prism_factory` also runs the CLI from any environment it is installed in. To get pipx itself, run `brew install pipx` (macOS) or `apt install pipx` (Debian/Ubuntu), then `pipx ensurepath`. After an upgrade, run `100xprism-factory install` again to refresh the skill and apply new migrations.
 
 PostgreSQL is optional. Install the extra (see the table above), then run one of these:
 
@@ -55,7 +58,7 @@ A draft can pin a `policy` with these keys: `max_parallel`, `fix_budget`, `confl
 
 ## 3 · Build
 
-Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. Each session gets a private Claude config directory inside its inbox, so your `~/.claude` is never writable to it, and a private 0700 temp directory (`TMPDIR` and `CLAUDE_CODE_TMPDIR`) that is removed when the session exits. A session that exits without a handoff is settled on the next tick. A worker's task is requeued, and a reviewer is relaunched. A second such exit in a row blocks the task until you run `task retry` or `task cancel`.
+Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. Each session gets a private Claude config directory inside its inbox, so your `~/.claude` is never writable to it, and a private 0700 temp directory (`TMPDIR` and `CLAUDE_CODE_TMPDIR`) that is removed when the session exits. The sandbox protects your home directory, where package managers keep their caches by default, so Factory points the npm, yarn, uv, pip, and Go caches and `XDG_CACHE_HOME` at a writable directory. A worker's caches live in its task clone (`.git/factory-cache`), are kept across that task's attempts, and are removed with the clone. A reviewer's caches live in its temp directory. A session that exits without a handoff is settled on the next tick. A worker's task is requeued, and a reviewer is relaunched. A second such exit in a row blocks the task until you run `task retry` or `task cancel`.
 
 ```bash
 100xprism-factory run EPIC-1 --repo . --interval 30          # reconcile, advance gates, and schedule until verified
@@ -63,9 +66,9 @@ Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) 
 100xprism-factory status EPIC-1 --repo .                     # the same snapshot as JSON
 ```
 
-`run` prints one line per tick: task counts by state, then launches, state changes, accepted handoffs, and holds. Stop it with Ctrl-C. Running sessions keep going in their own process groups, and the next `run` picks them up. Don't stop the controller by killing its whole process tree, because that also stops the sessions it started.
+`run` prints one line per tick: task counts by state, then launches, state changes, accepted handoffs, and holds. Stop it with Ctrl-C (it prints `run_stopped` and the task states). Running sessions keep going in their own process groups, and the next `run` picks them up. Don't stop the controller by killing its whole process tree, because that also stops the sessions it started.
 
-A session whose `session.log` has not grown for 20 minutes, as observed by the running controller, is idle. Factory measures this on a monotonic clock, so time a Mac spends asleep never counts, and a restarted controller starts each session's count again. Factory stops an idle session (SIGTERM, then SIGKILL to its process group) and records `session.idle_timeout`. Then it handles the session like one that exited without a handoff. A worker's task is requeued, and the task is blocked if the previous attempt also ended without a handoff or timed out. A reviewer is relaunched on the same attempt. A session whose handoff is waiting to be accepted is left alone, and a handoff written while the session is being stopped is still accepted. Change the limit with `run --idle-minutes N` (at least 2), or turn it off with `--idle-minutes 0`. Tool calls such as a full test run write nothing until they finish, so keep the limit well above your longest one. Sessions launched by a Factory older than the iTerm2 viewer change wrote their log only at exit. Let those finish, or use `--idle-minutes 0`, before you run a newer controller over them. The hard limit of one hour per session still applies.
+A session whose `session.log` has not grown for 20 minutes, as observed by the running controller, is idle. Factory measures this on a monotonic clock, so time a Mac spends asleep never counts, and a restarted controller starts each session's count again. Factory stops an idle session (SIGTERM, then SIGKILL to its process group) and records `session.idle_timeout`. Then it handles the session like one that exited without a handoff. A worker's task is requeued, and the task is blocked if the previous attempt also ended without a handoff or timed out. A reviewer is relaunched on the same attempt. A session whose handoff is waiting to be accepted is left alone, and a handoff written while the session is being stopped is still accepted. Change the limit with `run --idle-minutes N` (at least 2), or turn it off with `--idle-minutes 0`. Tool calls such as a full test run write nothing until they finish, so keep the limit well above your longest one. Sessions launched by a Factory older than the iTerm2 viewer change wrote their log only at exit. Let those finish, or use `--idle-minutes 0`, before you run a newer controller over them. The hard limit per session still applies. It is one hour by default; change it with `run --session-minutes N` (5 to 480) when a task's own test suites need longer. Your Claude login must stay valid for that long plus five minutes, or launches are held until you refresh it.
 
 To watch sessions on macOS, add `--launcher iterm`. Each worker and reviewer gets its own iTerm2 window named after the task, role, and invocation. The window shows the session's messages, tool calls, results, and final cost as they happen. The session itself runs the same way as with the default `headless` launcher, and the window only reads its `session.log` (Claude Code `stream-json` events). Closing a window does not stop its session. The viewer exits 60 seconds after its session ends, and iTerm2 closes the window if the profile's "After a session ends" setting is "Close" (the default). To keep the controller in a window too, start `run` from a new iTerm2 window:
 
@@ -77,7 +80,7 @@ A session that cannot start blocks its task with the reason, and the run continu
 
 `session.log` is the session's full transcript, including the output of every command it ran and every file it read. The window shows that transcript, after redacting known token formats and stripping terminal control characters. Treat inboxes and the iTerm2 scrollback as sensitive.
 
-Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A PR that conflicts with its target (usually because another task merged first) gets a worker that merges the target tip, resolves the conflicts, and reruns the full test suite. Factory publishes the result only if those checks pass, then gets a fresh review and CI. Conflict resolutions draw on `conflict_budget` (5 per task by default), not `fix_budget`, and do not count as churn in the merge decision. A task becomes `verified` only after the approved head is merged into the target, by Factory or by a human, and regression passes on the merged SHA.
+Each task runs in its own `git clone --shared` working copy with a sandboxed worker, and an independent reviewer gets a fresh checkout of the exact head. Factory publishes only a locally checked head and keeps review evidence (bound to the head) apart from CI evidence (bound to the merge candidate). A failed check is repaired within the fix budget. A PR that conflicts with its target (usually because another task merged first) gets a worker that merges the target tip, resolves the conflicts, and reruns the full test suite. Factory publishes the result only if those checks pass, then gets a fresh review and CI. Conflict resolutions draw on `conflict_budget` (5 per task by default), not `fix_budget`, and do not count as churn in the merge decision. A task becomes `verified` only after the approved head is merged into the target, by Factory or by a human, and regression passes on the merged SHA. It also needs passing evidence for every acceptance check its approved requirements name: a worker's local check or an owner's recorded result (`task accept … --owner <you>`, needed for every `human_review` check), on the approved head or the merged SHA. Otherwise it is blocked with `acceptance_incomplete`. Approving a plan revision that changes a task's requirements or acceptance checks blocks that task with `plan_revision_changed`, even if it was verified. `plan sync` stops its running sessions (otherwise the next controller tick does), and the hold lifts only through the owner's `task retry`. Its dependents and staging stay held until it is verified again. Evidence recorded under the older revision is kept but no longer counts.
 
 Owner controls:
 
@@ -85,6 +88,7 @@ Owner controls:
 100xprism-factory task pause TASK-3 --repo .
 100xprism-factory task resume TASK-3 --repo .
 100xprism-factory task retry TASK-3 --repo . --owner <you>        # a blocked task (fix budget exhausted, failed regression)
+100xprism-factory task accept TASK-3 --check <id> --repo . --owner <you> [--fail] [--url …]   # record an acceptance result
 100xprism-factory task cancel TASK-3 --repo . --reason "…" [--successor TASK-9]
 100xprism-factory task merge-mode TASK-3 auto --repo .        # auto | human | decide | policy
 ```

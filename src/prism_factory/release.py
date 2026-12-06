@@ -363,15 +363,9 @@ class ReleaseController:
         the order tasks merged in (or rows happen to be stored in) never matters.
         """
         epic = self._epic(epic_id)
-        rows = self.store.conn.execute("SELECT task_id, state, merge_sha FROM tasks WHERE epic_pk = ?"
-                                       " AND removed_rev IS NULL AND state != 'cancelled' ORDER BY task_id",
-                                       (epic["id"],)).fetchall()
+        rows = self._require_verified(epic["id"], epic_id)
         if not rows:
             raise Conflict("nothing_to_release", f"{epic_id} has no required tasks to release.")
-        unverified = [r["task_id"] for r in rows if r["state"] != "verified"]
-        if unverified:
-            raise Conflict("tasks_not_verified", f"{epic_id} has unverified tasks: {', '.join(unverified)}.",
-                           tasks=unverified)
         unmerged = [r["task_id"] for r in rows if not r["merge_sha"]]
         if unmerged:
             raise Conflict("task_merge_unknown", f"{epic_id} has required tasks with no recorded merge commit: "
@@ -406,6 +400,17 @@ class ReleaseController:
             if not self.gh.commit_in_branch(candidate, target):
                 raise Conflict("pin_not_on_target", f"{candidate[:12]} is not on {target}.")
         return candidate, required
+
+    def _require_verified(self, epic_pk: int, epic_id: str) -> list:
+        """Every live task must be verified; a plan revision that unverifies one holds staging."""
+        rows = self.store.conn.execute("SELECT task_id, state, merge_sha FROM tasks WHERE epic_pk = ?"
+                                       " AND removed_rev IS NULL AND state != 'cancelled' ORDER BY task_id",
+                                       (epic_pk,)).fetchall()
+        unverified = [r["task_id"] for r in rows if r["state"] != "verified"]
+        if unverified:
+            raise Conflict("tasks_not_verified", f"{epic_id} has unverified tasks: {', '.join(unverified)}.",
+                           tasks=unverified)
+        return rows
 
     # -- release -------------------------------------------------------------
 
@@ -454,6 +459,14 @@ class ReleaseController:
         if rel["status"] != "in_progress":
             return rel
         ev = json.loads(rel["evidence"])
+        if ev.get("kind") != "baseline" and "deployed" not in ev:
+            # A resumed release re-checks verification before it deploys: a plan revision
+            # approved after pin() that unverifies a task holds the release here (it stays
+            # in_progress and resumes once the task is verified again). Once deployed, the
+            # release runs to its verdict so observation and rollback are never interrupted.
+            epic_id = self.store.conn.execute("SELECT epic_id FROM epics WHERE id = ?",
+                                              (rel["epic_pk"],)).fetchone()[0]
+            self._require_verified(rel["epic_pk"], epic_id)
         if "built" not in ev:
             digest = self.provider.build(rel["sha"])
             rel = self._save(release_id, built=True, artifact_digest=digest)

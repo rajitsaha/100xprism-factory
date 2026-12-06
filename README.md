@@ -1,6 +1,15 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+    <img src="docs/brand/logo-light.svg" alt="100xPrism Factory" width="360">
+  </picture>
+</p>
+
 # 100xPrism Factory
 
-A design for how engineering teams can adopt AI-assisted delivery. Start with a feature request in Claude Code, turn it into an approved plan, and follow the work through review, CI, and release evidence.
+A design for how engineering teams can adopt AI-assisted delivery, and a CLI that implements it. Start with a feature request in Claude Code, turn it into an approved plan, and follow the work through review, CI, and release evidence.
+
+**Current release: 0.1.1**, on [PyPI](https://pypi.org/project/100xprism-factory/), [npm](https://www.npmjs.com/package/100xprism-factory), and [GHCR](https://github.com/rajitsaha/100xprism-factory/pkgs/container/100xprism-factory). It ships the `100xprism-factory` CLI and the `/factory` Claude Code skill. [Install it](#setup-and-first-run), or see [what changed](CHANGELOG.md).
 
 ## Why this repository exists
 
@@ -10,7 +19,7 @@ The leadership question is how to make that workflow easy for many engineers to 
 
 ## From individual productivity to organizational engineering productivity
 
-![Conceptual AI-assisted engineering lifecycle showing human-approved plans, orchestration, parallel API and UI workers, independent review and feedback loops, PR and CI gates, integration testing, release verification and measurable outcomes](https://raw.githubusercontent.com/rajitsaha/100xprism-factory/main/docs/diagrams/00-engineering-productivity.svg)
+![Conceptual AI-assisted engineering lifecycle showing human-approved plans, orchestration, parallel API and UI workers, independent review and feedback loops, PR and CI gates, integration testing, release verification and measurable outcomes](docs/diagrams/00-engineering-productivity.svg)
 
 *A conceptual view of how engineering teams can adopt coding agents as a shared development practice while maintaining human judgment, engineering discipline and accountability. The diagram illustrates the intended workflow, not a claim of validated enterprise productivity.*
 
@@ -24,7 +33,7 @@ The leadership question is how to make that workflow easy for many engineers to 
 
 The **AI-driven development life cycle (AI-DLC)** is a way for people and AI to work together through planning, construction, and operations. AI helps clarify requests, drafts plans and tests, and carries the agreed context into implementation and release. People supply product and technical judgment and approve consequential decisions. Requirements, design choices, and test evidence live in shared project artifacts so the next session can pick up the work. [AI-DLC methodology](https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle/)
 
-![AI development lifecycle from intake and plan review through build, merge, release, monitoring, and recovery](https://raw.githubusercontent.com/rajitsaha/100xprism-factory/main/docs/diagrams/01-ai-development-lifecycle.png)
+![AI development lifecycle from intake and plan review through build, merge, release, monitoring, and recovery](docs/diagrams/01-ai-development-lifecycle.png)
 
 | Phase | Example |
 |---|---|
@@ -36,7 +45,7 @@ The **AI-driven development life cycle (AI-DLC)** is a way for people and AI to 
 
 An **AI software factory** is the tooling that makes this lifecycle repeatable in a repository. In this design, the team starts in Claude Code. A Claude supervisor proposes the plan and coordinates decisions. The Factory controller schedules tasks, applies repository policy, and records state. Claude workers and independent reviewers run in separate sessions with the team's approved 100xPrism skills, hooks, and workflows.
 
-![Factory loops for plan review, code review, and release recovery](https://raw.githubusercontent.com/rajitsaha/100xprism-factory/main/docs/diagrams/02-factory-loops.png)
+![Factory loops for plan review, code review, and release recovery](docs/diagrams/02-factory-loops.png)
 
 The dashboard design follows three loops.
 
@@ -48,16 +57,16 @@ For checkout, a requirement ID can link the status-mapping unit test, the end-to
 
 ### One Factory task
 
-![One task follows a Claude worktree, local tests, a PR, independent review, and human merge. Solid paths show behavior from the earlier preview. Dashed paths show additions planned for the rebuild.](https://raw.githubusercontent.com/rajitsaha/100xprism-factory/main/docs/diagrams/05-one-factory-task.png)
+![One task follows a Claude worktree, local tests, a PR, independent review, and human merge. Solid paths show behavior from the earlier preview. Dashed paths show additions planned for the rebuild.](docs/diagrams/05-one-factory-task.png)
 
 - **Earlier preview.** A Claude worker implemented and tested in its own worktree, opened a PR, and handed off the commit SHA. An independent reviewer could request fixes. The controller checked that approval matched the current head and waited for a human merge by default.
 - **Now built.** Factory sends a failed CI result back to the worker, reruns CI on the new merge candidate, and requires fresh review for a changed head. Once review and CI are green, Factory merges low-risk heads itself and leaves the rest for a human, with its reasons (per-task `auto`, `human`, or `decide`). After the merge, Factory passes the merged SHA and verification evidence to the epic release workflow.
 
 ### Several tasks in one epic
 
-![The checkout API and UI tasks run in parallel. Both must merge before the end-to-end task starts. The planned epic release follows merged-commit regression.](https://raw.githubusercontent.com/rajitsaha/100xprism-factory/main/docs/diagrams/06-parallel-epic-tasks.png)
+![The checkout API and UI tasks run in parallel. Both must merge before the end-to-end task starts. The planned epic release follows merged-commit regression.](docs/diagrams/06-parallel-epic-tasks.png)
 
-For checkout, **A** implements the API and **B** builds the UI against the agreed API contract. They can run at the same time because their worktrees and files are separate. **C** adds the end-to-end test after both PRs merge. The earlier scheduler supported dependencies and a parallelism limit. The proposed epic release waits for the required work to merge, runs regression on the final merged revision, then builds and verifies one artifact in staging.
+For checkout, **A** implements the API and **B** builds the UI against the agreed API contract. They can run at the same time because their worktrees and files are separate. **C** adds the end-to-end test after both PRs merge. The scheduler starts a task only after every task it depends on is verified, and runs at most `max_parallel` workers at once. The epic release (`release stage`) refuses to start while any task that has not been cancelled is unverified. It then deploys one image built from the pinned merged revision to staging and checks its health.
 
 ## How the pieces fit together
 
@@ -87,37 +96,47 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 | **Feature or epic** | Its PR spend plus shared planning, failed attempts that never reached a PR, and any model-assisted release or recovery work. |
 | **Product** | Feature spend plus product-wide work such as maintenance, incidents, and shared tooling, over a stated period. |
 
-**Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
+**Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
 
 ## Setup and first run
 
-**Prerequisites.** macOS or Linux, Python 3.11+ with `sqlite3`, Git, the GitHub CLI (`gh auth login`), Claude Code, and a running Docker Engine. Workers run inside an OS sandbox: Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
+### Prerequisites
 
-**Install the CLI** with any one of these. Each puts `100xprism-factory` on your `PATH`, which the `/factory` skill calls.
+- macOS or Linux
+- Python 3.11 or later
+- Git and the GitHub CLI, signed in with `gh auth login`
+- Claude Code
+- A running Docker Engine, which `100xprism-factory install` checks
+- Linux only: bubblewrap (`apt install bubblewrap`). Workers run inside an OS sandbox, which is Seatbelt on macOS and bubblewrap on Linux.
+
+### Install
+
+Each release is published under the same version to three registries. Use one.
+
+| Channel | Command | Notes |
+|---|---|---|
+| PyPI | `pipx install 100xprism-factory` or `uv tool install 100xprism-factory` | The CLI in its own environment. This is the direct install. |
+| npm | `npm install -g 100xprism-factory` | A launcher that runs the matching PyPI version through `uvx`, or through `pipx run` when uv is absent. It needs Node 18 or later and one of uv or pipx on `PATH`. |
+| GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:0.1.1 --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, so it cannot run workers. Run epics from a PyPI or npm install. |
+
+The [runbook](docs/RUNBOOK.md#1--install) covers installing from a checkout and the optional PostgreSQL backend.
+
+### First run
 
 ```bash
-pipx install 100xprism-factory          # PyPI, isolated environment
-uv tool install 100xprism-factory       # PyPI, with uv
-npm install -g 100xprism-factory        # npm; runs the same Python code with your Python 3.11+
-```
-
-**Set up the machine and a project.**
-
-```bash
-100xprism-factory install               # /factory skill + local database, after a Docker check
+100xprism-factory install             # once per machine
+100xprism-factory --version           # prints {"status": "ok", "code": "version", "version": "0.1.1", …}
 cd /path/to/project
-100xprism init                          # 100xPrism project setup
+100xprism init                        # configures this repo for 100xPrism
 100xprism-factory doctor --repo . --json
 claude
 ```
 
-`100xprism-factory install` writes the `/factory` Claude Code skill to `~/.claude/skills/factory/` and creates the Factory database. Run it again after every upgrade: it refreshes the skill and applies new schema migrations. `npx 100xprism-factory install` works for a one-off setup, but the skill needs the CLI to stay on `PATH`, so prefer a global install.
+`100xprism-factory install` checks Docker, installs the `/factory` skill into `~/.claude/skills/factory`, and creates and verifies the local SQLite schema. SQLite is the default database. `doctor` reports whether the repo, Docker, the database, and the skill are ready. Every command prints one JSON object on stdout and diagnostics on stderr.
 
-**Database.** No database server is needed. The default backend is SQLite, built into Python, stored at `~/.local/state/100xprism-factory/factory.sqlite3` (or under `$XDG_STATE_HOME`). PostgreSQL is optional: install the extra (`pipx install '100xprism-factory[postgres]'`), then run `100xprism-factory install --database postgres` to start a Factory-owned Compose service, or set `FACTORY_DATABASE_URL` to use your own server. The npm package does not bundle the PostgreSQL driver; use pipx or uv for that backend. [Database setup](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/DESIGN.md#database-setup)
+After you upgrade the package, run `100xprism-factory install` again. It refreshes the skill and applies new migrations.
 
-The [runbook](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/RUNBOOK.md) covers the whole lifecycle: plan approval, `run`, the live dashboard, gates and owner controls, the staging drill, and cleanup.
-
-Inside Claude Code, use any of these forms:
+### Use it in Claude Code
 
 ```text
 /factory Show whether card payments are available on the checkout page
@@ -127,13 +146,30 @@ Inside Claude Code, use any of these forms:
 
 A feature description starts intake and produces a plan for approval. An epic ID loads the epic, its approval state, and its tasks. A task ID loads the task and its parent requirements. Enter an ID by itself. The skill asks for clarification if an ID is malformed, missing from the current repo, or followed by more text, such as `TASK-107 continue`.
 
-The first demo will use one feature and three tasks in one repository.
+### From plan to release
 
-- [Architecture](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/ARCHITECTURE.md) covers component responsibilities, state, handoffs, cost, and release gates.
-- [Design specification](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/DESIGN.md) defines install behavior, CLI results, and the three `/factory` input routes.
-- [Implementation plan](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/IMPLEMENTATION-PLAN.md) orders the build, from installing the skill to proving staging recovery.
-- [Runbook](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/RUNBOOK.md) lists the commands for each step.
+The skill covers intake and the draft plan. The rest of the lifecycle runs from the CLI. `EPIC-1` stands for your epic's ID.
+
+| Step | Command |
+|---|---|
+| Open the plan PR for a human to review and merge | `100xprism-factory plan publish EPIC-1 --repo .` |
+| Verify the merged plan and create one issue per task | `100xprism-factory plan sync EPIC-1 --repo .` |
+| Run workers, reviews, and gates until every task is verified | `100xprism-factory run EPIC-1 --repo .` |
+| Watch progress in the browser, or as JSON | `100xprism-factory dashboard EPIC-1 --repo .` or `100xprism-factory status EPIC-1 --repo .` |
+| Deploy the verified epic to staging and check it | `100xprism-factory release stage EPIC-1 --repo . --policy policy.json` |
+| Remove worktrees after a verified release | `100xprism-factory cleanup EPIC-1 --repo .` |
+
+Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. The [runbook](docs/RUNBOOK.md) explains each step, the owner controls (`task pause`, `resume`, `retry`, `cancel`, `merge-mode`), who merges a green PR, and the recovery drill.
+
+### Documentation
+
+- [Runbook](docs/RUNBOOK.md) lists the commands for each step, from install to cleanup.
+- [Architecture](docs/ARCHITECTURE.md) covers component responsibilities, state, handoffs, cost, and release gates.
+- [Design specification](docs/DESIGN.md) defines install behavior, CLI results, and the three `/factory` input routes.
+- [Implementation plan](docs/IMPLEMENTATION-PLAN.md) orders the build, from installing the skill to proving staging recovery.
 
 ## Contribute
 
-Clone this repo, run `100xprism init`, open Claude Code, and use `/factory-dev` to test the checkout. The [contributor guide](https://github.com/rajitsaha/100xprism-factory/blob/main/CONTRIBUTING.md) specifies setup, automated tests, and the Claude smoke test.
+Clone this repo, run `100xprism init`, open Claude Code, and use `/factory-dev` to test the checkout. The [contributor guide](CONTRIBUTING.md) specifies setup, automated tests, and the Claude smoke test.
+
+Maintainers publish a release by pushing a `vX.Y.Z` tag that matches the version in `pyproject.toml`, `package.json`, and `prism_factory.__version__`. The [release workflow](.github/workflows/release.yml) publishes to PyPI first, then to GHCR and npm, and creates the GitHub release.

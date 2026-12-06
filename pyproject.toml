@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "100xprism-factory"
-dynamic = ["version"]
+version = "0.1.1"
 description = "Claude Code Factory: intake, approved plans, sandboxed workers, gates, and release evidence"
 readme = "README.md"
 license = "MIT"
@@ -42,9 +42,6 @@ postgres = ["psycopg[binary]>=3.1"]
 
 [tool.setuptools]
 package-dir = { "" = "src" }
-
-[tool.setuptools.dynamic]
-version = { attr = "prism_factory.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

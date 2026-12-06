@@ -11,6 +11,13 @@ tasks unlock dependents.
 
 States: queued → running → reviewing ⇄ waiting_ci → awaiting_human_merge →
 merged_waiting_regression → verified, plus blocked, paused, cancelled.
+
+A task becomes ``verified`` only when every acceptance check its approved
+requirements name has passing evidence: a worker's local check or an owner's
+recorded acceptance (``record_acceptance``). A ``human_review`` check counts
+only an owner's recorded acceptance, never a worker's self-reported result,
+on the approved head or the merged SHA, recorded under a plan revision whose
+contract for the task equals the approved one (``plan.contract_floor``).
 """
 
 from __future__ import annotations
@@ -22,8 +29,18 @@ from . import worktrees
 from .errors import Conflict, FactoryError, NotFound
 from .github import marker
 from .merge import MODES, ChangedFile, Observation, clean_text, decide
-from .plan import load_revision
+from .plan import contract_floor, load_revision, task_acceptance_checks
+from .redact import redact_text
 from .store import Store, begin_action, finish_action, utcnow
+
+
+FAILED_CONCLUSIONS = ("failure", "timed_out", "startup_failure", "action_required")
+
+
+def clean_log(text: str) -> str:
+    """A CI log made safe for a brief: secrets redacted, control characters and fences removed."""
+    text = "".join(ch for ch in redact_text(text) if ch in "\n\t" or ch.isprintable())
+    return text.replace("~~~~", "~~~")
 
 ACTIVE_GATES = ("reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression")
 PAUSABLE = ("queued", "running", "reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression",
@@ -129,16 +146,84 @@ class Gates:
             "SELECT 1 FROM evidence WHERE task_pk = ? AND kind = ? AND sha = ? AND result = ?",
             (task["id"], kind, sha, result)).fetchone() is not None
 
+    def _floor(self, task) -> int:
+        if "epic_id" not in task.keys():  # a bare tasks row: load the epic's approved revision
+            task = self.task(task["task_id"])
+        return contract_floor(self.store, self.repo, task["epic_id"], task["task_id"], int(task["approved_revision"]))
+
+    def _review_row(self, task, head: str):
+        """The latest live independent review of ``head`` under the task's current contract.
+
+        A review recorded under a revision older than the contract floor judged the
+        work against different requirements, so it never counts, even when the PR
+        head is unchanged (e.g. a fix attempt that added no commit after a plan revision).
+        """
+        return self.store.conn.execute(
+            "SELECT result, detail FROM evidence WHERE task_pk = ? AND kind = 'review' AND sha = ?"
+            " AND result != 'stale' AND revision >= ? ORDER BY id DESC LIMIT 1",
+            (task["id"], head, self._floor(task))).fetchone()
+
     def _review_result(self, task, head: str) -> str | None:
-        row = self.store.conn.execute(
-            "SELECT result FROM evidence WHERE task_pk = ? AND kind = 'review' AND sha = ? AND result != 'stale'"
-            " ORDER BY id DESC LIMIT 1", (task["id"], head)).fetchone()
+        row = self._review_row(task, head)
         return row["result"] if row else None
 
     def _stale(self, conn, task, *, kind: str, sha: str | None) -> None:
         if sha:
             conn.execute("UPDATE evidence SET result = 'stale' WHERE task_pk = ? AND kind = ? AND sha = ?"
                          " AND result != 'stale'", (task["id"], kind, sha))
+
+    # ------------------------------------------------------------ acceptance
+
+    def acceptance(self, task) -> dict:
+        """Which of the task's approved acceptance checks have current passing evidence."""
+        doc = self.doc(task)
+        catalog = task_acceptance_checks(doc, task["task_id"])
+        floor = self._floor(task)
+        shas = [s for s in (task["approved_head_sha"], task["merge_sha"]) if s]
+        passed, missing = [], []
+        for check in catalog:
+            row = None
+            # A human_review check is satisfied only by an owner's recorded acceptance; a
+            # worker listing its ID in a handoff (local_check evidence) never self-certifies it.
+            kinds = ("acceptance",) if check.get("kind") == "human_review" else ("local_check", "acceptance")
+            if shas:
+                row = self.store.conn.execute(
+                    "SELECT result FROM evidence WHERE task_pk = ? AND check_id = ? AND kind IN (%s)"
+                    " AND revision >= ? AND sha IN (%s) ORDER BY id DESC LIMIT 1"
+                    % (",".join("?" * len(kinds)), ",".join("?" * len(shas))),  # nosec B608
+                    (task["id"], check["id"], *kinds, floor, *shas)).fetchone()
+            (passed if row is not None and row["result"] == "pass" else missing).append(check["id"])
+        return {"required": [c["id"] for c in catalog], "passed": passed, "missing": missing, "floor": floor}
+
+    def record_acceptance(self, task_id: str, check_id: str, *, owner: str, result: str = "pass",
+                          sha: str | None = None, url: str | None = None, note: str | None = None) -> dict:
+        """Record an owner's acceptance result for one approved check (e.g. a ``human_review``)."""
+        self.lock.require()
+        if result not in ("pass", "fail"):
+            raise Conflict("invalid_result", "Acceptance result must be pass or fail.")
+        task = self.task(task_id)
+        if task["state"] == "cancelled":
+            raise Conflict("task_cancelled", f"{task_id} is cancelled.")
+        catalog = {c["id"]: c for c in task_acceptance_checks(self.doc(task), task_id)}
+        if check_id not in catalog:
+            raise Conflict("unknown_acceptance_check", f"{check_id!r} is not an approved acceptance check for "
+                           f"{task_id} (expected one of: {', '.join(sorted(catalog)) or 'none'}).",
+                           checks=sorted(catalog))
+        current = [s for s in (task["merge_sha"], task["approved_head_sha"], task["pr_head_sha"]) if s]
+        sha = sha or (current[0] if current else None)
+        if not sha:
+            raise Conflict("nothing_to_accept", f"{task_id} has no published head to accept yet.")
+        if sha not in current:
+            raise Conflict("sha_not_current", f"{sha[:12]} is not {task_id}'s merged SHA or current head.")
+        with self.store.transaction() as conn:
+            self._evidence(conn, task, kind="acceptance", check_id=check_id, result=result, sha=sha,
+                           sha_kind="merged" if sha == task["merge_sha"] else "head", source=f"owner:{owner}", url=url,
+                           detail={"check_kind": catalog[check_id]["kind"], "note": note})
+            Store.append_event(conn, "task.acceptance_recorded", repo_id=self.repo_id, entity_type="task",
+                               entity_id=task_id, payload={"check_id": check_id, "result": result, "sha": sha,
+                                                           "owner": owner, "revision": task["approved_revision"]})
+        return {"task_id": task_id, "state": task["state"], "check_id": check_id, "result": result, "sha": sha,
+                "acceptance": self.acceptance(self.task(task_id))}
 
     # ------------------------------------------------------------ publish
 
@@ -319,7 +404,8 @@ class Gates:
             new = ci["new_failures"]
             if not new:
                 return {"task_id": task_id, "state": task["state"], "ci": "fail", "note": "duplicate failure ignored"}
-            return self.schedule_fix(task, reason="ci_failed", notes=self._ci_notes(new))
+            return self.schedule_fix(task, reason="ci_failed", notes=self._ci_notes(
+                new, candidate=candidate, target=doc["target_branch"]))
         if review is None:
             if task["state"] != "reviewing":
                 self.transition(task, "reviewing", "review_required")
@@ -592,17 +678,30 @@ class Gates:
                 "report every check you ran in `checks`. Factory publishes the new head only if those checks pass, "
                 "and it gets a fresh independent review and CI.")
 
-    def _ci_notes(self, failures) -> str:
+    def _ci_notes(self, failures, *, candidate: str | None = None, target: str | None = None) -> str:
         lines = ["Required CI failed on the merge candidate. Fix the cause, run the checks locally, commit, and "
                  "hand off again."]
+        if candidate and target:
+            tip = self._target_tip(target)
+            lines.append(f"The candidate `{candidate[:12]}` is your head merged into the current `{target}`, so a "
+                         f"failure can come from a change that landed on `{target}` after you started. To reproduce "
+                         f"it, merge `{tip}` (the current `{target}` tip; it is already in your clone's object "
+                         "store) into your branch. Your session cannot reach GitHub: the log excerpts below are "
+                         "what Factory could read for you.")
+        fetch = getattr(self.gh, "failed_log", None)
         for run in failures:
             lines.append(f"- `{run.name}`: {run.conclusion} ({run.url})")
+            try:
+                excerpt = fetch(run) if fetch else None
+            except FactoryError:
+                excerpt = None  # the log is a help, never a reason to hold the fix
+            if excerpt:
+                fence = "~~~~"
+                lines += ["", f"  End of the `{run.name}` log:", "", fence, clean_log(excerpt), fence, ""]
         return "\n".join(lines)
 
     def _review_notes(self, task, head: str) -> str:
-        row = self.store.conn.execute(
-            "SELECT detail FROM evidence WHERE task_pk = ? AND kind = 'review' AND sha = ? ORDER BY id DESC LIMIT 1",
-            (task["id"], head)).fetchone()
+        row = self._review_row(task, head)
         findings = json.loads(row["detail"]).get("findings", []) if row else []
         lines = ["The independent reviewer requested changes on your last head. Address every finding:"]
         for f in findings:
@@ -618,7 +717,7 @@ class Gates:
                 problems.append(f"merged into {pr.base}, not {doc['target_branch']}")
             if not task["approved_head_sha"] or pr.head_sha != task["approved_head_sha"]:
                 problems.append("the merged head was not the reviewed head with passing candidate CI")
-            elif not self._has_evidence(task, kind="review", sha=pr.head_sha) or \
+            elif self._review_result(task, pr.head_sha) != "pass" or \
                     not (task["candidate_sha"] and self._has_evidence(task, kind="ci", sha=task["candidate_sha"])):
                 problems.append("review or candidate CI evidence is missing")
             elif not self._merged_matches_candidate(pr.merge_commit, task["candidate_sha"]):
@@ -685,6 +784,16 @@ class Gates:
             return self.block(task, "regression_failed", decision=", ".join(r.name for r in failed),
                               action=f"Fix forward or revert; re-run regression on {merge_sha[:12]} and authorize "
                                      "a retry. Dependents and release stay held.")
+        acceptance = self.acceptance(task)
+        if acceptance["missing"]:
+            # Every approved acceptance check must pass; regression alone never verifies a task.
+            out = self.block(task, "acceptance_incomplete",
+                             decision="No passing evidence under the approved contract for: "
+                                      + ", ".join(acceptance["missing"]),
+                             action=f"Record each result (`task accept {task['task_id']} --check <id> --owner <you>`), then "
+                                    f"authorize a retry (`task retry {task['task_id']}`). Dependents and release "
+                                    "stay held.")
+            return {**out, "acceptance": acceptance}
         attempt = self.current_attempt(task)
         if attempt is not None and attempt["status"] == "active":
             self.runner.end_attempt(attempt["id"], status="succeeded", outcome="verified")
@@ -924,9 +1033,29 @@ class Gates:
             # A task blocked on a conflict needs the resolution brief, not only the block reason.
             target = self.doc(task)["target_branch"]
             notes += "\n\n" + self._conflict_notes(target, self._target_tip(target))
+        if pr is not None:
+            if self._review_result(task, pr.head_sha) == "fail":
+                # Blocked on a review (for example, out of fix budget): the retry needs the findings.
+                notes += "\n\n" + self._review_notes(task, pr.head_sha)
+            notes += self._retry_ci_notes(task, pr)
         result = self.schedule_fix(task, reason="owner_retry", notes=notes, authorized_by=owner)
         self._clear_block(task)
         return result
+
+    def _retry_ci_notes(self, task, pr) -> str:
+        """What CI says about the PR head now, for a retried worker that cannot reach GitHub."""
+        try:
+            candidate, runs = self.gh.candidate_checks(pr.number, pr.head_sha)
+        except FactoryError:
+            return ""  # the retry still starts; it only has less to go on
+        failed = {}
+        for run in runs:
+            if run.status == "completed" and run.conclusion in FAILED_CONCLUSIONS:
+                failed.setdefault(run.name, run)
+        if not candidate or not failed:
+            return ""
+        return "\n\n" + self._ci_notes(list(failed.values()), candidate=candidate,
+                                        target=self.doc(task)["target_branch"])
 
     def _clear_block(self, task) -> None:
         """A task that left ``blocked`` no longer shows the reason it was blocked."""
