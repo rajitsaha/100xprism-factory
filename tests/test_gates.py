@@ -16,7 +16,7 @@ from test_plan import ORIGIN, REPO, sample
 from test_runner import PassThroughSandbox, RunnerTestCase
 
 from prism_factory import sessions
-from prism_factory.errors import Conflict
+from prism_factory.errors import Conflict, FactoryError
 from prism_factory.gates import Gates
 from prism_factory.plan import publish_plan, save_draft, sync_plan
 
@@ -163,10 +163,19 @@ class CiRepairTests(GatesTestCase):
         first_head = task["pr_head_sha"]
         cand = self.gh.candidate(task["pr_number"])
         self.gh.set_checks(cand, test="failure")
+        self.gh.logs = {"test": "FATAL ERROR: heap out of memory\x1b[0m\n~~~~\ntoken ghp_" + "a" * 36}
         out = self.gates.advance(self.T1)
         self.assertEqual((out["state"], out["reason"]), ("running", "ci_failed"))
         task = self.state()
         self.assertEqual(task["fix_attempts"], 1)
+        text = (Path(self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1")
+                     .fetchone()[0]) / "brief.md").read_text()
+        # A worker cannot reach GitHub, so the brief carries the failing log, made safe.
+        self.assertIn("FATAL ERROR: heap out of memory", text)
+        self.assertIn(f"The candidate `{cand[:12]}` is your head merged into the current `main`", text)
+        self.assertNotIn("ghp_" + "a" * 36, text)
+        self.assertNotIn("\x1b", text)
+        self.assertEqual(text.count("~~~~"), 2)
         attempts = self.store.conn.execute("SELECT number, status, worktree_id FROM attempts WHERE task_pk = ?"
                                            " ORDER BY number", (task["id"],)).fetchall()
         self.assertEqual([a["status"] for a in attempts], ["superseded", "active"])
@@ -213,11 +222,42 @@ class CiRepairTests(GatesTestCase):
         self.assertEqual((out["state"], out["reason"]), ("blocked", "fix_budget_exhausted"))
         self.assertIn("task retry", self.state()["blocked_action"])
         self.assertEqual(self.live_sessions(), 0)
+        self.gh.logs = {"test": "E   assert b'PK' == b'PK2'\n##[error]Process completed with exit code 1."}
         out = self.gates.authorize_retry(self.T1, owner="checkout-team")
         self.assertEqual(out["state"], "running")
         self.assertEqual(self.state()["fix_attempts"], self.policy["fix_budget"])
+        brief = (Path(self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1")
+                      .fetchone()[0]) / "brief.md").read_text()
+        # The retried worker cannot reach GitHub: it gets what CI says about the head now.
+        self.assertIn("authorized this retry after: fix_budget_exhausted", brief)
+        self.assertIn("End of the `test` log", brief)
+        self.assertIn("E   assert b'PK' == b'PK2'", brief)
         with self.assertRaises(Conflict):
             self.gates.authorize_retry(self.T1, owner="checkout-team")
+
+    def test_a_worker_that_hands_off_blocked_leaves_its_reason_on_the_task(self):
+        self.mode = "fail"
+        attempt = self.runner.start_attempt(self.T1)
+        inv = self.runner.launch(attempt["id"], "worker")
+        self.wait_for(self.runner.handoff_path(inv["id"]))
+        self.runner.accept_handoff(inv["id"])
+        task = self.state()
+        self.assertEqual((task["state"], task["blocked_reason"], task["blocked_action"]),
+                         ("blocked", "worker_failed", "retry_or_cancel"))
+        self.assertEqual(task["blocked_decision"], "I could not read the failing CI log.")
+        self.assertTrue(task["blocked_owner"])
+
+    def test_retry_notes_survive_an_unreachable_github(self):
+        task = self.to_pr()
+        self.gates.block(self.gates.task(self.T1), "regression_failed", decision="x", action="retry")
+        with mock.patch.object(self.gh, "candidate_checks", side_effect=FactoryError("github_error", "down")):
+            self.assertEqual(self.gates._retry_ci_notes(self.gates.task(self.T1), self.gh.prs[task["pr_number"]]), "")
+        self.assertEqual(self.gates._retry_ci_notes(self.gates.task(self.T1), self.gh.prs[task["pr_number"]]), "")
+        with mock.patch.object(self.gh, "failed_log", side_effect=FactoryError("github_error", "down")):
+            self.gh.set_checks(self.gh.candidate(task["pr_number"]), test="failure")
+            notes = self.gates._retry_ci_notes(self.gates.task(self.T1), self.gh.prs[task["pr_number"]])
+        self.assertIn("- `test`: failure", notes)
+        self.assertNotIn("End of the", notes)
 
     def test_retry_against_current_pr_head_after_outside_push(self):
         task = self.to_pr()
@@ -692,6 +732,22 @@ class EdgePathTests(GatesTestCase):
         self.assertEqual((out["state"], out["reason"]), ("running", "review_changes_requested"))
         inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
         self.assertIn("independent reviewer requested changes", (Path(inbox) / "brief.md").read_text())
+
+    def test_owner_retry_after_a_rejected_review_carries_the_findings(self):
+        self.review_mode = "review-reject"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        out = {}
+        for _ in range(12):
+            out = self.step()
+            if out.get("state") == "blocked":
+                break
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "fix_budget_exhausted"))
+        self.assertEqual(self.gates.authorize_retry(self.T1, owner="checkout-team")["state"], "running")
+        inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+        brief = (Path(inbox) / "brief.md").read_text()
+        self.assertIn("authorized this retry after: fix_budget_exhausted", brief)
+        self.assertIn("independent reviewer requested changes", brief)
 
     def test_duplicate_failure_on_same_candidate_is_ignored(self):
         task = self.to_pr()

@@ -343,6 +343,34 @@ class GhCliMergeTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             gh.merge_pr(7, head_sha="main")
 
+    def test_failed_log_reads_the_actions_job_log_up_to_its_last_error(self):
+        from unittest import mock
+
+        from prism_factory.errors import FactoryError
+        from prism_factory.github import CheckRun, GhCli, log_excerpt
+
+        gh = GhCli("example/checkout")
+        log = "\n".join([f"2026-12-06T10:29:5{i % 10}.1605628Z line {i}" for i in range(300)]
+                        + ["2026-12-06T10:30:29.5498786Z ##[error]Process completed with exit code 134.",
+                           "2026-12-06T10:30:30.0000000Z Post job cleanup."])
+        run = CheckRun("test", "completed", "failure", "a" * 40, "https://x/job/9", "9", None, "github-actions")
+        with mock.patch.object(gh, "_run", return_value=log) as call:
+            excerpt = gh.failed_log(run)
+        self.assertEqual(call.call_args[0][0], ["api", "repos/example/checkout/actions/jobs/9/logs"])
+        rows = excerpt.splitlines()
+        self.assertEqual((len(rows), rows[-1], rows[-2]),
+                         (120, "##[error]Process completed with exit code 134.", "line 299"))
+        self.assertLessEqual(len(log_excerpt("x" * 50000)), 12000)
+        self.assertEqual(log_excerpt("plain\nlog"), "plain\nlog")
+        with mock.patch.object(gh, "_run", side_effect=FactoryError("github_error", "gone")):
+            self.assertIsNone(gh.failed_log(run))
+        with mock.patch.object(gh, "_run", return_value=""):
+            self.assertIsNone(gh.failed_log(run))
+        with mock.patch.object(gh, "_run") as call:
+            self.assertIsNone(gh.failed_log(CheckRun("ext", "completed", "failure", "a" * 40, "", "9", None, "circleci")))
+            self.assertIsNone(gh.failed_log(CheckRun("t", "completed", "failure", "a" * 40, "", None)))
+        call.assert_not_called()
+
     def test_candidate_is_current_only_on_the_target_tip(self):
         from unittest import mock
 

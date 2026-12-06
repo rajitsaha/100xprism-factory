@@ -232,8 +232,10 @@ def _open_controller(ctx: Context, args):
     from .controller import open_controller
 
     idle = getattr(args, "idle_minutes", None)
+    session = getattr(args, "session_minutes", None)
     return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "headless"), open_store=_open_store,
-                           idle_timeout=None if idle is None else round(idle * 60))
+                           idle_timeout=None if idle is None else round(idle * 60),
+                           session_timeout=None if session is None else round(session * 60))
 
 
 @command("task.start", capability=WORKER_LAUNCH)
@@ -340,8 +342,15 @@ def _run(ctx: Context, args) -> dict:
     ctx.require(GITHUB_WRITE)
     with _open_controller(ctx, args) as c:
         scheduler = c.scheduler(args.epic_id)
-        out = scheduler.run(interval=args.interval, max_ticks=args.max_ticks,
-                            sleep=_sleeper(args.interval), on_tick=_tick_reporter())
+        try:
+            out = scheduler.run(interval=args.interval, max_ticks=args.max_ticks,
+                                sleep=_sleeper(args.interval), on_tick=_tick_reporter())
+        except KeyboardInterrupt:
+            # Ctrl-C is the documented way to stop: say what happens next instead of a traceback.
+            diag("factory: stopped. Running sessions keep going; the next `run` picks them up.")
+            return envelope(ctx, "ok", "run_stopped", repo=c.repo.canonical, epic_id=args.epic_id,
+                            states={r["task_id"]: r["state"] for r in scheduler.tasks()},
+                            blockers=scheduler.blockers())
         code = "epic_verified" if out["done"] else "epic_in_progress"
         return envelope(ctx, "ok", code, repo=c.repo.canonical, epic_id=args.epic_id, ticks=out["ticks"],
                         states=out["states"], blockers=out["blockers"], launched=out["launched"])
@@ -432,6 +441,22 @@ def _idle_minutes(value: str) -> float:
         minutes = math.nan
     if not math.isfinite(minutes) or (minutes != 0 and minutes < MIN_IDLE_MINUTES):
         raise argparse.ArgumentTypeError(f"--idle-minutes must be 0 (off) or at least {MIN_IDLE_MINUTES} minutes")
+    return minutes
+
+
+MIN_SESSION_MINUTES, MAX_SESSION_MINUTES = 5, 480
+
+
+def _session_minutes(value: str) -> float:
+    import math
+
+    try:
+        minutes = float(value)
+    except ValueError:
+        minutes = math.nan
+    if not math.isfinite(minutes) or not MIN_SESSION_MINUTES <= minutes <= MAX_SESSION_MINUTES:
+        raise argparse.ArgumentTypeError(
+            f"--session-minutes must be between {MIN_SESSION_MINUTES} and {MAX_SESSION_MINUTES} minutes")
     return minutes
 
 
@@ -697,6 +722,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--idle-minutes", type=_idle_minutes, default=None,
                    help="stop a session whose log has not grown for this many minutes (default 20, minimum 2; "
                         "0 disables)")
+    p.add_argument("--session-minutes", type=_session_minutes, default=None,
+                   help="hard limit for one worker or reviewer session, in minutes (default 60; 5 to 480). Your "
+                        "Claude login must stay valid that long, plus five minutes")
     p.add_argument("--json", action="store_true", help="JSON output (always on)")
     p.set_defaults(handler="run")
 
