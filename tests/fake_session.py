@@ -54,6 +54,9 @@ results = {p: can_write(p) for p in probes}
 results["worktree"] = can_write(os.getcwd())
 results["tmpdir"] = {"TMPDIR": os.environ.get("TMPDIR"), "CLAUDE_CODE_TMPDIR": os.environ.get("CLAUDE_CODE_TMPDIR"),
                      "writable": can_write(os.environ.get("CLAUDE_CODE_TMPDIR") or "/nonexistent")}
+results["caches"] = {name: {"path": os.environ.get(name), "writable": can_write(os.environ.get(name) or "/nonexistent")}
+                     for name in ("XDG_CACHE_HOME", "npm_config_cache", "YARN_CACHE_FOLDER", "UV_CACHE_DIR",
+                                  "PIP_CACHE_DIR", "GOCACHE", "GOMODCACHE")}
 with open(os.path.join(inbox, "probe.json"), "w") as fh:
     json.dump(results, fh)
 

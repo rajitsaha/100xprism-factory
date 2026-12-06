@@ -89,6 +89,35 @@ def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[s
     return argv
 
 
+# Package managers keep their caches under $HOME by default, which the sandbox protects, so
+# `npm ci` or `uv sync` would fail in a session. Each variable gets its own directory under
+# the session's cache root.
+CACHE_ENV = {"XDG_CACHE_HOME": "xdg", "npm_config_cache": "npm", "YARN_CACHE_FOLDER": "yarn", "UV_CACHE_DIR": "uv",
+             "PIP_CACHE_DIR": "pip", "GOCACHE": "go-build", "GOMODCACHE": "go-mod"}
+
+
+def session_cache_root(role: str, workdir: Path, session_tmp: Path) -> Path:
+    """Where a session's package-manager caches live.
+
+    A worker's caches sit inside its task clone's ``.git`` directory: untracked, kept across
+    the task's attempts, and removed with the clone. A reviewer's checkout is read-only, so
+    its caches live in the session temp dir and go when the session exits.
+    """
+    git_dir = Path(workdir) / ".git"
+    if role == "worker" and git_dir.is_dir() and not git_dir.is_symlink():
+        return git_dir / "factory-cache"
+    return Path(session_tmp) / "cache"
+
+
+def session_cache_env(root: Path) -> dict:
+    env = {}
+    for name, sub in CACHE_ENV.items():
+        path = Path(root) / sub
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env[name] = str(path)
+    return env
+
+
 def session_tmpdir(invocation_id: str) -> Path:
     """The private temp dir a session uses for TMPDIR and CLAUDE_CODE_TMPDIR."""
     return Path(tempfile.gettempdir()) / f"factory-{invocation_id}"
@@ -348,7 +377,9 @@ class Runner:
             lines += ["", "## Your job",
                       "Implement the task in the worktree only. Run the relevant tests. Commit your work on the "
                       "worktree branch (do not push; Factory publishes branches).",
-                      "Do not write outside the worktree and your inbox; the sandbox blocks it.", "",
+                      "Do not write outside the worktree and your inbox; the sandbox blocks it. Your home directory is "
+                      "read-only, so Factory points the npm, yarn, uv, pip, and Go caches (and XDG_CACHE_HOME) at a "
+                      "writable directory; set any other tool's cache or state path under $TMPDIR yourself.", "",
                       "## Hand off",
                       f"When done, publish exactly one handoff JSON (create-only) to your inbox `{inbox}`:", "",
                       "```bash", handoff_cmd, "```", "",
@@ -524,6 +555,7 @@ class Runner:
             "FACTORY_WORKTREE_NAME": wt["name"], "FACTORY_ROLE": role, "CLAUDE_CONFIG_DIR": str(claude_home),
             "TMPDIR": str(session_tmp), "CLAUDE_CODE_TMPDIR": str(session_tmp),
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
+            **session_cache_env(session_cache_root(role, workdir, session_tmp)),
         })
         context["sandbox"] = sandbox.name
         context["login"] = ("operator_subscription" if login is not None else
