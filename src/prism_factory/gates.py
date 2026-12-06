@@ -951,6 +951,9 @@ class Gates:
             target = self.doc(task)["target_branch"]
             notes += "\n\n" + self._conflict_notes(target, self._target_tip(target))
         if pr is not None:
+            if self._review_result(task, pr.head_sha) == "fail":
+                # Blocked on a review (for example, out of fix budget): the retry needs the findings.
+                notes += "\n\n" + self._review_notes(task, pr.head_sha)
             notes += self._retry_ci_notes(task, pr)
         result = self.schedule_fix(task, reason="owner_retry", notes=notes, authorized_by=owner)
         self._clear_block(task)

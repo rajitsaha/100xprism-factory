@@ -733,6 +733,22 @@ class EdgePathTests(GatesTestCase):
         inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
         self.assertIn("independent reviewer requested changes", (Path(inbox) / "brief.md").read_text())
 
+    def test_owner_retry_after_a_rejected_review_carries_the_findings(self):
+        self.review_mode = "review-reject"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        out = {}
+        for _ in range(12):
+            out = self.step()
+            if out.get("state") == "blocked":
+                break
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "fix_budget_exhausted"))
+        self.assertEqual(self.gates.authorize_retry(self.T1, owner="checkout-team")["state"], "running")
+        inbox = self.store.conn.execute("SELECT inbox FROM invocations ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+        brief = (Path(inbox) / "brief.md").read_text()
+        self.assertIn("authorized this retry after: fix_budget_exhausted", brief)
+        self.assertIn("independent reviewer requested changes", brief)
+
     def test_duplicate_failure_on_same_candidate_is_ignored(self):
         task = self.to_pr()
         cand = self.gh.candidate(task["pr_number"])

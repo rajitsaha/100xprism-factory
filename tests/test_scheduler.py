@@ -594,6 +594,14 @@ class CliTests(SchedulerTestCase):
         for bad in ("-1", "soon", "nan", "inf", "1", "0.01"):
             code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--idle-minutes", bad], ctx=self.ctx())
             self.assertEqual(code, 2, bad)
+        def interrupted(_seconds):
+            raise KeyboardInterrupt
+
+        with mock.patch("prism_factory.cli._sleeper", return_value=interrupted):
+            code, out, err = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--interval", "0"], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (0, "run_stopped"), err)
+        self.assertIn("Running sessions keep going", err)
+        self.assertLessEqual({self.A, self.B}, set(out["states"]))
         for bad in ("0", "4", "481", "soon", "nan", "inf", "-60"):
             code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--session-minutes", bad],
                                     ctx=self.ctx())

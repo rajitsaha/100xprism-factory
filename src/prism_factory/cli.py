@@ -342,8 +342,15 @@ def _run(ctx: Context, args) -> dict:
     ctx.require(GITHUB_WRITE)
     with _open_controller(ctx, args) as c:
         scheduler = c.scheduler(args.epic_id)
-        out = scheduler.run(interval=args.interval, max_ticks=args.max_ticks,
-                            sleep=_sleeper(args.interval), on_tick=_tick_reporter())
+        try:
+            out = scheduler.run(interval=args.interval, max_ticks=args.max_ticks,
+                                sleep=_sleeper(args.interval), on_tick=_tick_reporter())
+        except KeyboardInterrupt:
+            # Ctrl-C is the documented way to stop: say what happens next instead of a traceback.
+            diag("factory: stopped. Running sessions keep going; the next `run` picks them up.")
+            return envelope(ctx, "ok", "run_stopped", repo=c.repo.canonical, epic_id=args.epic_id,
+                            states={r["task_id"]: r["state"] for r in scheduler.tasks()},
+                            blockers=scheduler.blockers())
         code = "epic_verified" if out["done"] else "epic_in_progress"
         return envelope(ctx, "ok", code, repo=c.repo.canonical, epic_id=args.epic_id, ticks=out["ticks"],
                         states=out["states"], blockers=out["blockers"], launched=out["launched"])
