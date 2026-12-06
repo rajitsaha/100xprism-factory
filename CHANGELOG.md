@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to 100xPrism Factory are recorded here. Versions follow [semantic versioning](https://semver.org/). The newest release section must match the package version.
+
+## [Unreleased]
+
+## [0.1.1] - 2026-12-06
+
+### Added
+
+- `python -m prism_factory` runs the CLI.
+- PyPI project metadata: SPDX license with the license file, author, keywords, classifiers, and links to the runbook, changelog, and issues.
+- `CHANGELOG.md` and `RELEASING.md`, which covers registry setup, cutting a release, and recovering from a failed publish.
+- `run --session-minutes N` (5 to 480, default 60) sets the limit for each worker or reviewer session.
+
+### Fixed
+
+- Workers can run `npm ci`, `uv sync`, and other package installs: sessions get npm, yarn, uv, pip, Go, and `XDG_CACHE_HOME` caches in a writable directory.
+- A CI fix brief carries the end of each failed Actions job log (redacted), and an owner retry carries the open review findings and the PR head's CI state.
+- A task blocked by a worker's `blocked` or `failed` handoff records `worker_blocked` or `worker_failed` with the worker's blockers.
+- Ctrl-C during `run` prints `run_stopped` and the task states instead of a traceback.
+- Plans enforce the acceptance catalog, and revising a plan invalidates earlier verification.
+
+## [0.1.0] - 2026-12-05
+
+First public release: `100xprism-factory` on PyPI and npm, and an image at `ghcr.io/rajitsaha/100xprism-factory`.
+
+### Added
+
+- `/factory` Claude Code skill and the `100xprism-factory` CLI: intake for a feature request, `EPIC-<n>`, or `TASK-<n>`, with JSON results and stable exit codes.
+- Draft plans with immutable revisions, plan PR publishing, and issue reconciliation after a human merges the plan.
+- Claude workers in sandboxed Git worktrees (Seatbelt on macOS, bubblewrap on Linux) with durable handoffs, independent review of the exact PR head, CI repair, and conflict retries.
+- Merge decisions per task (`human`, `auto`, or `decide`), owner controls, a dependency-aware scheduler with a parallelism limit, and restart reconciliation.
+- Live loopback dashboard with token-authenticated access, event replay, and AI spend per PR, feature, and product.
+- Release flow: baseline, protected staging through the Docker provider, a breach-and-recovery drill with alert receipts, and cleanup after a verified release.
+- SQLite by default with no server needed; optional PostgreSQL through `FACTORY_DATABASE_URL` or a Factory-managed Compose service.
+- Distribution: PyPI wheel and sdist, an npm launcher that runs the matching PyPI version through `uvx` or `pipx run`, a CLI image on GHCR, and a tag-driven release workflow.

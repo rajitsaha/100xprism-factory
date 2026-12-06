@@ -1,15 +1,38 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "100xprism-factory"
-version = "0.1.0"
+version = "0.1.1"
 description = "Claude Code Factory: intake, approved plans, sandboxed workers, gates, and release evidence"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Rajit Saha" }]
 requires-python = ">=3.11"
 dependencies = []
+keywords = ["claude-code", "ai-coding", "agents", "software-factory", "ai-dlc", "100xprism"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Build Tools",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/rajitsaha/100xprism-factory"
+Documentation = "https://github.com/rajitsaha/100xprism-factory/blob/main/docs/RUNBOOK.md"
+Changelog = "https://github.com/rajitsaha/100xprism-factory/blob/main/CHANGELOG.md"
+Issues = "https://github.com/rajitsaha/100xprism-factory/issues"
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.1"]
@@ -30,5 +53,4 @@ prism_factory = [
   "resources/*.js",
   "migrations/sqlite/*.sql",
   "migrations/postgres/*.sql",
-  "migrations/postgres/*.yml",
 ]

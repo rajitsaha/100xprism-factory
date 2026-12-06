@@ -1,6 +1,6 @@
 {
   "name": "100xprism-factory",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Claude Code Factory: intake, approved plans, sandboxed workers, gates, and release evidence",
   "license": "MIT",
   "repository": {

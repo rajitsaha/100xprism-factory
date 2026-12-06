@@ -6,6 +6,25 @@
 
 **Stack.** Python 3.11+, standard-library SQLite, Git, Claude Code, GitHub CLI, and a running Docker Engine on macOS and Linux. Use one GitHub demo repo and a human-controlled target branch. Start with a local CLI and tests. Add release access only when the task and evidence contract works.
 
+## Status at release 0.1.0
+
+Every task below has its code and automated tests on `main`, and CI runs them on macOS and Linux. The checkboxes keep the original acceptance list; they are not ticked because several items are manual demonstrations (a disposable GitHub repo, a Claude Code session, a real staging drill) that this document does not record. Record those runs in the PR or release that performs them.
+
+| Task | Code | Automated tests |
+|---|---|---|
+| T01 · Package and checkout launcher | `install.py`, `prereq.py`, `scripts/dev_factory.py` | `test_install.py` |
+| T02 · Repo and input | `repo.py`, `intake.py` | `test_intake.py` |
+| T03 · Draft plans | `store.py`, `plan.py`, `migrations/sqlite/` | `test_plan.py` |
+| T04 · Plan approval and issues | `github.py`, `plan.py` | `test_plan_approval.py` |
+| T05 · Worker and handoff | `runner.py`, `sessions.py`, `sandbox.py`, `handoff.py`, `worktrees.py` | `test_runner.py`, `test_sessionview.py` |
+| T06 · Review, CI, merge | `gates.py`, `merge.py`, `owner.py` | `test_gates.py`, `test_merge.py` |
+| T07 · Dependencies and restart | `scheduler.py`, `controller.py` | `test_scheduler.py` |
+| T08 · Events and cost | `usage.py`, `dashboard.py`, `resources/dashboard.*` | `test_usage.py`, `test_dashboard.py`, `test_dashboard_ui.py`, `tests/js/` |
+| T09 · Staging drill and cleanup | `release.py`, `cleanup.py` | `test_release.py`, `test_cleanup.py` |
+| T10 · PostgreSQL | `pg.py`, `migrations/postgres/` | `test_postgres.py` |
+
+Distribution (PyPI, GHCR, npm, and the release workflow) is described in [RELEASING.md](../RELEASING.md).
+
 ## Milestones
 
 | Milestone | What an operator can demonstrate |

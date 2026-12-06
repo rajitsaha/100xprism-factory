@@ -21,7 +21,7 @@ Each release is published under the same version in three places.
 | npm | `npm install -g 100xprism-factory` | A launcher that runs the matching PyPI version through `uvx`, or `pipx run` when uv is absent. It needs one of them on `PATH`. `npx 100xprism-factory doctor` works for one-off commands, but the `/factory` skill calls `100xprism-factory` by name, so install it globally before `100xprism-factory install`. Set `PRISM_FACTORY_CLI` to an installed executable to bypass the runners. |
 | GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:<version> --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, and a container cannot apply the host's worker sandbox, so run epics from a host install. |
 
-Maintainers publish all three by pushing a `vX.Y.Z` tag that matches the version in `pyproject.toml`, `package.json`, and `prism_factory.__version__`. The [release workflow](../.github/workflows/release.yml) publishes to PyPI first and stops if that fails.
+Maintainers publish all three by pushing a `vX.Y.Z` tag that matches the version in `pyproject.toml`, `package.json`, and `prism_factory.__version__`. The [release workflow](../.github/workflows/release.yml) publishes to PyPI first and stops if that fails. [RELEASING.md](../RELEASING.md) has the full steps, and [CHANGELOG.md](../CHANGELOG.md) lists what each version changed.
 
 To run an unreleased revision, install from a checkout of this repo with `pipx install .`. If `pipx` is not installed, use one of these instead. Each puts `100xprism-factory` in an isolated environment; the rest of the steps are unchanged.
 
@@ -33,7 +33,7 @@ To run an unreleased revision, install from a checkout of this repo with `pipx i
 
 If you installed the PostgreSQL extra, upgrade with `'.[postgres]'` in place of `.`, or the driver is dropped. uv needs `--reinstall`, not `--force`, to rebuild after a pull, because the package version does not change between commits. For the venv, use any Python 3.11+ interpreter.
 
-`uv tool` links the executable into `~/.local/bin` by default (`uv tool dir --bin` shows where), and `uv tool update-shell` adds that directory to `PATH`. With a plain venv, link the executable yourself (`mkdir -p ~/.local/bin && ln -s ~/.venvs/factory/bin/100xprism-factory ~/.local/bin/`, with `~/.local/bin` on `PATH`) or call it by its full path. To get pipx itself, run `brew install pipx` (macOS) or `apt install pipx` (Debian/Ubuntu), then `pipx ensurepath`. After an upgrade, run `100xprism-factory install` again to refresh the skill and apply new migrations.
+`uv tool` links the executable into `~/.local/bin` by default (`uv tool dir --bin` shows where), and `uv tool update-shell` adds that directory to `PATH`. With a plain venv, link the executable yourself (`mkdir -p ~/.local/bin && ln -s ~/.venvs/factory/bin/100xprism-factory ~/.local/bin/`, with `~/.local/bin` on `PATH`) or call it by its full path. From 0.1.1, `python -m prism_factory` also runs the CLI from any environment it is installed in. To get pipx itself, run `brew install pipx` (macOS) or `apt install pipx` (Debian/Ubuntu), then `pipx ensurepath`. After an upgrade, run `100xprism-factory install` again to refresh the skill and apply new migrations.
 
 PostgreSQL is optional. Install the extra (see the table above), then run one of these:
 
