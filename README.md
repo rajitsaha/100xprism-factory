@@ -94,14 +94,14 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 **Prerequisites.** macOS or Linux, Python 3.11+, Git, the GitHub CLI, Claude Code, and a running Docker Engine. Workers run inside an OS sandbox: Seatbelt on macOS or bubblewrap on Linux. SQLite is the default database. The optional PostgreSQL backend reuses a configured server or provisions a Factory-owned Compose service. Install applies and verifies the schema before Factory accepts work. [Database setup](docs/DESIGN.md#database-setup)
 
 ```bash
-pipx install .                # or: uv tool install .   (no pipx? see the runbook)
+pipx install 100xprism-factory   # or: uv tool install 100xprism-factory, or npm install -g 100xprism-factory
 100xprism-factory install
 cd /path/to/project
 100xprism init
 claude
 ```
 
-`100xprism-factory install` installs the Factory runtime and its `/factory` Claude Code skill once per machine, after checking Docker. It also creates and verifies the local SQLite schema. The existing `100xprism init` configures the current repo for 100xPrism. The [runbook](docs/RUNBOOK.md) covers the whole lifecycle: plan approval, `run`, the live dashboard, gates and owner controls, the staging drill, and cleanup.
+`100xprism-factory install` installs the Factory runtime and its `/factory` Claude Code skill once per machine, after checking Docker. It also creates and verifies the local SQLite schema. The existing `100xprism init` configures the current repo for 100xPrism. Releases are published to [PyPI](https://pypi.org/project/100xprism-factory/), to npm as a launcher that runs the same PyPI version through uv or pipx, and to GHCR as a CLI image; the [runbook](docs/RUNBOOK.md#1--install) compares them and covers installing from a checkout. The [runbook](docs/RUNBOOK.md) covers the whole lifecycle: plan approval, `run`, the live dashboard, gates and owner controls, the staging drill, and cleanup.
 
 Inside Claude Code, use any of these forms:
 

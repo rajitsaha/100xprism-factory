@@ -4,7 +4,7 @@ The first milestone is a local, installable `/factory` skill that resolves the c
 
 ## SETUP-01 · Install the skill
 
-Bootstrap the CLI from a checked-out revision with `pipx install .`, or with `uv tool install .` or a virtualenv `pip install .` where pipx is unavailable ([runbook](RUNBOOK.md#1--install)). The package exposes `100xprism-factory`. This is a proposed bootstrap for the demo.
+Install a release with `pipx install 100xprism-factory` (the [runbook](RUNBOOK.md#1--install) lists the npm and container channels). Bootstrap the CLI from a checked-out revision with `pipx install .`, or with `uv tool install .` or a virtualenv `pip install .` where pipx is unavailable ([runbook](RUNBOOK.md#1--install)). The package exposes `100xprism-factory`. This is a proposed bootstrap for the demo.
 
 ```bash
 100xprism-factory install

@@ -740,6 +740,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run(argv: list[str] | None = None, ctx: Context | None = None) -> int:
     ctx = ctx or installed_context()
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv == ["--version"]:  # conventional spelling of the `version` command
+        argv = ["version"]
     try:
         args = build_parser().parse_args(argv)
         payload = _HANDLERS[args.handler](ctx, args)
