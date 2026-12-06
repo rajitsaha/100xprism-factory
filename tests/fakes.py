@@ -116,6 +116,10 @@ class FakeGitHub:
         self._maybe_fail("check_runs")
         return list(self.checks.get(sha, []))
 
+    def failed_log(self, run: CheckRun) -> str | None:
+        self._maybe_fail("failed_log")
+        return getattr(self, "logs", {}).get(run.name)
+
     def candidate_checks(self, number: int, head_sha: str | None = None):
         self._maybe_fail("candidate_checks")
         pr = self.prs[int(number)]

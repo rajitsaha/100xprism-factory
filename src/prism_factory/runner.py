@@ -677,6 +677,14 @@ class Runner:
                              (sha, next_action, attempt["id"]))
                 conn.execute("UPDATE worktrees SET head_sha = COALESCE(?, head_sha) WHERE id = ?", (sha, inv["worktree_id"]))
                 conn.execute("UPDATE tasks SET state = ? WHERE id = ?", (state, task["id"]))
+                if state == "blocked":
+                    # Say why on the task itself, so the dashboard and an owner retry carry the worker's reason.
+                    said = [b for b in doc.get("blockers") or [] if isinstance(b, str) and b.strip()]
+                    decision = redact_text(" ".join(said) or str(doc.get("next_action") or doc.get("summary") or ""))
+                    plan = load_revision(self.store, self.repo, task["epic_id"], int(task["approved_revision"]))
+                    conn.execute("UPDATE tasks SET state_changed_at = ?, blocked_reason = ?, blocked_decision = ?,"
+                                 " blocked_action = 'retry_or_cancel', blocked_owner = ? WHERE id = ?",
+                                 (now, f"worker_{doc['result']}", decision[:1000], plan.get("owner"), task["id"]))
                 for check in doc.get("checks", []):
                     if isinstance(check, dict) and isinstance(check.get("id"), str):
                         conn.execute(

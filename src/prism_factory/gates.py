@@ -23,7 +23,17 @@ from .errors import Conflict, FactoryError, NotFound
 from .github import marker
 from .merge import MODES, ChangedFile, Observation, clean_text, decide
 from .plan import load_revision
+from .redact import redact_text
 from .store import Store, begin_action, finish_action, utcnow
+
+
+FAILED_CONCLUSIONS = ("failure", "timed_out", "startup_failure", "action_required")
+
+
+def clean_log(text: str) -> str:
+    """A CI log made safe for a brief: secrets redacted, control characters and fences removed."""
+    text = "".join(ch for ch in redact_text(text) if ch in "\n\t" or ch.isprintable())
+    return text.replace("~~~~", "~~~")
 
 ACTIVE_GATES = ("reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression")
 PAUSABLE = ("queued", "running", "reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression",
@@ -319,7 +329,8 @@ class Gates:
             new = ci["new_failures"]
             if not new:
                 return {"task_id": task_id, "state": task["state"], "ci": "fail", "note": "duplicate failure ignored"}
-            return self.schedule_fix(task, reason="ci_failed", notes=self._ci_notes(new))
+            return self.schedule_fix(task, reason="ci_failed", notes=self._ci_notes(
+                new, candidate=candidate, target=doc["target_branch"]))
         if review is None:
             if task["state"] != "reviewing":
                 self.transition(task, "reviewing", "review_required")
@@ -592,11 +603,26 @@ class Gates:
                 "report every check you ran in `checks`. Factory publishes the new head only if those checks pass, "
                 "and it gets a fresh independent review and CI.")
 
-    def _ci_notes(self, failures) -> str:
+    def _ci_notes(self, failures, *, candidate: str | None = None, target: str | None = None) -> str:
         lines = ["Required CI failed on the merge candidate. Fix the cause, run the checks locally, commit, and "
                  "hand off again."]
+        if candidate and target:
+            tip = self._target_tip(target)
+            lines.append(f"The candidate `{candidate[:12]}` is your head merged into the current `{target}`, so a "
+                         f"failure can come from a change that landed on `{target}` after you started. To reproduce "
+                         f"it, merge `{tip}` (the current `{target}` tip; it is already in your clone's object "
+                         "store) into your branch. Your session cannot reach GitHub: the log excerpts below are "
+                         "what Factory could read for you.")
+        fetch = getattr(self.gh, "failed_log", None)
         for run in failures:
             lines.append(f"- `{run.name}`: {run.conclusion} ({run.url})")
+            try:
+                excerpt = fetch(run) if fetch else None
+            except FactoryError:
+                excerpt = None  # the log is a help, never a reason to hold the fix
+            if excerpt:
+                fence = "~~~~"
+                lines += ["", f"  End of the `{run.name}` log:", "", fence, clean_log(excerpt), fence, ""]
         return "\n".join(lines)
 
     def _review_notes(self, task, head: str) -> str:
@@ -924,9 +950,26 @@ class Gates:
             # A task blocked on a conflict needs the resolution brief, not only the block reason.
             target = self.doc(task)["target_branch"]
             notes += "\n\n" + self._conflict_notes(target, self._target_tip(target))
+        if pr is not None:
+            notes += self._retry_ci_notes(task, pr)
         result = self.schedule_fix(task, reason="owner_retry", notes=notes, authorized_by=owner)
         self._clear_block(task)
         return result
+
+    def _retry_ci_notes(self, task, pr) -> str:
+        """What CI says about the PR head now, for a retried worker that cannot reach GitHub."""
+        try:
+            candidate, runs = self.gh.candidate_checks(pr.number, pr.head_sha)
+        except FactoryError:
+            return ""  # the retry still starts; it only has less to go on
+        failed = {}
+        for run in runs:
+            if run.status == "completed" and run.conclusion in FAILED_CONCLUSIONS:
+                failed.setdefault(run.name, run)
+        if not candidate or not failed:
+            return ""
+        return "\n\n" + self._ci_notes(list(failed.values()), candidate=candidate,
+                                        target=self.doc(task)["target_branch"])
 
     def _clear_block(self, task) -> None:
         """A task that left ``blocked`` no longer shows the reason it was blocked."""
