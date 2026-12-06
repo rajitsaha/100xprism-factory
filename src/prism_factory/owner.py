@@ -1,4 +1,4 @@
-"""Owner actions (pause, resume, cancel, retry) submitted while a controller is running.
+"""Owner actions (pause, resume, cancel, retry, merge mode, accept) submitted while a controller is running.
 
 A ``run`` holds the repo-keyed controller lock for its whole life, so an owner
 command cannot take the lock and act itself. Instead it records a request in
@@ -15,7 +15,7 @@ import json
 from .errors import Conflict, FactoryError, NotFound
 from .store import Store, utcnow
 
-ACTIONS = ("pause", "resume", "cancel", "retry", "merge_mode", "accept_merge")
+ACTIONS = ("pause", "resume", "cancel", "retry", "merge_mode", "accept", "accept_merge")
 
 
 def submit(store: Store, repo: str, task_id: str, action: str, *, owner: str | None = None,
@@ -63,6 +63,12 @@ def _apply_one(gates, row) -> dict:
         return gates.authorize_retry(task_id, owner=owner or "owner")
     if row["action"] == "merge_mode":
         return gates.set_merge_mode(task_id, args.get("mode"), owner=owner or "owner")
+    if row["action"] == "accept":
+        if not owner:
+            raise Conflict("invalid_arguments", "An acceptance request must name its owner.")
+        return gates.record_acceptance(task_id, args.get("check") or "", owner=owner,
+                                       result=args.get("result") or "pass", sha=args.get("sha"), url=args.get("url"),
+                                       note=args.get("note"))
     if row["action"] == "accept_merge":
         return gates.accept_merge(task_id, owner=owner or "owner")
     raise Conflict("invalid_owner_action", f"Unknown owner action {row['action']!r}.")
