@@ -206,6 +206,25 @@ class SandboxEnforcementTests(RunnerTestCase):
         self.assertEqual(runner_mod.session_cache_root("worker", self.main / "no-git-here", Path("/tmp/t")),
                          Path("/tmp/t/cache"))
 
+    def test_a_planted_symlink_in_the_clone_cache_is_never_followed(self):
+        # The controller creates cache dirs unsandboxed; an earlier session could leave a symlink.
+        outside = self.home / "outside"
+        outside.mkdir()
+        root = self.main / ".git" / "factory-cache"
+        fallback = Path("/tmp/factory-INV-y/cache")
+        root.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, fallback.parent), fallback)
+        root.unlink()
+        root.mkdir()
+        (root / "npm").symlink_to(outside, target_is_directory=True)
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, fallback.parent), fallback)
+        (root / "npm").unlink()
+        (root / "uv").write_text("a file, not a directory")
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, fallback.parent), fallback)
+        (root / "uv").unlink()
+        self.assertEqual(runner_mod.session_cache_root("worker", self.main, fallback.parent), root)
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_home_claude_config_and_git_config_are_not_writable(self):
         claude_home = self.home / ".claude"
         claude_home.mkdir()

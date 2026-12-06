@@ -23,6 +23,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -96,17 +97,41 @@ CACHE_ENV = {"XDG_CACHE_HOME": "xdg", "npm_config_cache": "npm", "YARN_CACHE_FOL
              "PIP_CACHE_DIR": "pip", "GOCACHE": "go-build", "GOMODCACHE": "go-mod"}
 
 
+def _plain_dir(path: Path) -> bool:
+    """A real directory (not a symlink), or a path that does not exist yet."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISDIR(mode)
+
+
 def session_cache_root(role: str, workdir: Path, session_tmp: Path) -> Path:
     """Where a session's package-manager caches live.
 
     A worker's caches sit inside its task clone's ``.git`` directory: untracked, kept across
     the task's attempts, and removed with the clone. A reviewer's checkout is read-only, so
     its caches live in the session temp dir and go when the session exits.
+
+    The controller creates these directories outside the sandbox, and an earlier session of
+    the task could have left a symlink in the clone. So the clone's cache is used only when
+    every existing entry on the way is a real directory inside the clone's ``.git``;
+    otherwise the session falls back to its own fresh temp dir.
     """
+    fallback = Path(session_tmp) / "cache"
     git_dir = Path(workdir) / ".git"
-    if role == "worker" and git_dir.is_dir() and not git_dir.is_symlink():
-        return git_dir / "factory-cache"
-    return Path(session_tmp) / "cache"
+    if role != "worker" or git_dir.is_symlink() or not git_dir.is_dir():
+        return fallback
+    root = git_dir / "factory-cache"
+    entries = [root, *(root / sub for sub in CACHE_ENV.values())]
+    if not all(_plain_dir(entry) for entry in entries):
+        return fallback
+    real_git = os.path.realpath(git_dir)
+    if any(not os.path.realpath(entry).startswith(real_git + os.sep) for entry in entries):
+        return fallback
+    return root
 
 
 def session_cache_env(root: Path) -> dict:
