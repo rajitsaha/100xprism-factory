@@ -4,26 +4,33 @@ This runbook takes one feature from intake to a verified staging release and a r
 
 ## 1 · Install
 
-Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login`), Claude Code, and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
+Prerequisites: macOS or Linux, Python 3.11+ with `sqlite3`, Git, the GitHub CLI (`gh auth login`), Claude Code, and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
 
 ```bash
-pipx install .                       # from a checkout of this repo
+pipx install 100xprism-factory       # or: uv tool install 100xprism-factory, or: npm install -g 100xprism-factory
 100xprism-factory install            # /factory skill + SQLite schema, after a Docker check
 cd /path/to/project && 100xprism init
 100xprism-factory doctor --repo . --json
 ```
 
-If `pipx` is not installed, use one of these instead of `pipx install .`. Each puts `100xprism-factory` in an isolated environment; the rest of the steps are unchanged.
+Every route puts `100xprism-factory` on `PATH`, which the installed `/factory` skill calls.
 
-| Tool | Install from the checkout | Add the PostgreSQL extra | Upgrade after pulling |
+| Tool | Install a release | Add the PostgreSQL extra | Upgrade |
 |---|---|---|---|
-| pipx | `pipx install .` | `pipx install --force '.[postgres]'` | `pipx install --force .` |
-| uv | `uv tool install .` | `uv tool install --reinstall '.[postgres]'` | `uv tool install --reinstall .` |
-| venv + pip | `python3.11 -m venv ~/.venvs/factory && ~/.venvs/factory/bin/pip install .` | `~/.venvs/factory/bin/pip install '.[postgres]'` | `~/.venvs/factory/bin/pip install .` |
+| pipx | `pipx install 100xprism-factory` | `pipx install --force '100xprism-factory[postgres]'` | `pipx upgrade 100xprism-factory` |
+| uv | `uv tool install 100xprism-factory` | `uv tool install --reinstall '100xprism-factory[postgres]'` | `uv tool upgrade 100xprism-factory` |
+| venv + pip | `python3.11 -m venv ~/.venvs/factory && ~/.venvs/factory/bin/pip install 100xprism-factory` | `~/.venvs/factory/bin/pip install '100xprism-factory[postgres]'` | `~/.venvs/factory/bin/pip install -U 100xprism-factory` |
+| npm | `npm install -g 100xprism-factory` | not available; use pipx or uv | `npm install -g 100xprism-factory@latest` |
 
-If you installed the PostgreSQL extra, upgrade with `'.[postgres]'` in place of `.`, or the driver is dropped. uv needs `--reinstall`, not `--force`, to rebuild after a pull, because the package version does not change between commits. For the venv, use any Python 3.11+ interpreter.
+**After any upgrade, run `100xprism-factory install` again.** It refreshes the skill and applies new database migrations; until then, commands stop with a schema-version error. pipx and uv keep the PostgreSQL extra across `upgrade`.
 
-`uv tool` links the executable into `~/.local/bin` by default (`uv tool dir --bin` shows where), and `uv tool update-shell` adds that directory to `PATH`. With a plain venv, link the executable yourself (`mkdir -p ~/.local/bin && ln -s ~/.venvs/factory/bin/100xprism-factory ~/.local/bin/`, with `~/.local/bin` on `PATH`) or call it by its full path. To get pipx itself, run `brew install pipx` (macOS) or `apt install pipx` (Debian/Ubuntu), then `pipx ensurepath`. After an upgrade, run `100xprism-factory install` again to refresh the skill and apply new migrations.
+The npm package bundles the same pure-Python source and runs it with the first Python 3.11+ it finds that has `sqlite3` (`python3`, then `python3.13` … `python3.11`). Set `FACTORY_PYTHON` to choose an interpreter. With no suitable Python but `uv` installed, it runs the matching PyPI release through `uvx`. `npx 100xprism-factory …` works for one-off commands, but the skill needs a persistent install.
+
+`uv tool` links the executable into `~/.local/bin` by default (`uv tool dir --bin` shows where), and `uv tool update-shell` adds that directory to `PATH`. With a plain venv, link the executable yourself (`mkdir -p ~/.local/bin && ln -s ~/.venvs/factory/bin/100xprism-factory ~/.local/bin/`, with `~/.local/bin` on `PATH`) or call it by its full path. To get pipx itself, run `brew install pipx` (macOS) or `apt install pipx` (Debian/Ubuntu), then `pipx ensurepath`.
+
+**Unreleased `main`.** To run an unreleased revision, install from a checkout with `pipx install --force .` or `uv tool install --reinstall .` (`--reinstall` because the version does not change between commits), then run `100xprism-factory install`. Contributors can use [development mode](#development-mode) instead.
+
+**Database.** SQLite is the default and needs no server. `install` creates `~/.local/state/100xprism-factory/factory.sqlite3` (under `$XDG_STATE_HOME` if set), applies the migrations, and checks a write.
 
 PostgreSQL is optional. Install the extra (see the table above), then run one of these:
 

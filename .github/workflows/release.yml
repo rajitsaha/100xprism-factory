@@ -1,0 +1,126 @@
+name: release
+
+# Push a tag vX.Y.Z on main to publish that version to PyPI and npm and create
+# the GitHub release. See RELEASING.md for the one-time registry setup.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Versions agree with the tag
+        run: python scripts/check_version.py --tag "$GITHUB_REF_NAME"
+      - name: Enable the bubblewrap sandbox
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Unit tests
+        run: PYTHONPATH=src python -m unittest discover -s tests -p 'test_*.py'
+      - name: Build the wheel, sdist, and npm package
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --outdir dist
+          python -m twine check --strict dist/*
+          mkdir -p npm-dist
+          npm pack --pack-destination npm-dist
+      - name: Smoke-test both artifacts outside the checkout
+        run: |
+          scripts/smoke_install.sh wheel dist/*.whl
+          scripts/smoke_install.sh npm npm-dist/*.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-dist
+          path: npm-dist/
+
+  pypi:
+    name: publish to PyPI
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/100xprism-factory/
+    permissions:
+      id-token: write  # trusted publishing; no API token stored
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  npm:
+    name: publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/100xprism-factory
+    permissions:
+      id-token: write  # npm provenance
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-dist
+          path: npm-dist/
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish npm-dist/*.tgz --access public --provenance
+
+  github-release:
+    name: GitHub release
+    needs: [pypi, npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts/
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            /^## \[/ { on = 0 }
+            on' CHANGELOG.md > notes.md
+          cat >> notes.md <<EOF
+
+          ## Install
+
+          \`\`\`bash
+          pipx install 100xprism-factory==${version}     # or: uv tool install 100xprism-factory==${version}
+          npm install -g 100xprism-factory@${version}
+          100xprism-factory install
+          \`\`\`
+          EOF
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: notes.md
+          files: |
+            artifacts/python-dist/*
+            artifacts/npm-dist/*

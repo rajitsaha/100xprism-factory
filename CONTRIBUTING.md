@@ -38,3 +38,7 @@ The automated suite runs with a temporary home, disposable Git fixtures, a scrip
 1. Choose a task from the [implementation plan](docs/IMPLEMENTATION-PLAN.md) and create a focused branch.
 2. Exercise the behavior with a focused test and run the full suite. For changes to install, intake, or the skill, repeat the checkout-to-Claude smoke test.
 3. In the PR, link the plan task and include the commands and results. If the behavior changes, explain what a contributor will see. Keep generated skill copies, local state, and transcripts out of the PR.
+
+## Release
+
+Maintainers publish to PyPI and npm by pushing a `vX.Y.Z` tag. [RELEASING.md](RELEASING.md) covers the one-time registry setup, the version bump, and recovery from a failed publish.

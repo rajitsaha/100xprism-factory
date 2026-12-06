@@ -1,6 +1,6 @@
 # Factory architecture
 
-The first demonstration runs from Claude Code in one GitHub repository. Factory turns a request into an approved plan, runs Claude workers in isolated Git worktrees, and ties a human's merge decision to review and CI evidence. A protected delivery workflow handles release and recovery. See the [design specification](DESIGN.md) for user-facing behavior and the [implementation plan](IMPLEMENTATION-PLAN.md) for build order and tests.
+Factory runs from Claude Code against one GitHub repository at a time. Factory turns a request into an approved plan, runs Claude workers in isolated Git worktrees, and ties a human's merge decision to review and CI evidence. A protected delivery workflow handles release and recovery. See the [design specification](DESIGN.md) for user-facing behavior and the [implementation plan](IMPLEMENTATION-PLAN.md) for build order and tests.
 
 ## System boundaries
 
@@ -115,4 +115,4 @@ A shared PR uses allocation weights totaling 100%. Replaying a usage revision le
 3. Add restart-safe scheduling, parallel work, ordered dashboard events, and spend attribution.
 4. Connect an epic handoff to protected shared staging. Verify the issue or alert receipt and restored baseline in a real drill. Add production promotion after staging and recovery are proven.
 
-The README's single-task and parallel diagrams distinguish behavior explored in the earlier preview from the planned additions. The current repository is the design baseline.
+The README's single-task and parallel diagrams distinguish behavior explored in the earlier preview from what this rebuild added. Release 0.1.0 implements the components above; production promotion beyond staging remains future work.
