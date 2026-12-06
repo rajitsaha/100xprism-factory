@@ -30,7 +30,17 @@ from .errors import Conflict, FactoryError, NotFound
 from .github import marker
 from .merge import MODES, ChangedFile, Observation, clean_text, decide
 from .plan import contract_floor, load_revision, task_acceptance_checks
+from .redact import redact_text
 from .store import Store, begin_action, finish_action, utcnow
+
+
+FAILED_CONCLUSIONS = ("failure", "timed_out", "startup_failure", "action_required")
+
+
+def clean_log(text: str) -> str:
+    """A CI log made safe for a brief: secrets redacted, control characters and fences removed."""
+    text = "".join(ch for ch in redact_text(text) if ch in "\n\t" or ch.isprintable())
+    return text.replace("~~~~", "~~~")
 
 ACTIVE_GATES = ("reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression")
 PAUSABLE = ("queued", "running", "reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression",
@@ -394,7 +404,8 @@ class Gates:
             new = ci["new_failures"]
             if not new:
                 return {"task_id": task_id, "state": task["state"], "ci": "fail", "note": "duplicate failure ignored"}
-            return self.schedule_fix(task, reason="ci_failed", notes=self._ci_notes(new))
+            return self.schedule_fix(task, reason="ci_failed", notes=self._ci_notes(
+                new, candidate=candidate, target=doc["target_branch"]))
         if review is None:
             if task["state"] != "reviewing":
                 self.transition(task, "reviewing", "review_required")
@@ -638,8 +649,7 @@ class Gates:
     def _conflict(self, task, pr, doc) -> dict:
         """Schedule one fix per (PR head, target tip) for a PR that conflicts with its target."""
         target = doc["target_branch"]
-        worktrees.git(self.root, "fetch", "--quiet", "origin", f"refs/heads/{target}")
-        tip = worktrees.git(self.root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
+        tip = self._target_tip(target)
         with self.store.transaction() as conn:
             cur = conn.execute(
                 "INSERT INTO ci_failures (task_pk, check_name, sha, run_id, kind, action, created_at)"
@@ -651,20 +661,43 @@ class Gates:
                                sha_kind="head", source="github", url=pr.url, detail={"target_tip": tip})
         if not new:
             return {"task_id": task["task_id"], "state": task["state"], "note": "conflict already being fixed"}
-        notes = (f"Your PR conflicts with `{target}`. Merge `{tip}` (the current `{target}` tip; it is already in "
-                 "your clone's object store) into your branch with `git merge`, not a rebase. Resolve every conflict "
-                 "so that both your change and the target's change keep working, and leave no conflict markers. "
-                 "Then run the project's FULL test suite, not only the tests near your change, because the merge "
-                 "combines code that was never tested together. Fix anything the merge broke, commit the merge, and "
-                 "report every check you ran in `checks`. Factory publishes the new head only if those checks pass, "
-                 "and it gets a fresh independent review and CI.")
-        return self.schedule_fix(task, reason="merge_conflict", notes=notes)
+        return self.schedule_fix(task, reason="merge_conflict", notes=self._conflict_notes(target, tip))
 
-    def _ci_notes(self, failures) -> str:
+    def _target_tip(self, target: str) -> str:
+        """Fetch the target branch into the shared object store and return its tip."""
+        worktrees.git(self.root, "fetch", "--quiet", "origin", f"refs/heads/{target}")
+        return worktrees.git(self.root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
+
+    @staticmethod
+    def _conflict_notes(target: str, tip: str) -> str:
+        return (f"Your PR conflicts with `{target}`. Merge `{tip}` (the current `{target}` tip; it is already in "
+                "your clone's object store) into your branch with `git merge`, not a rebase. Resolve every conflict "
+                "so that both your change and the target's change keep working, and leave no conflict markers. "
+                "Then run the project's FULL test suite, not only the tests near your change, because the merge "
+                "combines code that was never tested together. Fix anything the merge broke, commit the merge, and "
+                "report every check you ran in `checks`. Factory publishes the new head only if those checks pass, "
+                "and it gets a fresh independent review and CI.")
+
+    def _ci_notes(self, failures, *, candidate: str | None = None, target: str | None = None) -> str:
         lines = ["Required CI failed on the merge candidate. Fix the cause, run the checks locally, commit, and "
                  "hand off again."]
+        if candidate and target:
+            tip = self._target_tip(target)
+            lines.append(f"The candidate `{candidate[:12]}` is your head merged into the current `{target}`, so a "
+                         f"failure can come from a change that landed on `{target}` after you started. To reproduce "
+                         f"it, merge `{tip}` (the current `{target}` tip; it is already in your clone's object "
+                         "store) into your branch. Your session cannot reach GitHub: the log excerpts below are "
+                         "what Factory could read for you.")
+        fetch = getattr(self.gh, "failed_log", None)
         for run in failures:
             lines.append(f"- `{run.name}`: {run.conclusion} ({run.url})")
+            try:
+                excerpt = fetch(run) if fetch else None
+            except FactoryError:
+                excerpt = None  # the log is a help, never a reason to hold the fix
+            if excerpt:
+                fence = "~~~~"
+                lines += ["", f"  End of the `{run.name}` log:", "", fence, clean_log(excerpt), fence, ""]
         return "\n".join(lines)
 
     def _review_notes(self, task, head: str) -> str:
@@ -996,4 +1029,67 @@ class Gates:
                 task = self.task(task_id)
         notes = (f"The owner ({owner}) authorized this retry after: {task['blocked_reason']} — "
                  f"{task['blocked_decision']}. Start from the current PR head.")
-        return self.schedule_fix(task, reason="owner_retry", notes=notes, authorized_by=owner)
+        if pr is not None and (pr.mergeable == "CONFLICTING" or task["blocked_decision"] == "merge_conflict"):
+            # A task blocked on a conflict needs the resolution brief, not only the block reason.
+            target = self.doc(task)["target_branch"]
+            notes += "\n\n" + self._conflict_notes(target, self._target_tip(target))
+        if pr is not None:
+            if self._review_result(task, pr.head_sha) == "fail":
+                # Blocked on a review (for example, out of fix budget): the retry needs the findings.
+                notes += "\n\n" + self._review_notes(task, pr.head_sha)
+            notes += self._retry_ci_notes(task, pr)
+        result = self.schedule_fix(task, reason="owner_retry", notes=notes, authorized_by=owner)
+        self._clear_block(task)
+        return result
+
+    def _retry_ci_notes(self, task, pr) -> str:
+        """What CI says about the PR head now, for a retried worker that cannot reach GitHub."""
+        try:
+            candidate, runs = self.gh.candidate_checks(pr.number, pr.head_sha)
+        except FactoryError:
+            return ""  # the retry still starts; it only has less to go on
+        failed = {}
+        for run in runs:
+            if run.status == "completed" and run.conclusion in FAILED_CONCLUSIONS:
+                failed.setdefault(run.name, run)
+        if not candidate or not failed:
+            return ""
+        return "\n\n" + self._ci_notes(list(failed.values()), candidate=candidate,
+                                        target=self.doc(task)["target_branch"])
+
+    def _clear_block(self, task) -> None:
+        """A task that left ``blocked`` no longer shows the reason it was blocked."""
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE tasks SET blocked_reason = NULL, blocked_decision = NULL, blocked_action = NULL,"
+                         " blocked_owner = NULL WHERE id = ? AND state != 'blocked'", (task["id"],))
+
+    def accept_merge(self, task_id: str, *, owner: str) -> dict:
+        """Owner accepts a merge Factory could not verify, so regression runs on the merged commit.
+
+        Factory refuses to verify a merge whose tree differs from the candidate CI passed on (for
+        example, the target moved in the seconds before the merge). The owner may vouch for it; the
+        post-merge regression checks on the merged commit still decide whether the task is verified.
+        """
+        self.lock.require()
+        task = self.task(task_id)
+        if task["state"] != "blocked" or task["blocked_reason"] != "unverified_merge":
+            raise Conflict("not_unverified_merge", f"{task_id} is {task['state']}; only a task blocked on "
+                                                   "unverified_merge has a merge to accept.")
+        target = self.doc(task)["target_branch"]
+        pr = self.gh.get_pr(task["pr_number"]) if task["pr_number"] else None
+        if pr is None or pr.state != "MERGED" or not pr.merge_commit:
+            raise Conflict("pr_not_merged", f"{task_id}'s PR is not merged on GitHub.")
+        if pr.base != target or pr.repo != self.repo:
+            raise Conflict("merged_elsewhere", f"{task_id}'s PR merged into {pr.base}, not {target}; it cannot "
+                                               "be accepted.")
+        if not self.gh.commit_in_branch(pr.merge_commit, target):
+            raise Conflict("merge_not_on_target", f"The merge commit {pr.merge_commit[:12]} is not on {target}.")
+        with self.store.transaction() as conn:
+            self._evidence(conn, task, kind="merge", check_id="owner_accepted_merge", result="pass",
+                           sha=pr.merge_commit, sha_kind="merged", source="owner", url=pr.url,
+                           detail={"merged_by": pr.merged_by, "head": pr.head_sha, "accepted_by": owner,
+                                   "unverified": task["blocked_decision"]})
+            self._transition(conn, task, "merged_waiting_regression", "owner_accepted_merge",
+                             merge_sha=pr.merge_commit, blocked_reason=None, blocked_decision=None,
+                             blocked_action=None, blocked_owner=None)
+        return self.check_regression(self.task(task_id))

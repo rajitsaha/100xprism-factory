@@ -225,6 +225,24 @@ class IdleFlagTests(SchedulerTestCase):
             self.assertEqual(c.runner.idle_timeout, DEFAULT_IDLE_TIMEOUT)
         self.lock.acquire()
 
+    def test_session_minutes_reach_the_runner_with_a_lease_that_outlives_the_session(self):
+        import argparse
+
+        from support import git
+
+        from prism_factory import cli
+
+        git(self.main, "remote", "set-url", "origin", ORIGIN)
+        self.lock.release()
+        ctx = Context(state_dir=self.state_root, github=self.gh, sandbox=self.runner.sandbox, command=self.command)
+        for minutes, timeout, lease in ((180, 10800, 10800), (30, 1800, 3600), (7.5, 450, 3600)):
+            args = argparse.Namespace(repo=str(self.main), launcher="headless", session_minutes=minutes)
+            with cli._open_controller(ctx, args) as c:
+                self.assertEqual((c.runner.session_timeout, c.runner.lease_seconds), (timeout, lease))
+        with cli._open_controller(ctx, argparse.Namespace(repo=str(self.main))) as c:
+            self.assertEqual((c.runner.session_timeout, c.runner.lease_seconds), (3600, 3600))
+        self.lock.acquire()
+
 
 class TickReportTests(SchedulerTestCase):
     def test_run_reports_every_tick(self):
@@ -510,6 +528,9 @@ class OwnerActionsDuringRunTests(SchedulerTestCase):
         self.submit("merge-mode", self.A, "policy")
         self.sched.tick()
         self.assertIsNone(self.gates.task(self.A)["merge_mode"])
+        request = self.submit("accept-merge", self.A)
+        self.sched.tick()
+        self.assertEqual(self.request(request)["status"], "refused")
 
     def test_accept_submitted_to_an_active_controller_records_the_owner_attestation(self):
         from support import git
@@ -748,7 +769,7 @@ class CliTests(SchedulerTestCase):
         self.lock.release()  # the CLI takes the lock itself
         self.mode = "hang"
         code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--max-ticks", "1", "--interval", "0",
-                                 "--idle-minutes", "15"], ctx=self.ctx())
+                                 "--idle-minutes", "15", "--session-minutes", "90"], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (0, "epic_in_progress"), _)
         self.assertIn("factory: tick 1 · ", _)
         self.assertEqual(sorted(out["launched"]), [self.A, self.B])
@@ -772,12 +793,26 @@ class CliTests(SchedulerTestCase):
         self.assertEqual((code, out["code"]), (2, "invalid_arguments"))
         code, out, _ = self.cli([*accept, "--owner", "checkout-team"], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (3, "nothing_to_accept"))
+        code, out, _ = self.cli(["task", "accept-merge", self.A, "--repo", str(self.main)], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (3, "not_unverified_merge"))
         code, out, _ = self.cli(["task", "start", "TASK-x", "--repo", str(self.main)], ctx=self.ctx())
         self.assertEqual((code, out["code"]), (2, "invalid_input"))
         code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--launcher", "bogus"], ctx=self.ctx())
         self.assertEqual(code, 2)
         for bad in ("-1", "soon", "nan", "inf", "1", "0.01"):
             code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--idle-minutes", bad], ctx=self.ctx())
+            self.assertEqual(code, 2, bad)
+        def interrupted(_seconds):
+            raise KeyboardInterrupt
+
+        with mock.patch("prism_factory.cli._sleeper", return_value=interrupted):
+            code, out, err = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--interval", "0"], ctx=self.ctx())
+        self.assertEqual((code, out["code"]), (0, "run_stopped"), err)
+        self.assertIn("Running sessions keep going", err)
+        self.assertLessEqual({self.A, self.B}, set(out["states"]))
+        for bad in ("0", "4", "481", "soon", "nan", "inf", "-60"):
+            code, out, _ = self.cli(["run", "EPIC-2", "--repo", str(self.main), "--session-minutes", bad],
+                                    ctx=self.ctx())
             self.assertEqual(code, 2, bad)
         self.lock.acquire()
 

@@ -219,6 +219,9 @@ class InvalidArgumentsTests(IsolatedTestCase):
         self.assertEqual((code, out["code"], out["mode"]), (0, "version", "installed"))
         self.assertNotIn("source_root", out)
 
+    def test_version_flag_matches_the_version_command(self):
+        self.assertEqual(self.cli(["--version"])[:2], self.cli(["version"])[:2])
+
     def test_unexpected_failure_exits_1_with_envelope(self):
         from prism_factory import cli
 

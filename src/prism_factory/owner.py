@@ -15,7 +15,7 @@ import json
 from .errors import Conflict, FactoryError, NotFound
 from .store import Store, utcnow
 
-ACTIONS = ("pause", "resume", "cancel", "retry", "merge_mode", "accept")
+ACTIONS = ("pause", "resume", "cancel", "retry", "merge_mode", "accept", "accept_merge")
 
 
 def submit(store: Store, repo: str, task_id: str, action: str, *, owner: str | None = None,
@@ -69,6 +69,8 @@ def _apply_one(gates, row) -> dict:
         return gates.record_acceptance(task_id, args.get("check") or "", owner=owner,
                                        result=args.get("result") or "pass", sha=args.get("sha"), url=args.get("url"),
                                        note=args.get("note"))
+    if row["action"] == "accept_merge":
+        return gates.accept_merge(task_id, owner=owner or "owner")
     raise Conflict("invalid_owner_action", f"Unknown owner action {row['action']!r}.")
 
 

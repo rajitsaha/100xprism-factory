@@ -70,3 +70,16 @@ jobs:
           "$RUNNER_TEMP/venv/bin/100xprism-factory" install
           test -f "$HOME/.claude/skills/factory/SKILL.md"
           grep -q "100xprism-factory $("$RUNNER_TEMP/venv/bin/python" -c 'import prism_factory;print(prism_factory.__version__)')" "$HOME/.claude/skills/factory/SKILL.md"
+      - name: npm package contains only the launcher
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          python - "$RUNNER_TEMP/pack.json" <<'PY'
+          import json, sys
+          files = sorted(f["path"] for f in json.load(open(sys.argv[1]))[0]["files"])
+          print(files)
+          assert files == ["LICENSE", "README.md", "npm/bin/100xprism-factory.js", "npm/launcher.js", "package.json"], files
+          PY
+      - name: Container image builds and runs
+        run: |
+          docker build -t 100xprism-factory:ci .
+          docker run --rm 100xprism-factory:ci --version

@@ -7,13 +7,23 @@ This runbook takes one feature from intake to a verified staging release and a r
 Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login`), Claude Code, and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
 
 ```bash
-pipx install .                       # from a checkout of this repo
+pipx install 100xprism-factory       # the released version, from PyPI
 100xprism-factory install            # /factory skill + SQLite schema, after a Docker check
 cd /path/to/project && 100xprism init
 100xprism-factory doctor --repo . --json
 ```
 
-If `pipx` is not installed, use one of these instead of `pipx install .`. Each puts `100xprism-factory` in an isolated environment; the rest of the steps are unchanged.
+Each release is published under the same version in three places.
+
+| Channel | Install | What you get |
+|---|---|---|
+| PyPI | `pipx install 100xprism-factory` or `uv tool install 100xprism-factory` | The CLI in its own environment. Add the PostgreSQL driver with `'100xprism-factory[postgres]'`. |
+| npm | `npm install -g 100xprism-factory` | A launcher that runs the matching PyPI version through `uvx`, or `pipx run` when uv is absent. It needs one of them on `PATH`. `npx 100xprism-factory doctor` works for one-off commands, but the `/factory` skill calls `100xprism-factory` by name, so install it globally before `100xprism-factory install`. Set `PRISM_FACTORY_CLI` to an installed executable to bypass the runners. |
+| GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:<version> --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, and a container cannot apply the host's worker sandbox, so run epics from a host install. |
+
+Maintainers publish all three by pushing a `vX.Y.Z` tag that matches the version in `pyproject.toml`, `package.json`, and `prism_factory.__version__`. The [release workflow](../.github/workflows/release.yml) publishes to PyPI first and stops if that fails.
+
+To run an unreleased revision, install from a checkout of this repo with `pipx install .`. If `pipx` is not installed, use one of these instead. Each puts `100xprism-factory` in an isolated environment; the rest of the steps are unchanged.
 
 | Tool | Install from the checkout | Add the PostgreSQL extra | Upgrade after pulling |
 |---|---|---|---|
@@ -48,7 +58,7 @@ A draft can pin a `policy` with these keys: `max_parallel`, `fix_budget`, `confl
 
 ## 3 · Build
 
-Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. Each session gets a private Claude config directory inside its inbox, so your `~/.claude` is never writable to it, and a private 0700 temp directory (`TMPDIR` and `CLAUDE_CODE_TMPDIR`) that is removed when the session exits. A session that exits without a handoff is settled on the next tick. A worker's task is requeued, and a reviewer is relaunched. A second such exit in a row blocks the task until you run `task retry` or `task cancel`.
+Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. Each session gets a private Claude config directory inside its inbox, so your `~/.claude` is never writable to it, and a private 0700 temp directory (`TMPDIR` and `CLAUDE_CODE_TMPDIR`) that is removed when the session exits. The sandbox protects your home directory, where package managers keep their caches by default, so Factory points the npm, yarn, uv, pip, and Go caches and `XDG_CACHE_HOME` at a writable directory. A worker's caches live in its task clone (`.git/factory-cache`), are kept across that task's attempts, and are removed with the clone. A reviewer's caches live in its temp directory. A session that exits without a handoff is settled on the next tick. A worker's task is requeued, and a reviewer is relaunched. A second such exit in a row blocks the task until you run `task retry` or `task cancel`.
 
 ```bash
 100xprism-factory run EPIC-1 --repo . --interval 30          # reconcile, advance gates, and schedule until verified
@@ -56,9 +66,9 @@ Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) 
 100xprism-factory status EPIC-1 --repo .                     # the same snapshot as JSON
 ```
 
-`run` prints one line per tick: task counts by state, then launches, state changes, accepted handoffs, and holds. Stop it with Ctrl-C. Running sessions keep going in their own process groups, and the next `run` picks them up. Don't stop the controller by killing its whole process tree, because that also stops the sessions it started.
+`run` prints one line per tick: task counts by state, then launches, state changes, accepted handoffs, and holds. Stop it with Ctrl-C (it prints `run_stopped` and the task states). Running sessions keep going in their own process groups, and the next `run` picks them up. Don't stop the controller by killing its whole process tree, because that also stops the sessions it started.
 
-A session whose `session.log` has not grown for 20 minutes, as observed by the running controller, is idle. Factory measures this on a monotonic clock, so time a Mac spends asleep never counts, and a restarted controller starts each session's count again. Factory stops an idle session (SIGTERM, then SIGKILL to its process group) and records `session.idle_timeout`. Then it handles the session like one that exited without a handoff. A worker's task is requeued, and the task is blocked if the previous attempt also ended without a handoff or timed out. A reviewer is relaunched on the same attempt. A session whose handoff is waiting to be accepted is left alone, and a handoff written while the session is being stopped is still accepted. Change the limit with `run --idle-minutes N` (at least 2), or turn it off with `--idle-minutes 0`. Tool calls such as a full test run write nothing until they finish, so keep the limit well above your longest one. Sessions launched by a Factory older than the iTerm2 viewer change wrote their log only at exit. Let those finish, or use `--idle-minutes 0`, before you run a newer controller over them. The hard limit of one hour per session still applies.
+A session whose `session.log` has not grown for 20 minutes, as observed by the running controller, is idle. Factory measures this on a monotonic clock, so time a Mac spends asleep never counts, and a restarted controller starts each session's count again. Factory stops an idle session (SIGTERM, then SIGKILL to its process group) and records `session.idle_timeout`. Then it handles the session like one that exited without a handoff. A worker's task is requeued, and the task is blocked if the previous attempt also ended without a handoff or timed out. A reviewer is relaunched on the same attempt. A session whose handoff is waiting to be accepted is left alone, and a handoff written while the session is being stopped is still accepted. Change the limit with `run --idle-minutes N` (at least 2), or turn it off with `--idle-minutes 0`. Tool calls such as a full test run write nothing until they finish, so keep the limit well above your longest one. Sessions launched by a Factory older than the iTerm2 viewer change wrote their log only at exit. Let those finish, or use `--idle-minutes 0`, before you run a newer controller over them. The hard limit per session still applies. It is one hour by default; change it with `run --session-minutes N` (5 to 480) when a task's own test suites need longer. Your Claude login must stay valid for that long plus five minutes, or launches are held until you refresh it.
 
 To watch sessions on macOS, add `--launcher iterm`. Each worker and reviewer gets its own iTerm2 window named after the task, role, and invocation. The window shows the session's messages, tool calls, results, and final cost as they happen. The session itself runs the same way as with the default `headless` launcher, and the window only reads its `session.log` (Claude Code `stream-json` events). Closing a window does not stop its session. The viewer exits 60 seconds after its session ends, and iTerm2 closes the window if the profile's "After a session ends" setting is "Close" (the default). To keep the controller in a window too, start `run` from a new iTerm2 window:
 
@@ -92,6 +102,8 @@ When you resume a task that was paused during review, or whose PR head changed d
 Once review, the local check, and CI pass on the exact head and its merge candidate, the task reaches `awaiting_human_merge` and Factory decides who merges it. With `auto`, Factory squash-merges it (`gh pr merge --squash --admin --match-head-commit <head>`). With `human`, the PR waits for you. With `decide`, Factory merges only a low-risk head. It leaves the PR for you when the diff touches sensitive paths (the sandbox, credentials, the runner, gates, plan approval, migrations, CI workflows, or dependency manifests, plus your `merge_sensitive_paths`), leaves the task's planned `paths`, is larger than 400 lines or 10 files, or needed fixes or a retry. It also leaves it when the reviewer left any finding or did not rate the merge risk `low`, or when no CI check passed. Some gates hold in every mode. GitHub must report the PR mergeable, with CI on a candidate built from the target's current tip. No human may have requested changes, and no important review finding may be open. The diff may not change `.github/workflows` or `.github/actions`. Every `human_review` acceptance check needs your `task accept` on that head. No plan revision may be pending.
 
 When Factory leaves a PR for you, the tick prints `needs your merge: TASK-n · <reasons>`, and the dashboard and a PR comment show the same reasons. Merge it yourself, or run `task merge-mode TASK-n auto` and Factory merges it on the next tick. `task merge-mode TASK-n policy` returns the task to the plan's policy. Factory merges at most one PR per epic per tick, so the other open PRs rerun CI against the new target first. Either way, regression on the merged SHA still decides `verified`. `--admin` needs a token that can administer the repo. Without one, GitHub refuses the merge, and the PR waits for you with GitHub's reason.
+
+If a merge lands on a head Factory approved but the target moved first, the task blocks with `unverified_merge`. Once you have checked the merged commit, `task accept-merge TASK-n --owner <you>` records your acceptance, and regression on the merged commit still decides `verified`. An owner retry of a task blocked on a merge conflict (`task retry`) gives the worker the same resolution brief as an automatic conflict fix: merge the target tip, then run the full test suite.
 
 ## 4 · Stage, drill, and clean up
 

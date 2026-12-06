@@ -145,6 +145,19 @@ def _gh_binary() -> str:
     return os.environ.get("FACTORY_GH_BIN", "gh")
 
 
+_LOG_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z ")
+
+
+def log_excerpt(text: str, *, lines: int = 120, chars: int = 12000) -> str:
+    """The part of a CI job log a fix needs: the lines that lead up to its last error."""
+    rows = [_LOG_TIMESTAMP.sub("", row.rstrip()) for row in text.splitlines()]
+    errors = [i for i, row in enumerate(rows) if row.startswith("##[error]")]
+    if errors:
+        rows = rows[:errors[-1] + 1]
+    excerpt = "\n".join(rows[-lines:])
+    return excerpt[-chars:]
+
+
 class GhCli:
     """Real adapter backed by the ``gh`` and ``git`` CLIs."""
 
@@ -302,6 +315,20 @@ class GhCli:
         return [CheckRun(r["name"], r["status"], r.get("conclusion"), r["head_sha"], r.get("html_url", ""),
                          str(r.get("id")), r.get("started_at"), (r.get("app") or {}).get("slug"))
                 for r in data.get("check_runs", [])]
+
+    def failed_log(self, run: CheckRun) -> str | None:
+        """The end of a failed GitHub Actions job's log, or None when there is none to read.
+
+        A worker session has no GitHub credentials, so the controller fetches the log and
+        puts it in the fix brief. For Actions the check run ID is the job ID.
+        """
+        if run.app not in (None, "github-actions") or not (run.run_id or "").isdigit():
+            return None
+        try:
+            text = self._run(["api", f"repos/{self.slug}/actions/jobs/{run.run_id}/logs"])
+        except FactoryError:
+            return None  # expired, not an Actions job, or unreachable: the brief still names the check
+        return log_excerpt(text) or None
 
     def candidate_checks(self, number: int, head_sha: str | None = None) -> tuple[str | None, list[CheckRun]]:
         """The PR's current merge candidate and the checks that can be evidence for it.

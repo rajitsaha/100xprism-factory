@@ -1,0 +1,27 @@
+{
+  "name": "100xprism-factory",
+  "version": "0.1.0",
+  "description": "Claude Code Factory: intake, approved plans, sandboxed workers, gates, and release evidence",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rajitsaha/100xprism-factory.git"
+  },
+  "homepage": "https://github.com/rajitsaha/100xprism-factory#readme",
+  "bugs": {
+    "url": "https://github.com/rajitsaha/100xprism-factory/issues"
+  },
+  "bin": {
+    "100xprism-factory": "npm/bin/100xprism-factory.js"
+  },
+  "files": [
+    "npm/"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

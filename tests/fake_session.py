@@ -55,6 +55,9 @@ results = {p: can_write(p) for p in probes}
 results["worktree"] = can_write(os.getcwd())
 results["tmpdir"] = {"TMPDIR": os.environ.get("TMPDIR"), "CLAUDE_CODE_TMPDIR": os.environ.get("CLAUDE_CODE_TMPDIR"),
                      "writable": can_write(os.environ.get("CLAUDE_CODE_TMPDIR") or "/nonexistent")}
+results["caches"] = {name: {"path": os.environ.get(name), "writable": can_write(os.environ.get(name) or "/nonexistent")}
+                     for name in ("XDG_CACHE_HOME", "npm_config_cache", "YARN_CACHE_FOLDER", "UV_CACHE_DIR",
+                                  "PIP_CACHE_DIR", "GOCACHE", "GOMODCACHE")}
 with open(os.path.join(inbox, "probe.json"), "w") as fh:
     json.dump(results, fh)
 
@@ -86,6 +89,8 @@ if role == "worker":
     result = "fail" if "badcheck" in mode else "pass"
     doc.update(result="failed" if "fail" in mode else "success", sha=git("rev-parse", "HEAD"),
                checks=[{"id": t, "result": result} for t in tests], next_action="review")
+    if "fail" in mode:
+        doc.update(blockers=["I could not read the failing CI log."], next_action="owner: paste the log")
 else:
     doc.update(result="changes_requested" if "reject" in mode else "approve",
                sha=os.environ.get("FAKE_REVIEW_SHA") or git("rev-parse", "HEAD"),
