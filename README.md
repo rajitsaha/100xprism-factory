@@ -11,6 +11,8 @@ A design for how engineering teams can adopt AI-assisted delivery, and a CLI tha
 
 **Current release: 0.1.2**, on [PyPI](https://pypi.org/project/100xprism-factory/), [npm](https://www.npmjs.com/package/100xprism-factory), and [GHCR](https://github.com/rajitsaha/100xprism-factory/pkgs/container/100xprism-factory). It ships the `100xprism-factory` CLI and the `/factory` Claude Code skill. [Install it](#setup-and-first-run), or see [what changed](CHANGELOG.md).
 
+**Read the story:** [Why I Built 100xPrism Factory: From Vibe Coding to an AI Software Factory](https://medium.com/@saha.rajit/why-i-built-100xprism-factory-from-vibe-coding-to-an-ai-software-factory-36e1a238ae51) explains the problem, the design, and why each task and review runs in its own Claude session.
+
 ## Why this repository exists
 
 When engineers start using coding agents, they can each develop a different way to write specs, run tests, and ask for review. That makes it hard for a team to tell whether AI helped ship the feature sooner or moved the work into review and rework. This repo demonstrates a shared workflow that starts with a product outcome and ends with evidence that the change is ready to ship and healthy after release.
