@@ -27,7 +27,7 @@ The workflow then:
 - checks that the tagged commit is on `main` and that the tag matches the version in `pyproject.toml`, and runs the packaging tests;
 - builds the wheel and sdist, checks them, and installs the wheel and runs it outside the checkout;
 - publishes to PyPI;
-- builds and pushes the image to GHCR and runs it, and runs the npm launcher against the new PyPI release before publishing to npm with provenance;
+- builds and pushes the image to GHCR and runs it, and runs the npm launcher against the new PyPI release before publishing to npm with provenance (it waits up to five minutes for PyPI to serve the new version, asking PyPI again on each try);
 - creates the GitHub release with generated notes and the wheel and sdist attached.
 
 Nothing is published unless PyPI succeeds first. The npm package holds only a launcher: it runs the same version from PyPI through `uvx`, or `pipx run` when uv is absent.

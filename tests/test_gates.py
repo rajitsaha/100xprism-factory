@@ -216,6 +216,18 @@ class AcceptanceCatalogTests(GatesTestCase):
         out, _ = self.merge_and_regress(accept=False)
         self.assert_held(out, ["checkout-a11y"])
 
+    def test_a_worker_pass_after_an_owner_fail_does_not_satisfy_the_check(self):
+        task = self.to_awaiting_merge()
+        head = task["approved_head_sha"]
+        self.gates.record_acceptance(self.T1, "checkout-e2e", owner="checkout-team", result="fail", sha=head)
+        with self.store.transaction() as conn:  # a newer worker claim on the same head
+            self.gates._evidence(conn, self.gates.task(self.T1), kind="local_check", check_id="checkout-e2e",
+                                 result="pass", sha=head, sha_kind="head", source="worker")
+        self.assertIn("checkout-e2e", self.gates.acceptance(self.gates.task(self.T1))["missing"])
+        self.gates.record_acceptance(self.T1, "checkout-e2e", owner="checkout-team", result="pass", sha=head)
+        self.assertIn("checkout-e2e", self.gates.acceptance(self.gates.task(self.T1))["passed"],
+                      "the owner's own later pass clears the fail")
+
     def test_evidence_for_another_sha_does_not_count(self):
         task = self.to_awaiting_merge()
         self.accept_human()
@@ -1213,3 +1225,16 @@ class MergeConflictTests(GatesTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CleanLogTests(unittest.TestCase):
+    def test_clean_log_cannot_open_or_close_a_fence(self):
+        from prism_factory.gates import clean_log
+
+        for run in ("~~~", "~~~~", "~~~~~", "~" * 9, "```", "`" * 7, "~~~~~ ```` ~~~~"):
+            with self.subTest(run=run):
+                out = clean_log(f"before\n{run}\nafter")
+                self.assertNotIn("~~~", out)
+                self.assertNotIn("```", out)
+                self.assertIn("before", out)
+        self.assertEqual(clean_log("a ~~ b `` c ~ d"), "a ~~ b `` c ~ d", "short runs are left alone")

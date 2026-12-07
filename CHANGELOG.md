@@ -4,6 +4,17 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-06
+
+### Security
+
+- A CI log excerpt in a worker's fix brief can no longer close its fence and inject text into the brief. Every run of three or more tildes or backticks in the log is cut to two (the old filter turned `~~~~~` back into a closing `~~~~`).
+- An owner's `task accept --fail` now stands until the owner records a pass. A worker's later `local_check` pass for the same check and head no longer overrides it.
+
+### Fixed
+
+- The release workflow's npm job asks PyPI again on every retry (`UV_NO_CACHE=1`). It used to cache PyPI's first "no such version" answer, which failed the 0.1.1 npm publish until the job was re-run.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
