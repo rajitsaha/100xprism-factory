@@ -145,6 +145,27 @@ class MeteringTests(UsageTestCase):
         self.assertIsNone(usage.parse_claude_stream(log))
         self.assertIsNone(usage.parse_claude_stream(self.tmp / "missing.log"))
 
+    def test_parse_claude_stream_is_bounded(self):
+        from unittest import mock
+
+        log = self.tmp / "session.log"
+        def event(i):
+            return json.dumps({"type": "assistant", "message": {"id": f"m{i}", "usage": {"input_tokens": 1}}})
+
+        huge = json.dumps({"type": "assistant", "message": {"id": "big", "usage": {"input_tokens": 1000},
+                                                            "pad": "x" * 300}})
+        log.write_text("\n".join([event(1), huge, event(2), event(3), event(4)]) + "\n")
+        with mock.patch.object(usage, "STREAM_MAX_LINE", 200):
+            parsed = usage.parse_claude_stream(log)
+        self.assertEqual((parsed["fields"]["input_tokens"], parsed["messages"]), ("4", 4), "the overlong line is skipped")
+        with mock.patch.object(usage, "STREAM_MAX_LINE", 100), mock.patch.object(usage, "STREAM_MAX_MESSAGES", 2):
+            self.assertEqual(usage.parse_claude_stream(log)["messages"], 2)
+        with mock.patch.object(usage, "STREAM_MAX_LINE", 100), mock.patch.object(usage, "STREAM_MAX_BYTES", 150):
+            self.assertEqual(usage.parse_claude_stream(log)["messages"], 1)
+        log.write_text(huge)  # an overlong last line without a newline
+        with mock.patch.object(usage, "STREAM_MAX_LINE", 100):
+            self.assertIsNone(usage.parse_claude_stream(log))
+
     def test_parse_claude_result(self):
         log = "noise\n" + json.dumps({"type": "result", "total_cost_usd": 0.42, "duration_ms": 1500,
                                       "usage": {"input_tokens": 10, "output_tokens": 5},
