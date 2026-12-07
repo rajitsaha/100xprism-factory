@@ -106,6 +106,7 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 - Python 3.11 or later
 - Git and the GitHub CLI, signed in with `gh auth login`
 - Claude Code
+- [100xPrism](https://github.com/rajitsaha/100xprism), which provides `100xprism init`: `npm install -g 100xprism && 100xprism install` (Node.js 18 or later)
 - A running Docker Engine, which `100xprism-factory install` checks
 - Linux only: bubblewrap (`apt install bubblewrap`). Workers run inside an OS sandbox, which is Seatbelt on macOS and bubblewrap on Linux.
 
@@ -124,6 +125,7 @@ The [runbook](docs/RUNBOOK.md#1--install) covers installing from a checkout and 
 ### First run
 
 ```bash
+npm install -g 100xprism && 100xprism install   # once per machine, unless 100xPrism is installed
 100xprism-factory install             # once per machine
 100xprism-factory --version           # prints {"status": "ok", "code": "version", "version": "0.1.2", …}
 cd /path/to/project
