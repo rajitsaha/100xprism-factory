@@ -4,6 +4,14 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Changed
+
+- `run` and `task start|run` default to `--launcher auto`: on a Mac with iTerm2, each worker and reviewer session opens in its own iTerm2 window, which Factory closes when the session ends; elsewhere sessions run headless. `FACTORY_LAUNCHER=headless|iterm` changes what `auto` picks.
+
+### Fixed
+
+- Token usage and cost are recorded for sessions that hand off. Factory used to stop a session seconds after accepting its handoff, before Claude Code printed the final `result` line with its usage, so about one session in four recorded no tokens. A handed-off session now gets up to 90 seconds to exit by itself (`session.awaiting_exit`) without holding up the run. A session stopped before that line still records its exact input and cache tokens from `session.log` (`usage.partial`).
+
 ## [0.1.2] - 2026-12-06
 
 ### Security

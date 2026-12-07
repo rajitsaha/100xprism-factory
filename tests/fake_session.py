@@ -115,6 +115,12 @@ proc = subprocess.run([sys.executable, "-m", "prism_factory.handoff", "publish"]
 with open(os.path.join(inbox, "publish.log"), "wb") as fh:
     fh.write(proc.stdout + proc.stderr)
 
+if "finish" in mode:  # like Claude Code: one last turn after the handoff, then the final result line
+    time.sleep(1.0)
+    print(json.dumps({"type": "result", "total_cost_usd": 0.25, "duration_ms": 2000, "modelUsage": {"claude-test": {}},
+                      "usage": {"input_tokens": 7, "output_tokens": 900, "cache_read_input_tokens": 1000,
+                                "cache_creation_input_tokens": 50}}), flush=True)
+    sys.exit(0)
 if "exit" in mode:
     sys.exit(0)
 while True:  # an idle session that only the controller ends

@@ -49,6 +49,10 @@ ENVIRONMENT_REFUSALS = frozenset({"claude_login_expiring", "claude_login_missing
 # A running session whose stream-json log has not grown for this long is stopped. Long tool
 # calls (a full test run) are silent until they finish, so this stays well above them.
 DEFAULT_IDLE_TIMEOUT = 20 * 60
+# A session that has handed off is given this long to finish its last turn and exit by itself,
+# so Claude Code prints its final `result` line with the exact token usage and cost. Stopping
+# it sooner loses that line. The wait never blocks: reconcile checks again on later ticks.
+DEFAULT_EXIT_GRACE = 90
 
 
 def _parse_ts(value: str) -> _dt.datetime:
@@ -208,7 +212,7 @@ class Runner:
                  lease_seconds: int = 3600, session_timeout: int = 3600, grace: float = 10.0,
                  notifier: Callable[[dict], None] | None = None, clock: Callable[[], str] | None = None,
                  carry_login: bool = True, idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
-                 monotonic: Callable[[], float] | None = None):
+                 monotonic: Callable[[], float] | None = None, exit_grace: float = DEFAULT_EXIT_GRACE):
         self.store = store
         self.repo = repo
         self.root = Path(root)
@@ -226,6 +230,7 @@ class Runner:
         self.monotonic = monotonic or time.monotonic
         self._log_seen: dict[str, tuple[int, float]] = {}  # invocation -> (log size, monotonic time it changed)
         self.grace = grace
+        self.exit_grace = exit_grace  # seconds a handed-off session may run on to report its usage; 0 stops it at once
         self.notifier = notifier or (lambda event: None)
         self.carry_login = carry_login  # sessions use the operator's Claude Code subscription login
         self.clock = clock or utcnow
@@ -628,7 +633,7 @@ class Runner:
             if prior["content_hash"] == digest:
                 result = {"accepted": True, "replay": True, "invocation_id": invocation_id, "result": prior["result"]}
                 if shutdown:
-                    result["cleanup"] = self.shutdown_invocation(invocation_id)
+                    result["cleanup"] = self.shutdown_invocation(invocation_id, let_finish=True)
                 return result
             with self.store.transaction() as conn:
                 self._event(conn, "handoff.conflict", "invocation", invocation_id,
@@ -711,7 +716,7 @@ class Runner:
         result = {"accepted": True, "replay": False, "invocation_id": invocation_id, "result": doc["result"],
                   "sha": sha, "event_seq": event["seq"], "document": doc}
         if shutdown:
-            result["cleanup"] = self.shutdown_invocation(invocation_id)
+            result["cleanup"] = self.shutdown_invocation(invocation_id, let_finish=True)
         return result
 
     def read_checkpoint(self, invocation_id: str) -> dict | None:
@@ -760,11 +765,21 @@ class Runner:
         from . import usage
 
         inv = self._invocation(invocation_id)
-        text = _log_tail(Path(inv["inbox"]) / "session.log", 200_000)
+        log_path = Path(inv["inbox"]) / "session.log"
+        text = _log_tail(log_path, 200_000)
         try:
             result = usage.parse_claude_result(text)
             if result is None:
-                return  # the record stays partial with the latest checkpoint/handoff figures
+                # Stopped before its final line: keep the exact input and cache tokens the log
+                # recorded per message. The record stays partial (output and cost are not known).
+                streamed = usage.parse_claude_stream(log_path)
+                if streamed is not None:
+                    usage.report(self.store, invocation_id, kind="checkpoint", fields=streamed["fields"],
+                                 model=streamed["model"])
+                    with self.store.transaction() as conn:
+                        self._event(conn, "usage.partial", "invocation", invocation_id,
+                                    {"source": "session_log", "messages": streamed["messages"]})
+                return
             usage.report(self.store, invocation_id, kind="exit", fields=result["fields"], cost_source="provider",
                          model=result["model"] if isinstance(result["model"], str) else None)
         except Exception:  # noqa: BLE001 - a malformed result leaves the record partial
@@ -779,7 +794,13 @@ class Runner:
         return sessions.SessionHandle(int(inv["pid"]), int(inv["pgid"] or inv["pid"]), inv["proc_start"],
                                       inv["terminal_id"])
 
-    def shutdown_invocation(self, invocation_id: str) -> dict:
+    def shutdown_invocation(self, invocation_id: str, *, let_finish: bool = False) -> dict:
+        """Stop a session and confirm its exit.
+
+        With ``let_finish``, a session that has already handed off and is still running is left
+        alone for up to ``exit_grace`` seconds after its handoff, so it can end its last turn and
+        print its usage. Its cleanup stays pending; a later call (reconcile) stops it if needed.
+        """
         from . import credentials
 
         inv = self._invocation(invocation_id)
@@ -788,6 +809,8 @@ class Runner:
             credentials.remove(claude_home)  # idempotent; heals a copy an older controller left behind
             return {"confirmed": True, "steps": ["already_confirmed"]}
         handle = self._handle(inv)
+        if let_finish and handle is not None and self._finishing(inv, handle):
+            return {"confirmed": False, "steps": ["awaiting_exit"]}
         outcome = {"confirmed": True, "steps": ["never_started"]} if handle is None else \
             sessions.shutdown(handle, launcher=self.launcher, grace=self.grace)
         if outcome["confirmed"]:
@@ -813,6 +836,21 @@ class Runner:
             _remove_session_tmpdir(inv)
             self._meter_exit(invocation_id)
         return outcome
+
+    def _finishing(self, inv, handle) -> bool:
+        """A handed-off session still inside its exit grace, and still running."""
+        if inv["status"] != "handed_off" or not self.exit_grace or not inv["ended_at"]:
+            return False
+        if (self._now() - _parse_ts(inv["ended_at"])).total_seconds() >= self.exit_grace:
+            return False
+        if not sessions.session_alive(handle, self.launcher):
+            return False
+        if self.store.conn.execute("SELECT 1 FROM events WHERE type = 'session.awaiting_exit' AND entity_id = ?",
+                                   (inv["id"],)).fetchone() is None:
+            with self.store.transaction() as conn:
+                self._event(conn, "session.awaiting_exit", "invocation", inv["id"],
+                            {"grace_seconds": self.exit_grace})
+        return True
 
     # ----------------------------------------------------------- timeouts and recovery
 
@@ -1015,8 +1053,8 @@ class Runner:
             handle = self._handle(inv)
             alive = handle is not None and sessions.is_owned_alive(handle)
             if inv["cleanup_status"] == "pending" or not alive:
-                self.shutdown_invocation(inv["id"])
-                report["exited"].append(inv["id"])
+                outcome = self.shutdown_invocation(inv["id"], let_finish=True)
+                report["still_running" if outcome["steps"] == ["awaiting_exit"] else "exited"].append(inv["id"])
             else:
                 report["still_running"].append(inv["id"])
         # An active attempt whose latest session has exited without a handoff ends now.

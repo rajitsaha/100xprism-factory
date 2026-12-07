@@ -319,5 +319,65 @@ def parse_claude_result(text: str) -> dict | None:
     return None
 
 
+# Per-message usage in a stream-json log. Input and cache figures are final when the message
+# starts; output_tokens there is only the count at that moment, so it is never taken from here.
+STREAM_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+# The session writes its own log, so reading it is bounded: longer lines are skipped, and the
+# scan stops after this many bytes or distinct messages (far beyond any real session).
+STREAM_MAX_LINE = 4 * 1024 * 1024
+STREAM_MAX_BYTES = 512 * 1024 * 1024
+STREAM_MAX_MESSAGES = 100_000
+
+
+def _bounded_lines(handle, *, max_line: int, max_bytes: int):
+    """Yield complete lines no longer than ``max_line``, reading at most ``max_bytes``."""
+    read = 0
+    while read < max_bytes:
+        line = handle.readline(max_line + 1)
+        if not line:
+            return
+        read += len(line)
+        if len(line) > max_line:  # skip the rest of an overlong line
+            while line and not line.endswith(b"\n") and read < max_bytes:
+                line = handle.readline(max_line)
+                read += len(line)
+            continue
+        yield line.decode("utf-8", "replace")
+
+
+def parse_claude_stream(log_path) -> dict | None:
+    """Sum the input and cache tokens of every model message in a stream-json session log.
+
+    For a session that was stopped before Claude Code printed its final ``result``. Each
+    message is counted once (by its id, whatever number of events repeat it).
+    """
+    messages: dict[str, dict] = {}
+    model = None
+    try:
+        with open(log_path, "rb") as handle:
+            for line in _bounded_lines(handle, max_line=STREAM_MAX_LINE, max_bytes=STREAM_MAX_BYTES):
+                if len(messages) >= STREAM_MAX_MESSAGES:
+                    break
+                if '"assistant"' not in line:
+                    continue
+                try:
+                    doc = json.loads(line)
+                except ValueError:
+                    continue
+                message = doc.get("message") if isinstance(doc, dict) and doc.get("type") == "assistant" else None
+                if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+                    continue
+                key = message.get("id") if isinstance(message.get("id"), str) else f"line-{len(messages)}"
+                messages[key] = {f: message["usage"].get(f) for f in STREAM_FIELDS}
+                if isinstance(message.get("model"), str):
+                    model = message["model"]
+    except OSError:
+        return None
+    if not messages:
+        return None
+    fields = {f: sum(_dec(m[f]) for m in messages.values() if m.get(f) is not None) for f in STREAM_FIELDS}
+    return {"fields": {k: str(v) for k, v in fields.items()}, "model": model, "messages": len(messages)}
+
+
 def iter_records(store: Store, invocation_ids: Iterable[str]) -> list[dict]:
     return [redact(record(store, i)) for i in invocation_ids]

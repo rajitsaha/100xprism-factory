@@ -111,6 +111,7 @@ class RunnerTestCase(IsolatedTestCase):
         kw.setdefault("launcher", self.launcher)
         kw.setdefault("command", self.command)
         kw.setdefault("grace", 1.0)
+        kw.setdefault("exit_grace", 0)  # the scripted session idles after its handoff; stop it at once
         kw.setdefault("notifier", self.notified.append)
         return Runner(self.store, repo=REPO, root=self.main, lock=self.lock, **kw)
 
@@ -378,6 +379,82 @@ class HandoffLifecycleTests(RunnerTestCase):
         self.assertTrue(out["cleanup"]["confirmed"])
         self.assertNotIn("sigkill", out["cleanup"]["steps"])
         self.assertEqual(self.inv_row(inv["id"])["exit_code"], 0)
+
+    def usage_fields(self, inv_id):
+        return {r[0]: r[1] for r in self.store.conn.execute(
+            "SELECT field, value FROM usage_fields WHERE invocation_id = ?", (inv_id,))}
+
+    def test_handed_off_session_finishes_its_turn_and_reports_exact_usage(self):
+        self.mode = "finish"
+        self.runner = self.make_runner(exit_grace=60)
+        attempt, inv = self.run_worker()
+        out = self.runner.accept_handoff(inv["id"])
+        self.assertEqual(out["cleanup"], {"confirmed": False, "steps": ["awaiting_exit"]})
+        row = self.inv_row(inv["id"])
+        self.assertEqual((row["status"], row["cleanup_status"]), ("handed_off", "pending"))
+        self.assertEqual(self.launcher.closed, [], "the window stays open while the session finishes")
+        handle = self.runner._handle(row)
+        deadline = time.monotonic() + 30
+        while sessions.session_alive(handle, self.launcher) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        report = self.runner.reconcile()
+        self.assertIn(inv["id"], report["exited"])
+        self.assertEqual(self.inv_row(inv["id"])["cleanup_status"], "confirmed")
+        self.assertEqual(self.launcher.closed, ["win-1"])
+        rec = self.store.conn.execute("SELECT status, cost_source, model FROM usage WHERE invocation_id = ?",
+                                      (inv["id"],)).fetchone()
+        self.assertEqual(tuple(rec), ("final", "provider", "claude-test"))
+        fields = self.usage_fields(inv["id"])
+        self.assertEqual((fields["output_tokens"], fields["cache_read_tokens"], fields["cost_usd"]),
+                         ("900", "1000", "0.25"))
+
+    def test_handed_off_session_that_overstays_its_exit_grace_is_stopped(self):
+        now = {"t": runner_mod._parse_ts("2026-12-01T00:00:00Z")}
+        self.runner = self.make_runner(exit_grace=90, clock=lambda: runner_mod._iso(now["t"]))
+        attempt, inv = self.run_worker()
+        self.assertEqual(self.runner.accept_handoff(inv["id"])["cleanup"]["steps"], ["awaiting_exit"])
+        now["t"] += runner_mod._dt.timedelta(seconds=60)
+        self.assertIn(inv["id"], self.runner.reconcile()["still_running"])
+        handle = self.runner._handle(self.inv_row(inv["id"]))
+        self.assertTrue(sessions.is_owned_alive(handle))
+        now["t"] += runner_mod._dt.timedelta(seconds=31)
+        self.assertIn(inv["id"], self.runner.reconcile()["exited"])
+        self.assertFalse(sessions.is_owned_alive(handle))
+        self.assertEqual(self.inv_row(inv["id"])["cleanup_status"], "confirmed")
+        self.assertEqual(self.launcher.closed, ["win-1"])
+        waits = self.store.conn.execute("SELECT COUNT(*) FROM events WHERE type = 'session.awaiting_exit'").fetchone()
+        self.assertEqual(waits[0], 1, "reported once, not on every tick")
+
+    def test_other_stops_do_not_wait_for_a_handed_off_session(self):
+        self.runner = self.make_runner(exit_grace=90)
+        attempt, inv = self.run_worker()
+        self.runner.accept_handoff(inv["id"])
+        out = self.runner.shutdown_invocation(inv["id"])  # e.g. cancel or pause
+        self.assertTrue(out["confirmed"])
+        self.assertIn("sigterm", out["steps"])
+
+    def test_stopped_session_keeps_the_input_and_cache_tokens_from_its_log(self):
+        attempt, inv = self.run_worker()
+        events = [{"type": "assistant", "message": {"id": "msg_1", "model": "claude-test", "usage": {
+                       "input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": 100,
+                       "cache_creation_input_tokens": 20}}},
+                  {"type": "assistant", "message": {"id": "msg_1", "model": "claude-test", "usage": {
+                       "input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": 100,
+                       "cache_creation_input_tokens": 20}}},  # a second content block of the same message
+                  {"type": "assistant", "message": {"id": "msg_2", "model": "claude-test", "usage": {
+                       "input_tokens": 4, "output_tokens": 2, "cache_read_input_tokens": 300,
+                       "cache_creation_input_tokens": 5}}}]
+        with open(Path(inv["inbox"]) / "session.log", "a") as fh:
+            fh.write("".join(json.dumps(e) + "\n" for e in events))
+        self.runner.accept_handoff(inv["id"])
+        fields = self.usage_fields(inv["id"])
+        self.assertEqual((fields["input_tokens"], fields["cache_read_tokens"], fields["cache_creation_tokens"]),
+                         ("7", "400", "25"))
+        self.assertNotEqual(fields.get("output_tokens"), "3", "streamed output counts are never used")
+        self.assertEqual(self.store.conn.execute("SELECT status FROM usage WHERE invocation_id = ?",
+                                                 (inv["id"],)).fetchone()[0], "partial")
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM events WHERE type = 'usage.partial'")
+                         .fetchone()[0], 1)
 
     def test_graceful_timeout_escalates_to_owned_group_kill(self):
         self.mode = "success-stubborn"
@@ -1148,6 +1225,36 @@ class ObjectImportTests(IsolatedTestCase):
 
 
 class UnitTests(IsolatedTestCase):
+    def test_bind_identity_fills_and_refuses_identity_fields(self):
+        bind = handoff._bind_identity
+        env = {"FACTORY_INVOCATION_ID": "INV-1", "FACTORY_ATTEMPT_ID": "7"}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(json.loads(bind(b'{"result": "success"}', "task-1")),
+                             {"result": "success", "worktree": "task-1", "invocation_id": "INV-1", "attempt_id": 7})
+            complete = json.dumps({"worktree": "task-1", "invocation_id": "INV-1", "attempt_id": 7}).encode()
+            self.assertEqual(bind(complete, "task-1"), complete, "a complete identity is left byte for byte")
+            self.assertEqual(bind(b"[1]", "task-1"), b"[1]", "parse() reports the shape problem")
+            with self.assertRaises(InvalidInput) as caught:
+                bind(b'{"attempt_id": 8, "worktree": "task-1"}', "task-1")
+            self.assertEqual(caught.exception.code, "handoff_identity_mismatch")
+            self.assertIn("attempt_id must be 7", caught.exception.message)
+        with mock.patch.dict(os.environ, {"FACTORY_INVOCATION_ID": "", "FACTORY_ATTEMPT_ID": "x"}):
+            self.assertEqual(json.loads(bind(b"{}", "task-2")), {"worktree": "task-2"})
+
+    def test_default_launcher(self):
+        with mock.patch.dict(os.environ, {"FACTORY_LAUNCHER": "ITerm"}):
+            self.assertEqual(sessions.default_launcher(), "iterm")
+        with mock.patch.dict(os.environ, {"FACTORY_LAUNCHER": ""}):
+            with mock.patch.object(sessions.sys, "platform", "darwin"), \
+                    mock.patch.object(sessions, "ITERM_APPS", (str(self.tmp),)):
+                self.assertEqual(sessions.default_launcher(), "iterm")
+            with mock.patch.object(sessions.sys, "platform", "darwin"), \
+                    mock.patch.object(sessions, "ITERM_APPS", (str(self.tmp / "missing.app"),)):
+                self.assertEqual(sessions.default_launcher(), "headless")
+            with mock.patch.object(sessions.sys, "platform", "linux"), \
+                    mock.patch.object(sessions, "ITERM_APPS", (str(self.tmp),)):
+                self.assertEqual(sessions.default_launcher(), "headless")
+
     def test_handoff_parse_rules(self):
         base = {"invocation_id": "INV-1", "attempt_id": 1, "worktree": "task-1", "summary": "s", "next_action": "n"}
         handoff.parse(json.dumps({**base, "result": "success", "sha": "a" * 40}).encode(), role="worker")

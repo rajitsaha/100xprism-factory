@@ -26,7 +26,7 @@ class Controller:
 
 
 @contextlib.contextmanager
-def open_controller(ctx, repo_path: str, *, launcher: str = "headless", open_store=None, github=None,
+def open_controller(ctx, repo_path: str, *, launcher: str = "auto", open_store=None, github=None,
                     idle_timeout: int | None = None, session_timeout: int | None = None):
     """Resolve the repo, take the repo-keyed lock, and build the controller."""
     from . import sessions
@@ -40,12 +40,14 @@ def open_controller(ctx, repo_path: str, *, launcher: str = "headless", open_sto
     lock = ControllerLock(repo.canonical)
     try:
         lock.acquire()
+        if launcher == "auto":
+            launcher = sessions.default_launcher()
         if launcher == "iterm":
             chosen = sessions.ITermLauncher()
         elif launcher == "headless":
             chosen = sessions.HeadlessLauncher()
         else:
-            raise Conflict("invalid_launcher", f"Unknown launcher {launcher!r}; use headless or iterm.")
+            raise Conflict("invalid_launcher", f"Unknown launcher {launcher!r}; use auto, headless or iterm.")
         gh = github or ctx.github or GhCli(repo.slug)
         limits = {} if idle_timeout is None else {"idle_timeout": idle_timeout}
         if session_timeout is not None:
