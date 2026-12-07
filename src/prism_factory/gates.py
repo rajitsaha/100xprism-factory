@@ -23,6 +23,7 @@ contract for the task equals the approved one (``plan.contract_floor``).
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from . import worktrees
@@ -34,13 +35,19 @@ from .redact import redact_text
 from .store import Store, begin_action, finish_action, utcnow
 
 
+FENCE_RUN = re.compile(r"~{3,}|`{3,}")
 FAILED_CONCLUSIONS = ("failure", "timed_out", "startup_failure", "action_required")
 
 
 def clean_log(text: str) -> str:
-    """A CI log made safe for a brief: secrets redacted, control characters and fences removed."""
+    """A CI log made safe for a brief: secrets redacted, control characters and fences removed.
+
+    Every run of three or more tildes or backticks is cut to two, so no line of the log can open
+    or close a Markdown fence, however long the run (a plain replace of ``~~~~`` turns ``~~~~~``
+    back into ``~~~~``).
+    """
     text = "".join(ch for ch in redact_text(text) if ch in "\n\t" or ch.isprintable())
-    return text.replace("~~~~", "~~~")
+    return FENCE_RUN.sub(lambda m: m.group(0)[:2], text)
 
 ACTIVE_GATES = ("reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression")
 PAUSABLE = ("queued", "running", "reviewing", "waiting_ci", "awaiting_human_merge", "merged_waiting_regression",
@@ -183,6 +190,9 @@ class Gates:
         passed, missing = [], []
         for check in catalog:
             row = None
+            if shas and self._owner_failed(task, check["id"], floor, shas):
+                missing.append(check["id"])  # an owner's latest "fail" stands, whatever a worker claims later
+                continue
             # A human_review check is satisfied only by an owner's recorded acceptance; a
             # worker listing its ID in a handoff (local_check evidence) never self-certifies it.
             kinds = ("acceptance",) if check.get("kind") == "human_review" else ("local_check", "acceptance")
@@ -194,6 +204,15 @@ class Gates:
                     (task["id"], check["id"], *kinds, floor, *shas)).fetchone()
             (passed if row is not None and row["result"] == "pass" else missing).append(check["id"])
         return {"required": [c["id"] for c in catalog], "passed": passed, "missing": missing, "floor": floor}
+
+    def _owner_failed(self, task, check_id: str, floor: int, shas: list[str]) -> bool:
+        """Whether the owner's latest acceptance result for this check on these SHAs is a fail."""
+        row = self.store.conn.execute(
+            "SELECT result FROM evidence WHERE task_pk = ? AND check_id = ? AND kind = 'acceptance'"
+            " AND result != 'stale' AND revision >= ? AND sha IN (%s) ORDER BY id DESC LIMIT 1"
+            % ",".join("?" * len(shas)),  # nosec B608
+            (task["id"], check_id, floor, *shas)).fetchone()
+        return row is not None and row["result"] == "fail"
 
     def record_acceptance(self, task_id: str, check_id: str, *, owner: str, result: str = "pass",
                           sha: str | None = None, url: str | None = None, note: str | None = None) -> dict:

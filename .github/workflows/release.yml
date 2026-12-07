@@ -137,6 +137,8 @@ jobs:
       - name: Run the launcher against the published PyPI release
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          # Without this, uv caches PyPI's first "no such version" answer and every retry reuses it.
+          UV_NO_CACHE: "1"
         run: |
           for attempt in $(seq 1 15); do
             if out="$(node npm/bin/100xprism-factory.js --version)"; then

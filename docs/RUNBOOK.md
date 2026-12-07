@@ -95,6 +95,8 @@ Owner controls:
 
 You can run these from another terminal while `run` is going. The running controller holds the repo lock, so the command saves an owner request and prints `owner_action_submitted` with its `request_id`. The controller applies pending requests in order, under its lock, at the start of its next tick, and the tick line shows `owner pause TASK-3 applied` (or `refused`, with the reason saved on the request). A request that hits a GitHub timeout or a missing Claude login stays pending and is tried again on the next tick. Later requests for the same task wait behind it (`deferred`, `behind_deferred_request`), so they still apply in the order you sent them. A resume is applied once the task leaves `paused`; if a follow-up step then fails (for example, starting the reviewer), the result shows it as `held` and the controller retries that step.
 
+`task accept --fail` records that a check failed on the current head. Your latest result for a check decides it: a worker's later claim that the same check passed does not override your fail. Only your own later `task accept` without `--fail` clears it, or a new head that you or the worker publish.
+
 When you resume a task that was paused during review, or whose PR head changed during the pause, Factory starts a new attempt that owns the review. It moves the task clone to the PR's current head and launches a reviewer pinned to that SHA. Review evidence for the old head stays stale, and Factory never republishes the old head.
 
 ### Who merges
