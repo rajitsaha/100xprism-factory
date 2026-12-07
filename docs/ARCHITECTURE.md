@@ -106,6 +106,8 @@ Keep one metered usage record per invocation ID with a timestamp, model, role, t
 - **Feature spend** includes the feature's PR allocations and shared planning, abandoned work, and rollout activity. The epic is its delivery record.
 - **Product spend** includes feature allocations and product-wide work in a stated period.
 
+A session's exit report is Claude Code's final `result` line, which carries the exact token counts and provider cost. A handed-off session gets a short exit grace (90 seconds) so it can print that line before the controller stops it. If it is stopped first, the input and cache tokens are summed per message from its stream-json log, and the record stays partial.
+
 A shared PR uses allocation weights totaling 100%. Replaying a usage revision leaves spend unchanged. Compare delivery time, review wait, rework, quality, and measured cost to a pre-Factory baseline.
 
 ## Build sequence

@@ -225,5 +225,28 @@ def _alive(handle: SessionHandle, launcher) -> bool:
     return leader or (_owned_group(handle) and group_alive(handle.pgid))
 
 
+def session_alive(handle: SessionHandle, launcher) -> bool:
+    """True while the session (or its owned process group) is still running."""
+    return _alive(handle, launcher)
+
+
+LAUNCHERS = ("headless", "iterm")
+ITERM_APPS = ("/Applications/iTerm.app", "~/Applications/iTerm.app")
+
+
+def default_launcher() -> str:
+    """The launcher ``--launcher auto`` picks.
+
+    ``FACTORY_LAUNCHER`` (headless or iterm) wins. Otherwise each session gets its own
+    iTerm2 window on a Mac that has iTerm2, and runs headless everywhere else.
+    """
+    chosen = os.environ.get("FACTORY_LAUNCHER", "").strip().lower()
+    if chosen in LAUNCHERS:
+        return chosen
+    if sys.platform == "darwin" and any(Path(app).expanduser().is_dir() for app in ITERM_APPS):
+        return "iterm"
+    return "headless"
+
+
 def python_entry() -> list[str]:
     return [sys.executable, "-I"]

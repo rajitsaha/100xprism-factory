@@ -127,6 +127,24 @@ class MeteringTests(UsageTestCase):
         with self.assertRaises(NotFound):
             usage.record(self.store, "INV-none")
 
+    def test_parse_claude_stream(self):
+        log = self.tmp / "session.log"
+        lines = ["not json", json.dumps({"type": "assistant", "message": "nope"}),
+                 json.dumps({"type": "user", "message": {"usage": {"input_tokens": 99}}}),
+                 json.dumps({"type": "assistant", "message": {"id": "a", "model": "m1", "usage": {
+                     "input_tokens": 1, "output_tokens": 5, "cache_read_input_tokens": 10}}}),
+                 json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 2}}}),
+                 '{"type": "assistant", broken']
+        log.write_text("\n".join(lines) + "\n")
+        parsed = usage.parse_claude_stream(log)
+        self.assertEqual(parsed, {"fields": {"input_tokens": "3", "cache_read_input_tokens": "10",
+                                             "cache_creation_input_tokens": "0"}, "model": "m1", "messages": 2})
+        self.assertEqual(usage.normalize(parsed["fields"]),
+                         {"input_tokens": "3", "cache_read_tokens": "10", "cache_creation_tokens": "0"})
+        log.write_text(json.dumps({"type": "system"}) + "\n")
+        self.assertIsNone(usage.parse_claude_stream(log))
+        self.assertIsNone(usage.parse_claude_stream(self.tmp / "missing.log"))
+
     def test_parse_claude_result(self):
         log = "noise\n" + json.dumps({"type": "result", "total_cost_usd": 0.42, "duration_ms": 1500,
                                       "usage": {"input_tokens": 10, "output_tokens": 5},

@@ -319,5 +319,42 @@ def parse_claude_result(text: str) -> dict | None:
     return None
 
 
+# Per-message usage in a stream-json log. Input and cache figures are final when the message
+# starts; output_tokens there is only the count at that moment, so it is never taken from here.
+STREAM_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def parse_claude_stream(log_path) -> dict | None:
+    """Sum the input and cache tokens of every model message in a stream-json session log.
+
+    For a session that was stopped before Claude Code printed its final ``result``. Each
+    message is counted once (by its id, whatever number of events repeat it).
+    """
+    messages: dict[str, dict] = {}
+    model = None
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if '"assistant"' not in line:
+                    continue
+                try:
+                    doc = json.loads(line)
+                except ValueError:
+                    continue
+                message = doc.get("message") if isinstance(doc, dict) and doc.get("type") == "assistant" else None
+                if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+                    continue
+                key = message.get("id") if isinstance(message.get("id"), str) else f"line-{len(messages)}"
+                messages[key] = {f: message["usage"].get(f) for f in STREAM_FIELDS}
+                if isinstance(message.get("model"), str):
+                    model = message["model"]
+    except OSError:
+        return None
+    if not messages:
+        return None
+    fields = {f: sum(_dec(m[f]) for m in messages.values() if m.get(f) is not None) for f in STREAM_FIELDS}
+    return {"fields": {k: str(v) for k, v in fields.items()}, "model": model, "messages": len(messages)}
+
+
 def iter_records(store: Store, invocation_ids: Iterable[str]) -> list[dict]:
     return [redact(record(store, i)) for i in invocation_ids]

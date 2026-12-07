@@ -228,12 +228,16 @@ def _task_id(value: str) -> str:
     return value.upper()
 
 
+LAUNCHER_HELP = ("where sessions run: auto (default) opens an iTerm2 window per session on a Mac with iTerm2 and "
+                 "closes it when the session ends, else headless; FACTORY_LAUNCHER overrides auto")
+
+
 def _open_controller(ctx: Context, args):
     from .controller import open_controller
 
     idle = getattr(args, "idle_minutes", None)
     session = getattr(args, "session_minutes", None)
-    return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "headless"), open_store=_open_store,
+    return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "auto"), open_store=_open_store,
                            idle_timeout=None if idle is None else round(idle * 60),
                            session_timeout=None if session is None else round(session * 60))
 
@@ -698,7 +702,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("task_id", type=_task_id)
         p.add_argument("--repo", default=".")
         p.add_argument("--json", action="store_true", help="JSON output (always on)")
-        p.add_argument("--launcher", choices=["headless", "iterm"], default="headless")
+        p.add_argument("--launcher", choices=["auto", "headless", "iterm"], default="auto", help=LAUNCHER_HELP)
         p.add_argument("--owner", default=None)
         if name in ("start", "run"):
             p.add_argument("--model", default=None)
@@ -745,7 +749,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".")
     p.add_argument("--interval", type=float, default=30.0)
     p.add_argument("--max-ticks", type=int, default=None)
-    p.add_argument("--launcher", choices=["headless", "iterm"], default="headless")
+    p.add_argument("--launcher", choices=["auto", "headless", "iterm"], default="auto", help=LAUNCHER_HELP)
     p.add_argument("--idle-minutes", type=_idle_minutes, default=None,
                    help="stop a session whose log has not grown for this many minutes (default 20, minimum 2; "
                         "0 disables)")
