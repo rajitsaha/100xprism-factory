@@ -88,7 +88,7 @@ Context engineering prepares the information a session needs. Retrieval is one w
 
 ## What does it cost to ship with AI?
 
-The Factory should show **AI spend per PR, per feature, and per product** alongside delivery time and quality. Include planning, implementation, review, and retries. A rejected attempt still consumes resources. Factory keeps a history for each worktree in local SQLite, including the task context, session and review timing, token usage, and known cost. The dashboard can show that history after the worktree is cleaned up.
+The Factory should show **AI spend per PR, per feature, and per product** alongside delivery time and quality. Include planning, implementation, review, and retries. A rejected attempt still consumes resources. Factory keeps a history for each worktree in local SQLite, including the task context, session and review timing, token usage, and known cost. Token counts and cost come from the final usage report Claude Code prints when a session exits; Factory lets a session that has handed off finish so that report is written. The dashboard can show that history after the worktree is cleaned up.
 
 | Level | What to count |
 |---|---|
@@ -158,6 +158,8 @@ The skill covers intake and the draft plan. The rest of the lifecycle runs from 
 | Watch progress in the browser, or as JSON | `100xprism-factory dashboard EPIC-1 --repo .` or `100xprism-factory status EPIC-1 --repo .` |
 | Deploy the verified epic to staging and check it | `100xprism-factory release stage EPIC-1 --repo . --policy policy.json` |
 | Remove worktrees after a verified release | `100xprism-factory cleanup EPIC-1 --repo .` |
+
+On a Mac with iTerm2, `run` opens an iTerm2 window for each worker and reviewer session and closes it when the session ends (`--launcher auto`). Elsewhere, or with `--launcher headless` or `FACTORY_LAUNCHER=headless`, sessions run without a window. Each session's token usage and cost are recorded when it exits.
 
 Workers authenticate with `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`. The [runbook](docs/RUNBOOK.md) explains each step, the owner controls (`task pause`, `resume`, `retry`, `cancel`, `merge-mode`), who merges a green PR, and the recovery drill.
 
