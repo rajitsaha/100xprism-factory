@@ -4,6 +4,8 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-07
+
 ### Changed
 
 - `run` and `task start|run` default to `--launcher auto`: on a Mac with iTerm2, each worker and reviewer session opens in its own iTerm2 window, which Factory closes when the session ends; elsewhere sessions run headless. `FACTORY_LAUNCHER=headless|iterm` changes what `auto` picks.
