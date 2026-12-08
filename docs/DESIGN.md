@@ -131,7 +131,7 @@ Use independent Claude sessions for implementation and review. Pin the approved 
 
 ### EXEC-02 · Close completed sessions
 
-After accepting a successful worker or reviewer handoff, save its result and notify the supervisor before exiting the Claude session. Reap a headless session and close any terminal opened for the attempt. Before marking a task complete, reconcile any remaining Factory-owned sessions for that task. Resume future fixes from the saved evidence in a session for the authorized attempt.
+After accepting a successful worker or reviewer handoff, save its result and notify the supervisor before exiting the Claude session. Give the session a short exit grace (90 seconds) to end its last turn and print its usage report, without blocking the controller. Then reap it, or stop it if it is still running, and close any terminal opened for the attempt. Owner actions such as pause and cancel stop it at once. Before marking a task complete, reconcile any remaining Factory-owned sessions for that task. Resume future fixes from the saved evidence in a session for the authorized attempt.
 
 The temporary handoff file is `<worktree-name>.handoff.json` in an inbox reserved for one Claude invocation. The controller assigns the path from the repo, task, attempt, role, and invocation ID. Parallel tasks and later retries each get a distinct directory, even when a retry reuses a worktree. The runner limits inbox writes to the current invocation's directory.
 

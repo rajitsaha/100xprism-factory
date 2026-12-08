@@ -4,6 +4,10 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Documentation
+
+- The README and design describe the default iTerm2 window per session and how session usage is recorded.
+
 ## [0.1.3] - 2026-12-07
 
 ### Changed
