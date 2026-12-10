@@ -114,12 +114,15 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 On a new Mac, install the tools from Homebrew, then sign in to GitHub:
 
 ```bash
-brew install python git gh uv
+brew install python git gh uv node   # node provides npm, which the next line needs
 brew install --cask docker        # then open Docker Desktop once and let it finish starting
 npm install -g @anthropic-ai/claude-code
 gh auth login
-claude setup-token                # or set ANTHROPIC_API_KEY for workers
+claude setup-token                # prints a token; copy it
+export CLAUDE_CODE_OAUTH_TOKEN="<token from claude setup-token>"   # or set ANTHROPIC_API_KEY instead
 ```
+
+Factory reads the token from `CLAUDE_CODE_OAUTH_TOKEN` (or `ANTHROPIC_API_KEY`) in the environment that launches it. `claude setup-token` only prints the token, so add the `export` line to your shell profile (for example `~/.zshrc`) or to the environment where you run `100xprism-factory`.
 
 `100xprism-factory install` reports the `git`, `gh`, and `claude` tools in its `tools` field, with a fix for each one that is missing. It still completes when a tool is missing, so you can fix the gaps and run it again.
 

@@ -65,7 +65,12 @@ def check_docker(timeout: float = 15.0) -> DockerStatus:
 TOOL_HINTS = {
     "git": "Install Git: `brew install git` (macOS) or your package manager.",
     "gh": "Install the GitHub CLI: `brew install gh`, then run `gh auth login`.",
-    "claude": "Install Claude Code: `npm install -g @anthropic-ai/claude-code`, then run `claude`.",
+    "claude": (
+        "Install Claude Code: `brew install node` (provides npm), then "
+        "`npm install -g @anthropic-ai/claude-code`, then run `claude`. "
+        "Anthropic's setup guide also covers installing without npm: "
+        "https://support.claude.com/en/articles/14552382-your-first-day-in-claude-code"
+    ),
 }
 
 
