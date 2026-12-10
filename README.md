@@ -109,6 +109,20 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 - A running Docker Engine, which `100xprism-factory install` checks
 - Linux only: bubblewrap (`apt install bubblewrap`). Workers run inside an OS sandbox, which is Seatbelt on macOS and bubblewrap on Linux.
 
+#### Fresh macOS laptop
+
+On a new Mac, install the tools from Homebrew, then sign in to GitHub:
+
+```bash
+brew install python git gh uv
+brew install --cask docker        # then open Docker Desktop once and let it finish starting
+npm install -g @anthropic-ai/claude-code
+gh auth login
+claude setup-token                # or set ANTHROPIC_API_KEY for workers
+```
+
+`100xprism-factory install` reports the `git`, `gh`, and `claude` tools in its `tools` field, with a fix for each one that is missing. It still completes when a tool is missing, so you can fix the gaps and run it again.
+
 ### Install
 
 Each release is published under the same version to three registries. Use one.

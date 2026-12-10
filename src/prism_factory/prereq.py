@@ -62,6 +62,26 @@ def check_docker(timeout: float = 15.0) -> DockerStatus:
     return DockerStatus(True, "docker_ready", "Docker Engine is reachable.", version)
 
 
+TOOL_HINTS = {
+    "git": "Install Git: `brew install git` (macOS) or your package manager.",
+    "gh": "Install the GitHub CLI: `brew install gh`, then run `gh auth login`.",
+    "claude": "Install Claude Code: `npm install -g @anthropic-ai/claude-code`, then run `claude`.",
+}
+
+
+def check_tools(which=shutil.which) -> list[dict]:
+    """Report whether the host tools a fresh laptop needs are on PATH.
+
+    Informational only: a missing tool is reported with a fix, never raised,
+    so ``install`` still completes and the caller decides what to do next.
+    """
+    rows = []
+    for name, hint in TOOL_HINTS.items():
+        found = which(name)
+        rows.append({"name": name, "ok": bool(found), "path": found, "hint": None if found else hint})
+    return rows
+
+
 def require_docker() -> DockerStatus:
     status = check_docker()
     if not status.ready:
