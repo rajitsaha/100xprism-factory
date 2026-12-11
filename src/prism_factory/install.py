@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import __version__, paths
 from .errors import Conflict
-from .prereq import require_docker
+from .prereq import check_tools, require_docker
 
 MANIFEST_NAME = ".100xprism-factory.json"
 OWNER = "100xprism-factory"
@@ -32,6 +32,7 @@ class InstallResult:
     version: str
     database: dict = field(default_factory=dict)
     docker: dict = field(default_factory=dict)
+    tools: list = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -40,6 +41,7 @@ class InstallResult:
             "version": self.version,
             "database": self.database,
             "docker": self.docker,
+            "tools": self.tools,
         }
 
 
@@ -177,4 +179,4 @@ def install(*, database: str = "sqlite", version: str = __version__) -> InstallR
                 raise Conflict("backend_switch", "This Factory uses PostgreSQL; switching backends is an explicit "
                                "migration. Re-run with --database postgres.")
             db_report = store.provision_sqlite(paths.default_database_path())
-    return InstallResult(target, outcome, version, db_report, docker.as_dict())
+    return InstallResult(target, outcome, version, db_report, docker.as_dict(), check_tools())
