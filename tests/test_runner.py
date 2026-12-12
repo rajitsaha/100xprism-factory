@@ -1110,6 +1110,8 @@ class WorktreeCleanupTests(RunnerTestCase):
         self.mode = "hang"
         attempt = self.runner.start_attempt("TASK-1")
         inv = self.runner.launch(attempt["id"], "worker")
+        # Let the session finish its write probes, so stopping it cannot leave a probe file behind.
+        self.wait_for(Path(inv["inbox"]) / "probe.json")
         result = worktrees.remove_worktree(self.store, attempt["worktree_id"], main_root=self.main, reason="x")
         self.assertIn("live_lease", result["reasons"])
         self.assertIn("session_not_exited", result["reasons"])

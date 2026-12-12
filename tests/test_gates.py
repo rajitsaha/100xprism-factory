@@ -369,6 +369,7 @@ class CiRepairTests(GatesTestCase):
         self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], review_decision="CHANGES_REQUESTED")
         self.assertEqual(self.gates.advance(self.T1)["reason"], "human_changes_requested")
         self.gh.prs[task["pr_number"]] = replace(self.gh.prs[task["pr_number"]], review_decision=None)
+        self.mode = "nocommit"  # the retry launches its worker at once; keep it from moving HEAD
         out = self.gates.authorize_retry(self.T1, owner="checkout-team")
         self.assertEqual(out["state"], "running")
         attempt = self.gates.current_attempt(self.state())
