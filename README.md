@@ -11,6 +11,8 @@ A design for how engineering teams can adopt AI-assisted delivery, and a CLI tha
 
 **Current release: 0.1.3**, on [PyPI](https://pypi.org/project/100xprism-factory/), [npm](https://www.npmjs.com/package/100xprism-factory), and [GHCR](https://github.com/rajitsaha/100xprism-factory/pkgs/container/100xprism-factory). It ships the `100xprism-factory` CLI and the `/factory` Claude Code skill. [Install it](#setup-and-first-run), or see [what changed](CHANGELOG.md).
 
+**Read the story:** [Why I Built 100xPrism Factory: From Vibe Coding to an AI Software Factory](https://medium.com/@saha.rajit/why-i-built-100xprism-factory-from-vibe-coding-to-an-ai-software-factory-36e1a238ae51) explains the problem, the design, and why each task and review runs in its own Claude session.
+
 ## Why this repository exists
 
 When engineers start using coding agents, they can each develop a different way to write specs, run tests, and ask for review. That makes it hard for a team to tell whether AI helped ship the feature sooner or moved the work into review and rework. This repo demonstrates a shared workflow that starts with a product outcome and ends with evidence that the change is ready to ship and healthy after release.
@@ -106,6 +108,7 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 - Python 3.11 or later
 - Git and the GitHub CLI, signed in with `gh auth login`
 - Claude Code
+- [100xPrism](https://github.com/rajitsaha/100xprism), which provides `100xprism init`: `npm install -g 100xprism && 100xprism install` (Node.js 18 or later)
 - A running Docker Engine, which `100xprism-factory install` checks
 - Linux only: bubblewrap (`apt install bubblewrap`). Workers run inside an OS sandbox, which is Seatbelt on macOS and bubblewrap on Linux.
 
@@ -141,6 +144,7 @@ The [runbook](docs/RUNBOOK.md#1--install) covers installing from a checkout and 
 ### First run
 
 ```bash
+npm install -g 100xprism && 100xprism install   # once per machine, unless 100xPrism is installed
 100xprism-factory install             # once per machine
 100xprism-factory --version           # prints {"status": "ok", "code": "version", "version": "0.1.3", …}
 cd /path/to/project

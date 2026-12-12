@@ -4,9 +4,10 @@ This runbook takes one feature from intake to a verified staging release and a r
 
 ## 1 · Install
 
-Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login`), Claude Code, and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
+Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login`), Claude Code, [100xPrism](https://github.com/rajitsaha/100xprism) (Node.js 18+, for `100xprism init`), and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
 
 ```bash
+npm install -g 100xprism && 100xprism install   # unless 100xPrism is installed; provides `100xprism init`
 pipx install 100xprism-factory       # the released version, from PyPI
 100xprism-factory install            # /factory skill + SQLite schema, after a Docker check
 cd /path/to/project && 100xprism init
