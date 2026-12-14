@@ -133,6 +133,21 @@ Write an approved release policy, for example:
 
 The built-in `DockerProvider` deploys one image per pinned SHA to a local container. It records the deployment, the measured breach, the alert receipt (verified by re-reading the sink), the restored baseline digest, and fresh samples. Registering the deployment with protected CI belongs in the target repo's workflow, in a protected `staging` environment. Production promotion follows only after the staging drill passes.
 
+## 5 · Keep cost history (prism-ledger)
+
+Factory's history lives in `~/.local/state/100xprism-factory/factory.sqlite3`. To keep it after cleanup and across machines, copy it to Postgres with [prism-ledger](../prism-ledger/README.md):
+
+```bash
+cd prism-ledger
+echo 'PRISM_LEDGER_DATABASE_URL=postgresql://…?sslmode=require' > ~/.config/prism-ledger/.env
+chmod 600 ~/.config/prism-ledger/.env
+uv run prism-ledger collect        # first copy; safe to repeat
+./launchd/install.sh               # hourly snapshot + collect on macOS
+uv run prism-ledger dashboard      # http://127.0.0.1:8766/
+```
+
+Check `ledger.runs` for the last collection's status. Daily SQLite snapshots are kept in `~/.local/share/prism-ledger/backups/`.
+
 ## Development mode
 
 From a checkout, `/factory-dev` (or `python3 scripts/dev_factory.py …`) runs this source with a separate per-checkout store under `<state root>/dev/<checkout key>/`. Development mode accepts only local intake and draft actions.
