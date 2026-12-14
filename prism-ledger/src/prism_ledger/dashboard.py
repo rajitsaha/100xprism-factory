@@ -71,6 +71,8 @@ def summary(pg_url: str, days: int | None, repo: str | None) -> dict:
 
 
 def serve(pg_url: str, port: int = 8766) -> None:
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -84,6 +86,9 @@ def serve(pg_url: str, port: int = 8766) -> None:
             self.wfile.write(body)
 
         def do_GET(self):
+            # Block DNS rebinding: only answer requests addressed to this loopback server.
+            if self.headers.get("Host", "") not in allowed_hosts:
+                return self._send(403, b"forbidden host", "text/plain")
             url = urlparse(self.path)
             if url.path == "/":
                 return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
