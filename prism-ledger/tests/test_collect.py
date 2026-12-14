@@ -70,3 +70,16 @@ def test_collect_idempotent_and_audited(tmp_path, monkeypatch, pg_url):
     assert rows == {"INV-a": 2, "INV-b": None}   # unknown cost stays NULL, never 0
     assert task == ("EPIC-1", "TASK-5", 431, 2, 1)
     assert hist == 2
+
+def test_dashboard_summary(tmp_path, monkeypatch, pg_url):
+    from prism_ledger.dashboard import summary
+    _factory(tmp_path / "f.db")
+    monkeypatch.setenv("FACTORY_SQLITE_PATH", str(tmp_path / "f.db"))
+    monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tmp_path / "missing.db"))
+    monkeypatch.setenv("PRISM_LEDGER_HOST", "dash")
+    c.collect(pg_url)
+    s = summary(pg_url, None, "github.com/o/r")
+    assert s["repos"] == ["github.com/o/r"]
+    assert s["kpi"]["unknown_cost_invocations"] >= 1
+    assert {r["role"] for r in s["by_day"]} >= {"worker", "reviewer"}
+    assert any(r["task"] == "TASK-5" and r["issue"] == 431 for r in s["by_task"])

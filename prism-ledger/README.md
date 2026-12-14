@@ -27,7 +27,31 @@ The sources are opened **read-only** and are never modified.
    uv run prism-ledger collect     # creates schema `ledger` on first run
    uv run prism-ledger report
    ./launchd/install.sh            # hourly snapshot + collect
+   uv run prism-ledger dashboard   # http://127.0.0.1:8766/
    ```
+
+   A password containing `@`, `:` or `/` must be URL-encoded (for example `@` as `%40`).
+   Supabase's direct `db.<ref>.supabase.co` host can need IPv6; use the session pooler if it won't connect.
+
+## Dashboard
+
+`prism-ledger dashboard [--port 8766]` serves a read-only page on `127.0.0.1`. It runs only SELECT queries and refreshes every minute.
+
+- **Totals:** known spend, sessions with unknown cost, sessions and tasks, tokens, agent time, and cost per task.
+- **Factory spend per day:** stacked by worker and reviewer, with a hover breakdown and a table view.
+- **Spend by model**, and **Claude session tokens per day** from token economics.
+- **Spend by task:** sortable and searchable, with links to each GitHub issue and PR.
+- Filters for 7, 30 or 90 days or all time, and by repository. Light and dark themes.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `sources` | Shows which source databases were found and the host name |
+| `collect` | Copies new and changed rows to Postgres (batched; about 5 s for 900 rows over the network) |
+| `snapshot [--keep 60] [--force]` | Saves a daily copy of both SQLite files |
+| `report [--limit 20]` | Prints spend per task |
+| `dashboard [--port 8766]` | Serves the interactive dashboard |
 
 ## Data model (schema `ledger`)
 

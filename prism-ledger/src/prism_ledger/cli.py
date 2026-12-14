@@ -44,6 +44,8 @@ def main(argv=None) -> int:
     r = sub.add_parser("report", help="Spend per task from Postgres")
     r.add_argument("--limit", type=int, default=20)
     sub.add_parser("sources", help="Show which source databases were found")
+    d = sub.add_parser("dashboard", help="Serve the interactive dashboard on 127.0.0.1")
+    d.add_argument("--port", type=int, default=8766)
     a = p.parse_args(argv)
 
     if a.cmd == "sources":
@@ -65,6 +67,9 @@ def main(argv=None) -> int:
                 f.unlink()
     elif a.cmd == "collect":
         print(json.dumps(c.collect(_url())))
+    elif a.cmd == "dashboard":
+        from .dashboard import serve
+        serve(_url(), a.port)
     elif a.cmd == "report":
         import psycopg
         with psycopg.connect(_url()) as pg:
