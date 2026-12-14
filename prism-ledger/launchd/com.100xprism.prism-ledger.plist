@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.100xprism.prism-ledger</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>__UV__ run --project __PROJECT__ prism-ledger snapshot &amp;&amp; __UV__ run --project __PROJECT__ prism-ledger collect</string>
+  </array>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>__HOME__/.local/share/prism-ledger/collect.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/.local/share/prism-ledger/collect.log</string>
+</dict>
+</plist>
