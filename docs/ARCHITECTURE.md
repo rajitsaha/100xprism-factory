@@ -110,6 +110,8 @@ A session's exit report is Claude Code's final `result` line, which carries the 
 
 A shared PR uses allocation weights totaling 100%. Replaying a usage revision leaves spend unchanged. Compare delivery time, review wait, rework, quality, and measured cost to a pre-Factory baseline.
 
+**Durable history.** The controller database is one SQLite file per machine. The optional [prism-ledger](../prism-ledger/README.md) collector copies it read-only into an external Postgres database, together with the 100xprism token-economics store. It keeps each row's latest value, an append-only history of every change, and the host it came from, so a reinstall, `cleanup` or a new laptop doesn't erase spend records. Its views apply the same rules as above: unknown costs stay NULL, and spend rolls up by invocation, task, epic and repository.
+
 ## Build sequence
 
 1. Install the Claude skill, resolve the repo and input, and persist a draft plan.

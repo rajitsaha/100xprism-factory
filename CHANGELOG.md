@@ -4,6 +4,10 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Added
+
+- `prism-ledger/` (released separately as `prism-ledger-v0.1.0`): copies Factory and 100xprism token-economics usage into an external Postgres database (Supabase or Neon), with an append-only audit trail, daily SQLite snapshots, an hourly launchd job, and an interactive dashboard (`prism-ledger dashboard`) showing spend by day, model and task. Unknown costs stay NULL, never zero.
+
 ### Documentation
 
 - The README and design describe the default iTerm2 window per session and how session usage is recorded.

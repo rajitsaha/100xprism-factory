@@ -70,3 +70,28 @@ def test_collect_idempotent_and_audited(tmp_path, monkeypatch, pg_url):
     assert rows == {"INV-a": 2, "INV-b": None}   # unknown cost stays NULL, never 0
     assert task == ("EPIC-1", "TASK-5", 431, 2, 1)
     assert hist == 2
+
+def test_dashboard_summary(tmp_path, monkeypatch, pg_url):
+    from prism_ledger.dashboard import summary
+    _factory(tmp_path / "f.db")
+    monkeypatch.setenv("FACTORY_SQLITE_PATH", str(tmp_path / "f.db"))
+    monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tmp_path / "missing.db"))
+    monkeypatch.setenv("PRISM_LEDGER_HOST", "dash")
+    c.collect(pg_url)
+    s = summary(pg_url, None, "github.com/o/r")
+    assert s["repos"] == ["github.com/o/r"]
+    assert s["kpi"]["unknown_cost_invocations"] >= 1
+    assert {r["role"] for r in s["by_day"]} >= {"worker", "reviewer"}
+    assert any(r["task"] == "TASK-5" and r["issue"] == 431 for r in s["by_task"])
+
+def test_dashboard_rejects_foreign_host():
+    import threading, http.client, socket
+    from prism_ledger import dashboard
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    threading.Thread(target=dashboard.serve, args=("postgresql://unused", port), daemon=True).start()
+    import time; time.sleep(0.3)
+    def get(host):
+        conn = http.client.HTTPConnection("127.0.0.1", port); conn.request("GET", "/", headers={"Host": host})
+        return conn.getresponse().status
+    assert get(f"127.0.0.1:{port}") == 200
+    assert get(f"evil.example:{port}") == 403

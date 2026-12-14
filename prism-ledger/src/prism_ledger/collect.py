@@ -156,39 +156,39 @@ def collect(pg_url: str) -> dict:
         pg.commit()
         try:
             with pg.transaction():
+                known = {(r[0], r[1], r[2]): r[3] for r in pg.execute(
+                    "SELECT source, tbl, pk, row_hash FROM ledger.raw_rows WHERE host=%s", (h,))}
+                upserts, history = [], []
                 for source, rows in sources:
                     for table, pk, data in rows:
                         seen += 1
                         digest = row_hash(data)
-                        cur = pg.execute(
-                            """INSERT INTO ledger.raw_rows (source, host, tbl, pk, data, row_hash)
-                               VALUES (%s,%s,%s,%s,%s,%s)
-                               ON CONFLICT (source, host, tbl, pk) DO UPDATE
-                                 SET last_seen = now(),
-                                     data = EXCLUDED.data,
-                                     row_hash = EXCLUDED.row_hash
-                               RETURNING (xmax = 0) AS inserted,
-                                         (SELECT r.row_hash FROM ledger.raw_rows r
-                                           WHERE r.source=%s AND r.host=%s AND r.tbl=%s AND r.pk=%s) AS old_hash""",
-                            (source, h, table, pk, Jsonb(data), digest, source, h, table, pk)).fetchone()
-                        inserted, old_hash = cur
-                        if inserted or old_hash != digest:
-                            changed += 1
-                            pg.execute(
-                                "INSERT INTO ledger.raw_history (source, host, tbl, pk, data, row_hash) VALUES (%s,%s,%s,%s,%s,%s)",
-                                (source, h, table, pk, Jsonb(data), digest))
-                    if source == "tokens":
-                        for r in flatten_sessions(rows):
-                            pg.execute(
-                                """INSERT INTO ledger.session_usage (host, session_key, tool, project, day, model,
-                                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
-                                   VALUES (%(host)s,%(session_key)s,%(tool)s,%(project)s,%(day)s,%(model)s,
-                                     %(input_tokens)s,%(output_tokens)s,%(cache_read_tokens)s,%(cache_creation_tokens)s)
-                                   ON CONFLICT (host, session_key, day, model) DO UPDATE SET
-                                     input_tokens=EXCLUDED.input_tokens, output_tokens=EXCLUDED.output_tokens,
-                                     cache_read_tokens=EXCLUDED.cache_read_tokens,
-                                     cache_creation_tokens=EXCLUDED.cache_creation_tokens, collected_at=now()""",
-                                {**r, "host": h})
+                        if known.get((source, table, pk)) == digest:
+                            continue
+                        changed += 1
+                        upserts.append((source, h, table, pk, Jsonb(data), digest))
+                        history.append((source, h, table, pk, Jsonb(data), digest))
+                with pg.cursor() as cur:
+                    cur.executemany(
+                        """INSERT INTO ledger.raw_rows (source, host, tbl, pk, data, row_hash)
+                           VALUES (%s,%s,%s,%s,%s,%s)
+                           ON CONFLICT (source, host, tbl, pk) DO UPDATE
+                             SET last_seen = now(), data = EXCLUDED.data, row_hash = EXCLUDED.row_hash""", upserts)
+                    cur.executemany(
+                        "INSERT INTO ledger.raw_history (source, host, tbl, pk, data, row_hash) VALUES (%s,%s,%s,%s,%s,%s)",
+                        history)
+                pg.execute("UPDATE ledger.raw_rows SET last_seen = now() WHERE host = %s", (h,))
+                sessions = [{**r, "host": h} for src, rows in sources if src == "tokens" for r in flatten_sessions(rows)]
+                with pg.cursor() as cur:
+                    cur.executemany(
+                        """INSERT INTO ledger.session_usage (host, session_key, tool, project, day, model,
+                             input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
+                           VALUES (%(host)s,%(session_key)s,%(tool)s,%(project)s,%(day)s,%(model)s,
+                             %(input_tokens)s,%(output_tokens)s,%(cache_read_tokens)s,%(cache_creation_tokens)s)
+                           ON CONFLICT (host, session_key, day, model) DO UPDATE SET
+                             input_tokens=EXCLUDED.input_tokens, output_tokens=EXCLUDED.output_tokens,
+                             cache_read_tokens=EXCLUDED.cache_read_tokens,
+                             cache_creation_tokens=EXCLUDED.cache_creation_tokens, collected_at=now()""", sessions)
             pg.execute("UPDATE ledger.runs SET finished_at=now(), status='ok', rows_seen=%s, rows_changed=%s WHERE id=%s",
                        (seen, changed, run_id))
         except Exception as exc:

@@ -100,6 +100,8 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 
 **Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
 
+**Keep the history beyond this laptop.** Factory's SQLite file, like the 100xprism token-economics file, lives on one machine. [prism-ledger](prism-ledger/README.md) copies both into an external Postgres database (Supabase or Neon) every hour, with an append-only audit trail and daily local snapshots. `prism-ledger dashboard` shows spend by day, model and task, linked to each issue and PR. Unknown costs stay unknown, never $0.
+
 ## Setup and first run
 
 ### Prerequisites
