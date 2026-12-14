@@ -39,7 +39,8 @@ def main(argv=None) -> int:
     sub.add_parser("collect", help="Copy factory and token-economics data into Postgres")
     s = sub.add_parser("snapshot", help="Write dated read-only copies of both SQLite sources")
     s.add_argument("--dest", default=str(Path.home() / ".local" / "share" / "prism-ledger" / "backups"))
-    s.add_argument("--keep", type=int, default=60, help="Snapshots to keep per source")
+    s.add_argument("--keep", type=int, default=60, help="Daily snapshots to keep per source")
+    s.add_argument("--force", action="store_true", help="Snapshot even if one exists for today (UTC)")
     r = sub.add_parser("report", help="Spend per task from Postgres")
     r.add_argument("--limit", type=int, default=20)
     sub.add_parser("sources", help="Show which source databases were found")
@@ -51,6 +52,11 @@ def main(argv=None) -> int:
                           "host": c.host()}, indent=2))
     elif a.cmd == "snapshot":
         dest = Path(a.dest)
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if not a.force and list(dest.glob(f"factory-{today}T*.sqlite3")):
+            print(f"snapshot for {today} already exists; skipping (use --force)")
+            return 0
         for f in c.snapshot(dest):
             print(f)
         for prefix in ("factory-", "tokens-"):

@@ -45,7 +45,7 @@ Collection is idempotent. Rerunning it only updates `last_seen`. Rows are kept p
 
 ## Local snapshots
 
-`prism-ledger snapshot` writes consistent copies of both SQLite files to `~/.local/share/prism-ledger/backups/` and keeps the latest 60 for each source (`--keep`).
+`prism-ledger snapshot` writes consistent copies of both SQLite files to `~/.local/share/prism-ledger/backups/`, at most once per UTC day (`--force` overrides). It keeps the latest 60 for each source (`--keep`), which is about two months.
 
 ## Tests
 
