@@ -4,6 +4,18 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Added
+
+- Run Factory workers and reviewers with Codex or Claude. Pair-loop mode uses the other provider for an independent review before publishing.
+- Track tokens and cost by model session, pull request, and activity. Codex estimates use the shared 100xprism pricing catalog.
+- Show local test runs and GitHub CI jobs separately from model usage in the Factory dashboard.
+
+### Released separately
+
+- prism-ledger 0.3.0: show model usage by session, pull request, and activity, including separate GitHub CI and local test run lists. Published from `prism-ledger-v0.3.0`.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added
