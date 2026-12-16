@@ -1,3 +1,3 @@
 # Factory review smoke test
 
-Review fx verified.
+Review fix verified.
