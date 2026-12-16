@@ -18,7 +18,7 @@ Each release is published under the same version in three places.
 
 | Channel | Install | What you get |
 |---|---|---|
-| PyPI | `pipx install 100xprism-factory` or `uv tool install 100xprism-factory` | The CLI in its own environment. Add the PostgreSQL driver with `'100xprism-factory[postgres]'`. |
+| PyPI | `pipx install 100xprism-factory` or `uv tool install 100xprism-factory` | The CLI in its own environment. Add the PostgreSQL driver with `'100xprism-factory[postgres]'`. Both put the command in `~/.local/bin`; if that is not on `PATH`, run `uv tool update-shell` or `pipx ensurepath` and open a new terminal. `100xprism-factory install` reports it in `tools` when it is missing. `npx` installs nothing, so the skill cannot find the CLI after `npx 100xprism-factory install`: use `npm install -g` instead. With `pip install --user`, add the folder that `python3 -m site --user-base` prints, plus `/bin`, to `PATH`. `100xprism-factory install` reports the right fix in `tools` when the CLI is not on `PATH`. |
 | npm | `npm install -g 100xprism-factory` | A launcher that runs the matching PyPI version through `uvx`, or `pipx run` when uv is absent. It needs one of them on `PATH`. `npx 100xprism-factory doctor` works for one-off commands, but the `/factory` skill calls `100xprism-factory` by name, so install it globally before `100xprism-factory install`. Set `PRISM_FACTORY_CLI` to an installed executable to bypass the runners. |
 | GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:<version> --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, and a container cannot apply the host's worker sandbox, so run epics from a host install. |
 
