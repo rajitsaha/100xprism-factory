@@ -147,6 +147,28 @@ prism-ledger collect                             # sets up and loads the ledger 
 
 To update everything later, run the same first three commands again. After that, `prism-ledger collect` brings the ledger up to date.
 
+#### Remote data on Supabase (optional)
+
+There are two separate settings, and you can use either one or both:
+
+- **Factory's own database on Supabase**, in place of local SQLite. Install with the PostgreSQL driver, then point `install` at the server:
+  ```bash
+  cd ~
+  uv tool install --upgrade '100xprism-factory[postgres]'   # or: pipx install '100xprism-factory[postgres]'
+  export FACTORY_DATABASE_URL='postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
+  100xprism-factory install --database postgres
+  ```
+  Put the `export FACTORY_DATABASE_URL=…` line in your shell profile so later commands use it too. Without `FACTORY_DATABASE_URL`, `--database postgres` starts a local Postgres in Docker.
+- **Long-term history on Supabase**, through prism-ledger. Factory keeps SQLite, and prism-ledger copies Factory and token usage into Supabase:
+  ```bash
+  mkdir -p ~/.config/prism-ledger
+  echo 'PRISM_LEDGER_DATABASE_URL=postgresql://…' > ~/.config/prism-ledger/.env
+  chmod 600 ~/.config/prism-ledger/.env
+  prism-ledger collect                  # creates schema `ledger` on first run
+  ```
+
+For either one, use Supabase's **Session pooler** URL (Supabase > Connect > Session pooler). The direct `db.<ref>.supabase.co` host only works on IPv6 networks. URL-encode `@`, `:` or `/` in the password; for example, write `@` as `%40`.
+
 ### Install
 
 Each release is published under the same version to three registries. Use one.

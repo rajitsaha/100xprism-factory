@@ -45,6 +45,16 @@ PostgreSQL is optional. Install the extra (see the table above), then run one of
 FACTORY_DATABASE_URL=postgresql://… 100xprism-factory install --database postgres   # a configured server
 ```
 
+**Supabase.** Use the Session pooler URL (Supabase > Connect > Session pooler), with `sslmode=require` and a URL-encoded password. The direct `db.<ref>.supabase.co` host only works on IPv6 networks. Export the variable in your shell profile so later commands reach the same server:
+
+```bash
+uv tool install --upgrade '100xprism-factory[postgres]'
+export FACTORY_DATABASE_URL='postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
+100xprism-factory install --database postgres
+```
+
+To keep Factory on SQLite and send only long-term history to Supabase, configure prism-ledger instead (`PRISM_LEDGER_DATABASE_URL` in `~/.config/prism-ledger/.env`, then `prism-ledger collect`). See the [prism-ledger README](../prism-ledger/README.md).
+
 ## 2 · Intake and the plan
 
 In Claude Code, run `/factory <feature request>`. The skill interviews you and saves a draft. The equivalent CLI commands follow.
