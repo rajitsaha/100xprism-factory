@@ -4,6 +4,16 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-16
+
+### Fixed
+
+- Factory's missing PostgreSQL driver error includes a version-pinned uv repair command. The macOS setup guide covers the PostgreSQL extra, dashboard port conflicts, and Codex sign-in.
+
+### Released separately
+
+- prism-ledger 0.3.1 reopens an existing integrated dashboard on the same port and suggests a different port when another app is listening.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
