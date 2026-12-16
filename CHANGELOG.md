@@ -4,6 +4,8 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
 ### Added
 
 - `100xprism-factory install` installs or updates the companion tools: 100xprism (`npm install -g 100xprism@latest`, then `100xprism install --no-open`) and prism-ledger (`uv tool install --upgrade prism-ledger`, or pipx). Each is reported under `companions` with a fix when it fails; none can fail the install. `--no-companions` skips them.
