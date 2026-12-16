@@ -100,8 +100,12 @@ class ServingTests(IsolatedTestCase):
         code, out, err = self.cli(["dashboard", "--fixture", "--max-seconds", "0.1"], ctx=Context(state_dir=self.tmp))
         self.assertEqual((code, out["code"]), (0, "dashboard_stopped"))
         self.assertIn("#token=", err)
-        code, out, _ = self.cli(["dashboard"], ctx=Context(state_dir=self.tmp))
-        self.assertEqual((code, out["code"]), (2, "invalid_arguments"))
+        os.environ["FACTORY_LEDGER_BIN"] = str(self.tmp / "no-such-ledger")
+        try:  # no epic: the integrated dashboard, which needs prism-ledger
+            code, out, _ = self.cli(["dashboard"], ctx=Context(state_dir=self.tmp))
+        finally:
+            os.environ.pop("FACTORY_LEDGER_BIN", None)
+        self.assertEqual(out["code"], "ledger_missing")
 
 
 if __name__ == "__main__":

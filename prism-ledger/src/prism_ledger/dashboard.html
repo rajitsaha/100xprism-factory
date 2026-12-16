@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Prism Ledger</title>
+<title>100xPrism dashboard</title>
 <style>
   .viz-root {
     color-scheme: light;
@@ -85,6 +85,12 @@
   .status { font-size: 12px; color: var(--text-secondary); }
   .status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
   .empty { color: var(--text-secondary); padding: 32px 0; text-align: center; }
+  .links { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; margin-top: 6px; }
+  .links code { font-size: 11px; }
+  .banner { background: var(--warn-bg); color: var(--warn); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 13px; }
+  .progress { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--grid); min-width: 120px; }
+  .progress span { display: block; height: 100%; }
+  .state { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--grid); }
   details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; margin-top: 8px; }
 </style>
 </head>
@@ -92,9 +98,13 @@
 <main>
   <header>
     <div>
-      <h1>Prism Ledger</h1>
-      <p class="sub">Cost and audit ledger for 100xprism-factory and 100xprism sessions</p>
+      <h1>100xPrism dashboard</h1>
+      <p class="sub">Factory work, spend and Claude session tokens in one place</p>
       <p class="status" id="status">Loading…</p>
+      <nav class="links" aria-label="Other views">
+        <a href="http://127.0.0.1:8787/" target="_blank" rel="noopener">Session token detail (100xprism tokens)</a>
+        <span class="muted">Live epic graph: <code>100xprism-factory dashboard EPIC-&lt;n&gt;</code></span>
+      </nav>
     </div>
     <div class="filters" role="toolbar" aria-label="Filters">
       <div class="seg" id="range" role="group" aria-label="Date range">
@@ -106,7 +116,16 @@
     </div>
   </header>
 
+  <div class="banner" id="fallback" hidden></div>
   <section class="kpis" id="kpis" aria-label="Totals"></section>
+
+  <section class="card" style="margin-bottom:12px">
+    <div class="chart-head">
+      <div><h2>Factory work</h2><p class="sub">Every epic with its tasks by state (not limited by the date range)</p></div>
+      <div class="legend"><span><i style="background:var(--good)"></i>Done</span><span><i style="background:var(--series-1)"></i>Open</span><span><i style="background:var(--text-secondary)"></i>Stopped</span></div>
+    </div>
+    <div class="table-wrap" id="work"></div>
+  </section>
 
   <section class="grid2">
     <div class="card">
@@ -269,9 +288,12 @@ function render() {
          '<div class="row"><span>No sessions</span><span></span></div>');
 
   renderTasks();
+  renderWork();
 
   const run = D.runs[0];
-  $("#status").innerHTML = run ? `<span class="dot" style="background:${run.status === "ok" ? "var(--good)" : "var(--bad)"}"></span>Last collection ${new Date(run.finished_at || run.started_at).toLocaleString()} · ${esc(run.host)} · ${run.status}` : "No collections yet";
+  const src = D.source === "local" ? "Local data on this machine" : "Postgres ledger";
+  $("#status").innerHTML = `${src} · ` + (run ? `<span class="dot" style="background:${run.status === "ok" ? "var(--good)" : "var(--bad)"}"></span>Last collection ${new Date(run.finished_at || run.started_at).toLocaleString()} · ${esc(run.host)} · ${run.status}` : (D.source === "local" ? "live, read-only" : "No collections yet"));
+  $("#fallback").hidden = !D.fallback; $("#fallback").textContent = D.fallback || "";
 }
 
 function renderTasks() {
@@ -292,6 +314,21 @@ function renderTasks() {
   document.querySelectorAll("#tasks th").forEach(th => th.onclick = () => {
     const k = th.dataset.k; state.sort = { key: k, dir: state.sort.key === k ? -state.sort.dir : -1 }; renderTasks();
   });
+}
+
+function renderWork() {
+  const W = state.data.work || [];
+  $("#work").innerHTML = !W.length ? '<p class="empty">No Factory epics yet.</p>' :
+    `<table><thead><tr><th>Epic</th><th>Status</th><th>Progress</th><th class="num">Done</th><th class="num">Open</th><th class="num">Stopped</th><th>Updated</th></tr></thead><tbody>` +
+    W.map(w => { const t = w.tasks || 1, pc = n => (100 * n / t).toFixed(1) + "%";
+      const states = Object.entries(w.states || {}).map(([s, n]) => `${s} ${n}`).join(", ");
+      return `<tr><td><b>${esc(w.epic)}</b> <span class="muted">${esc((w.title || "").slice(0, 90))}${(w.title || "").length > 90 ? "…" : ""}</span>
+        ${state.repo ? "" : `<div class="muted" style="font-size:12px">${esc((w.repo || "").replace("github.com/", ""))}</div>`}</td>
+        <td><span class="state">${esc(w.status || "—")}</span></td>
+        <td title="${esc(states)}"><div class="progress" role="img" aria-label="${w.done} done, ${w.open} open, ${w.stopped} stopped of ${w.tasks}">
+          <span style="width:${pc(w.done)};background:var(--good)"></span><span style="width:${pc(w.open)};background:var(--series-1)"></span><span style="width:${pc(w.stopped)};background:var(--text-secondary)"></span></div></td>
+        <td class="num">${w.done}</td><td class="num">${w.open}</td><td class="num">${w.stopped}</td>
+        <td class="muted">${w.updated_at ? new Date(w.updated_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "—"}</td></tr>`; }).join("") + "</tbody></table>";
 }
 
 async function load() {

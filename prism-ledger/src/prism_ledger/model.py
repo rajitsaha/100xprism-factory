@@ -1,0 +1,169 @@
+"""One data model for the dashboard, fed by Postgres or by the local SQLite files.
+
+Both sources yield the same raw material: factory rows as ``(host, table, data)``
+and token sessions as day x model rows. Everything the dashboard shows is
+computed here in Python, so the two sources can never disagree.
+
+Unknown costs stay ``None`` (never zero), matching ``ledger.factory_usage``.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
+TASK_DONE = {"verified", "merged", "released", "closed"}
+TASK_STOPPED = {"cancelled", "abandoned", "superseded"}
+
+
+def _num(value, cast=float):
+    if value in (None, ""):
+        return None
+    try:
+        return cast(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _at(value) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _index(factory, table):
+    """``{(host, str(id)): data}`` for one factory table."""
+    return {(h, str(d.get("id"))): d for h, t, d in factory if t == table}
+
+
+def usage_rows(factory) -> list[dict]:
+    """Factory invocations joined to repo / epic / task: the ``factory_usage`` view in Python."""
+    fields = defaultdict(dict)
+    for h, t, d in factory:
+        if t == "usage_fields":
+            fields[(h, str(d.get("invocation_id")))][d.get("field")] = d.get("value")
+    invocations, attempts = _index(factory, "invocations"), _index(factory, "attempts")
+    tasks, epics, repos = _index(factory, "tasks"), _index(factory, "epics"), _index(factory, "repos")
+    out = []
+    for h, t, u in factory:
+        if t != "usage":
+            continue
+        inv = str(u.get("invocation_id"))
+        f = fields.get((h, inv), {})
+        i = invocations.get((h, inv), {})
+        a = attempts.get((h, str(i.get("attempt_id"))), {})
+        task = tasks.get((h, str(a.get("task_pk"))), {})
+        epic = epics.get((h, str(task.get("epic_pk"))), {})
+        repo = repos.get((h, str(u.get("repo_id"))), {})
+        row = {
+            "host": h, "invocation_id": inv, "repo": repo.get("canonical"), "epic": epic.get("epic_id"),
+            "task": task.get("task_id"), "issue": _num(task.get("issue_number"), int), "pr": _num(task.get("pr_number"), int),
+            "role": u.get("role"), "model": u.get("model"), "at": _at(u.get("first_at")),
+            "cost_usd": None if u.get("cost_source") == "unknown" else _num(f.get("cost_usd")),
+            "active_seconds": _num(f.get("active_seconds")),
+        }
+        for k in TOKEN_FIELDS:
+            row[k] = _num(f.get(k), int) or 0
+        out.append(row)
+    return out
+
+
+def work_rows(factory) -> list[dict]:
+    """Epics with their tasks counted by state, newest first."""
+    repos = _index(factory, "repos")
+    counts = defaultdict(lambda: defaultdict(int))
+    for h, t, d in factory:
+        if t == "tasks" and not d.get("removed_rev"):
+            counts[(h, str(d.get("epic_pk")))][d.get("state") or "unknown"] += 1
+    out = []
+    for h, t, e in factory:
+        if t != "epics":
+            continue
+        states = dict(counts.get((h, str(e.get("id"))), {}))
+        total = sum(states.values())
+        done = sum(n for s, n in states.items() if s in TASK_DONE)
+        stopped = sum(n for s, n in states.items() if s in TASK_STOPPED)
+        out.append({
+            "host": h, "repo": repos.get((h, str(e.get("repo_id"))), {}).get("canonical"),
+            "epic": e.get("epic_id"), "title": e.get("title"), "status": e.get("status"),
+            "tasks": total, "done": done, "stopped": stopped, "open": total - done - stopped,
+            "states": states, "updated_at": e.get("updated_at"),
+        })
+    return sorted(out, key=lambda r: r["updated_at"] or "", reverse=True)
+
+
+def _sum(values):
+    """SQL ``sum``: ``None`` when every value is unknown."""
+    known = [v for v in values if v is not None]
+    return sum(known) if known else None
+
+
+def _tokens(r) -> int:
+    return sum(r[k] for k in TOKEN_FIELDS)
+
+
+def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, now: datetime | None = None,
+              source: str = "postgres") -> dict:
+    now = now or datetime.now(timezone.utc)
+    since = now - timedelta(days=days) if days else None
+    rows = [r for r in usage if (not since or (r["at"] and r["at"] >= since)) and (not repo or r["repo"] == repo)]
+
+    by_day = defaultdict(list)
+    for r in rows:
+        if r["at"]:
+            by_day[(r["at"].date(), r["role"])].append(r)
+    by_task = defaultdict(list)
+    for r in rows:
+        by_task[(r["repo"], r["epic"], r["task"], r["issue"], r["pr"])].append(r)
+    by_model = defaultdict(list)
+    for r in rows:
+        by_model[r["model"] or "unknown"].append(r)
+
+    day_floor = (now - timedelta(days=days)).date() if days else None
+    sess = defaultdict(lambda: {"tokens": 0, "output_tokens": 0, "keys": set()})
+    for s in sessions:
+        d = s["day"] if isinstance(s["day"], date) else date.fromisoformat(str(s["day"])[:10])
+        if day_floor and d < day_floor:
+            continue
+        g = sess[(d, s["model"])]
+        g["tokens"] += _tokens(s)
+        g["output_tokens"] += s["output_tokens"]
+        g["keys"].add((s.get("host"), s["session_key"]))
+
+    tasks_out = []
+    for (rp, ep, tk, iss, pr), g in by_task.items():
+        ats = [r["at"] for r in g if r["at"]]
+        tasks_out.append({
+            "repo": rp, "epic": ep, "task": tk, "issue": iss, "pr": pr, "invocations": len(g),
+            "cost_usd": _sum(r["cost_usd"] for r in g), "unknown": sum(r["cost_usd"] is None for r in g),
+            "tokens": sum(_tokens(r) for r in g), "active_seconds": _sum(r["active_seconds"] for r in g),
+            "last_at": max(ats) if ats else None,
+        })
+    tasks_out.sort(key=lambda r: (r["cost_usd"] is None, -(r["cost_usd"] or 0)))
+
+    return {
+        "source": source,
+        "repos": sorted({r["repo"] for r in usage if r["repo"]} | {w["repo"] for w in work if w["repo"]}),
+        "kpi": {
+            "known_cost_usd": sum(r["cost_usd"] or 0 for r in rows),
+            "unknown_cost_invocations": sum(r["cost_usd"] is None for r in rows),
+            "invocations": len(rows), "tasks": len({r["task"] for r in rows if r["task"]}),
+            "tokens": sum(_tokens(r) for r in rows), "active_seconds": sum(r["active_seconds"] or 0 for r in rows),
+        },
+        "by_day": [{"day": d, "role": role, "cost_usd": sum(r["cost_usd"] or 0 for r in g), "invocations": len(g),
+                    "unknown": sum(r["cost_usd"] is None for r in g)} for (d, role), g in sorted(by_day.items(), key=lambda kv: (kv[0][0], kv[0][1] or ""))],
+        "by_task": tasks_out,
+        "by_model": sorted(({"model": m, "cost_usd": sum(r["cost_usd"] or 0 for r in g), "invocations": len(g)}
+                            for m, g in by_model.items()), key=lambda r: -r["cost_usd"]),
+        "sessions": [{"day": d, "model": m, "tokens": g["tokens"], "output_tokens": g["output_tokens"],
+                      "sessions": len(g["keys"])} for (d, m), g in sorted(sess.items())],
+        "work": [w for w in work if not repo or w["repo"] == repo],
+        "runs": runs,
+    }

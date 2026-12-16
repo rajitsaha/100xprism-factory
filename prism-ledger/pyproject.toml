@@ -1,9 +1,17 @@
 [project]
 name = "prism-ledger"
-version = "0.1.1"
-description = "Durable cost and audit ledger for 100xprism and 100xprism-factory"
+version = "0.2.0"
+description = "Durable cost and audit ledger, and the integrated dashboard, for 100xprism and 100xprism-factory"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
+keywords = ["100xprism", "claude-code", "token-economics", "dashboard"]
+
 dependencies = ["psycopg[binary]>=3.2"]
+
+[project.urls]
+Homepage = "https://github.com/rajitsaha/100xprism-factory/tree/main/prism-ledger"
+Issues = "https://github.com/rajitsaha/100xprism-factory/issues"
 
 [project.scripts]
 prism-ledger = "prism_ledger.cli:main"

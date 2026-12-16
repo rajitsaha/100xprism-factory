@@ -1,0 +1,101 @@
+name: release prism-ledger
+
+# Pushing a tag prism-ledger-vX.Y.Z publishes prism-ledger X.Y.Z to PyPI and
+# creates its GitHub release. One-time setup on pypi.org: a pending trusted
+# publisher for project prism-ledger, owner rajitsaha, repository
+# 100xprism-factory, workflow release-ledger.yml, environment pypi-ledger.
+
+on:
+  push:
+    tags: ["prism-ledger-v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-ledger-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: prism-ledger
+
+jobs:
+  build:
+    name: verify and build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Tag matches the package version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#prism-ledger-v}"
+          declared="$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
+          if [ "$version" != "$declared" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match prism-ledger/pyproject.toml version $declared"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test
+        run: |
+          python -m pip install --upgrade pip pytest '.'
+          python -m pytest -q tests
+      - name: Build and check
+        run: |
+          python -m pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - name: Install the wheel and run it outside the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/venv/bin/prism-ledger" --version
+          "$RUNNER_TEMP/venv/bin/python" -c "from importlib.resources import files; assert files('prism_ledger').joinpath('dashboard.html').is_file()"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ledger-dist
+          path: prism-ledger/dist/
+          if-no-files-found: error
+
+  pypi:
+    name: publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-ledger
+      url: https://pypi.org/project/prism-ledger/${{ needs.build.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ledger-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+
+  github:
+    name: GitHub release
+    needs: [build, pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ledger-dist
+          path: dist/
+      - name: Create the release
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "prism-ledger v${{ needs.build.outputs.version }}" --generate-notes --latest=false

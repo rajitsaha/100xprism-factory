@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import traceback
 from typing import Callable
@@ -74,8 +75,11 @@ def _install(ctx: Context, args) -> dict:
         raise Conflict("capability_denied", "install is not available in development mode.", mode=ctx.mode)
     from .install import install
 
-    result = install(database=args.database)
+    result = install(database=args.database, companions=not args.no_companions)
     diag(f"Factory skill {result.outcome}: {result.skill_path} (v{result.version})")
+    for row in result.companions or []:
+        state = f"ready (v{row['version']})" if row["ok"] and row["version"] else "ready" if row["ok"] else "not ready"
+        diag(f"{row['name']}: {state}" + (f". {row['hint']}" if row.get("hint") else ""))
     return envelope(ctx, "ok", f"skill_{result.outcome}", **result.as_dict())
 
 
@@ -406,7 +410,7 @@ def _dashboard(ctx: Context, args) -> dict:
         repo_name, epic_id = fixture["repo"], fixture["epic_id"]
     else:
         if not args.epic_id:
-            raise InvalidInput("invalid_arguments", "Pass an EPIC-<n> ID (or --fixture for the demo graph).")
+            return _overview(ctx, args)
         repo_name, epic_id, database = discover_repo(args.repo).canonical, args.epic_id, ctx.database_path
         _open_store(ctx).close()  # readiness check
     if not args.fixture:
@@ -426,6 +430,35 @@ def _dashboard(ctx: Context, args) -> dict:
         except KeyboardInterrupt:
             server.stop()
     return envelope(ctx, "ok", "dashboard_stopped", url=server.url.split("#")[0], port=server.port)
+
+
+def _overview(ctx: Context, args) -> dict:
+    """``dashboard`` with no epic: the integrated prism-ledger dashboard (work, spend, session tokens)."""
+    import shutil
+    import subprocess
+
+    binary = shutil.which(os.environ.get("FACTORY_LEDGER_BIN", "prism-ledger"))
+    if not binary:
+        raise Conflict("ledger_missing", "The integrated dashboard is provided by prism-ledger, which is not "
+                       "installed. Run `100xprism-factory install` (or `uv tool install prism-ledger`), or pass "
+                       "an EPIC-<n> ID for one epic's live graph.")
+    argv = [binary, "dashboard", "--port", str(args.port or 8766)]
+    if args.open:
+        argv.append("--open")
+    env = dict(os.environ)
+    if ctx.database_path and not os.environ.get("FACTORY_DATABASE_URL"):
+        env["FACTORY_SQLITE_PATH"] = str(ctx.database_path)  # show the same Factory database this CLI uses
+    diag(f"Integrated dashboard: http://127.0.0.1:{args.port or 8766}/ (Ctrl-C stops it)")
+    try:
+        proc = subprocess.run(argv, env=env, timeout=args.max_seconds, check=False)
+        status = proc.returncode
+    except subprocess.TimeoutExpired:  # --max-seconds, for tests and scripted runs
+        status = 0
+    except KeyboardInterrupt:  # pragma: no cover - interactive
+        status = 0
+    if status:
+        raise Conflict("dashboard_failed", f"prism-ledger dashboard exited with status {status}.")
+    return envelope(ctx, "ok", "dashboard_stopped", url=f"http://127.0.0.1:{args.port or 8766}/", port=args.port or 8766)
 
 
 @command("cleanup", capability=WORKER_LAUNCH)
@@ -674,6 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("install", help="Install the /factory skill and provision the database")
     p.add_argument("--database", choices=["sqlite", "postgres"], default="sqlite")
+    p.add_argument("--no-companions", action="store_true",
+                   help="Do not install or update 100xprism and prism-ledger")
     p.set_defaults(handler="install")
 
     p = sub.add_parser("doctor", help="Report repo, Docker, database, and skill readiness")
@@ -727,11 +762,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="JSON output (always on)")
     p.set_defaults(handler="status")
 
-    p = sub.add_parser("dashboard", help="Serve the live dashboard on 127.0.0.1")
+    p = sub.add_parser("dashboard", help="Integrated dashboard (no epic), or one epic's live graph on 127.0.0.1")
     p.add_argument("epic_id", type=_epic_arg, nargs="?", default=None)
     p.add_argument("--fixture", action="store_true", help="Serve the built-in demo graph instead of a real epic")
     p.add_argument("--repo", default=".")
     p.add_argument("--port", type=int, default=0)
+    p.add_argument("--open", action="store_true", help="Open the integrated dashboard in the browser (no epic)")
     p.add_argument("--max-seconds", type=float, default=None, help=argparse.SUPPRESS)
     p.set_defaults(handler="dashboard")
 

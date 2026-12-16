@@ -33,6 +33,7 @@ class InstallResult:
     database: dict = field(default_factory=dict)
     docker: dict = field(default_factory=dict)
     tools: list = field(default_factory=list)
+    companions: list | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -42,6 +43,7 @@ class InstallResult:
             "database": self.database,
             "docker": self.docker,
             "tools": self.tools,
+            "companions": self.companions,
         }
 
 
@@ -162,7 +164,7 @@ def install_skill(version: str = __version__) -> tuple[Path, str]:
     return target, outcome
 
 
-def install(*, database: str = "sqlite", version: str = __version__) -> InstallResult:
+def install(*, database: str = "sqlite", version: str = __version__, companions: bool = True) -> InstallResult:
     if database not in ("sqlite", "postgres"):
         raise Conflict("unsupported_database", f"Unsupported database backend: {database}")
     docker = require_docker()  # before any write
@@ -179,4 +181,8 @@ def install(*, database: str = "sqlite", version: str = __version__) -> InstallR
                 raise Conflict("backend_switch", "This Factory uses PostgreSQL; switching backends is an explicit "
                                "migration. Re-run with --database postgres.")
             db_report = store.provision_sqlite(paths.default_database_path())
-    return InstallResult(target, outcome, version, db_report, docker.as_dict(), check_tools())
+    from . import companions as comp
+
+    # Outside the installer lock: npm and uv can take minutes, and never fail install.
+    extra = comp.install_companions() if companions and comp.enabled() else None
+    return InstallResult(target, outcome, version, db_report, docker.as_dict(), check_tools(), extra)

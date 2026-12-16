@@ -155,7 +155,7 @@ cd /path/to/project
 claude
 ```
 
-`100xprism-factory install` checks Docker, installs the `/factory` skill into `~/.claude/skills/factory`, and creates and verifies the local SQLite schema. SQLite is the default database. `doctor` reports whether the repo, Docker, the database, and the skill are ready. Every command prints one JSON object on stdout and diagnostics on stderr.
+`100xprism-factory install` checks Docker, installs the `/factory` skill into `~/.claude/skills/factory`, and creates and verifies the local SQLite schema. SQLite is the default database. It also installs or updates the companion tools: [100xPrism](https://github.com/rajitsaha/100xprism) (`npm install -g 100xprism@latest`, then `100xprism install --no-open`) and [prism-ledger](prism-ledger/README.md) (`uv tool install --upgrade prism-ledger`, or pipx). Each one is reported under `companions` with a fix if it could not be installed, and never fails the install. Pass `--no-companions` to skip them. `doctor` reports whether the repo, Docker, the database, and the skill are ready. Every command prints one JSON object on stdout and diagnostics on stderr.
 
 After you upgrade the package, run `100xprism-factory install` again. It refreshes the skill and applies new migrations.
 
@@ -178,7 +178,8 @@ The skill covers intake and the draft plan. The rest of the lifecycle runs from 
 | Open the plan PR for a human to review and merge | `100xprism-factory plan publish EPIC-1 --repo .` |
 | Verify the merged plan and create one issue per task | `100xprism-factory plan sync EPIC-1 --repo .` |
 | Run workers, reviews, and gates until every task is verified | `100xprism-factory run EPIC-1 --repo .` |
-| Watch progress in the browser, or as JSON | `100xprism-factory dashboard EPIC-1 --repo .` or `100xprism-factory status EPIC-1 --repo .` |
+| See all work, spend and session tokens in one page | `100xprism-factory dashboard --open` (served by prism-ledger, from Supabase when configured, else this machine's data) |
+| Watch one epic live in the browser, or as JSON | `100xprism-factory dashboard EPIC-1 --repo .` or `100xprism-factory status EPIC-1 --repo .` |
 | Deploy the verified epic to staging and check it | `100xprism-factory release stage EPIC-1 --repo . --policy policy.json` |
 | Remove worktrees after a verified release | `100xprism-factory cleanup EPIC-1 --repo .` |
 
