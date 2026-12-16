@@ -1,0 +1,50 @@
+name: pages
+
+# The docs live on the integrated 100xPrism site. This publishes a redirect so
+# https://rajitsaha.github.io/100xprism-factory/ sends visitors there.
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Build redirect pages
+        run: |
+          mkdir -p site
+          page() {
+            cat <<HTML
+          <!DOCTYPE html>
+          <html lang="en"><head><meta charset="utf-8">
+          <title>100xPrism Factory docs have moved</title>
+          <link rel="canonical" href="$1">
+          <meta http-equiv="refresh" content="0; url=$1">
+          <script>location.replace("$1" + location.hash)</script>
+          </head><body><p>The docs moved to <a href="$1">$1</a>.</p></body></html>
+          HTML
+          }
+          page https://rajitsaha.github.io/100xprism/factory/ > site/index.html
+          mkdir -p site/prism-ledger
+          page https://rajitsaha.github.io/100xprism/ledger/ > site/prism-ledger/index.html
+          cp site/index.html site/404.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
