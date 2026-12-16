@@ -56,9 +56,21 @@
 
   function shortSha(sha) { return sha ? String(sha).slice(0, 12) : "—"; }
 
+  function providerName(provider) {
+    if (provider === "codex") return "Codex";
+    if (provider === "claude") return "Claude";
+    return "";
+  }
+
+  function activity(task) {
+    const name = providerName(task.session?.provider);
+    return name ? `${name} · ${task.reason}` : task.reason;
+  }
+
   function usd(value) {
     if (value === null || value === undefined) return "unavailable";
     const n = Number(value);
+    if (n > 0 && n < 0.01) return `$${n.toLocaleString("en-US", { maximumFractionDigits: 12 })}`;
     return Number.isFinite(n) ? `$${n.toFixed(2)}` : "unavailable";
   }
 
@@ -101,7 +113,7 @@
     return rows;
   }
 
-  const api = { layout, changedBlockers, shortSha, usd, seconds, tokens, spendRows, evidenceRows, LABEL_ORDER };
+  const api = { activity, layout, changedBlockers, shortSha, usd, seconds, tokens, spendRows, evidenceRows, LABEL_ORDER };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.FactoryDashboard = api;
 
@@ -183,7 +195,7 @@
       onclick: () => { state.selected = task.task_id; render(); focusTask(task.task_id); },
     }, el("span", { class: "badge" }, task.label), el("strong", {}, `${task.task_id}`),
     el("span", { class: "title" }, task.title),
-    el("span", { class: "reason" }, `${task.attempt ? `attempt ${task.attempt} · ` : ""}${task.reason}`));
+    el("span", { class: "reason" }, `${task.attempt ? `attempt ${task.attempt} · ` : ""}${activity(task)}`));
   }
 
   function graph(snap) {
@@ -230,7 +242,16 @@
             onclick: () => { state.selected = t.task_id; render(); focusTask(t.task_id, true); } }, `${t.task_id} ${t.title}`)),
           el("td", {}, el("span", { class: `pill ${t.color}` }, t.label), ` ${t.state}`),
           el("td", {}, t.depends_on.length ? t.depends_on.join(", ") : "—"),
-          el("td", {}, t.reason))))));
+          el("td", {}, activity(t)))))));
+  }
+
+  function testRuns(title, runs) {
+    return el("section", {}, el("h3", {}, title), runs.length
+      ? el("ul", {}, runs.map((run) => el("li", {},
+        /^https:\/\//i.test(run.url || "") ? el("a", { href: run.url, rel: "noreferrer" }, run.name) : run.name,
+        ` · ${run.conclusion || run.status}${run.pr_number ? ` · PR #${run.pr_number}` : ""} · ${shortSha(run.sha)}`,
+        run.at ? ` · ${new Date(run.at).toLocaleString()}` : "")))
+      : el("p", {}, "No runs recorded."));
   }
 
   function evidencePanel(snap) {
@@ -246,8 +267,8 @@
         el("dt", {}, "Merge candidate"), el("dd", { class: "mono" }, shortSha(t.candidate_sha)),
         el("dt", {}, "Merged commit"), el("dd", { class: "mono" }, shortSha(t.merge_sha)),
         el("dt", {}, "Fix budget"), el("dd", {}, `${t.fix_attempts} of ${t.fix_budget} used${t.fix_budget_exhausted ? " — exhausted" : ""}`),
-        el("dt", {}, "Session"), el("dd", {}, t.session ? `${t.session.role} since ${new Date(t.session.since).toLocaleTimeString()}` : "none running"),
-        el("dt", {}, "Spend"), el("dd", {}, `${usd(t.usage.spend_usd)} · ${tokens(t.usage.tokens)} tokens${t.usage.unknown_cost_invocations ? ` · ${t.usage.unknown_cost_invocations} unknown-cost` : ""}`),
+        el("dt", {}, "Session"), el("dd", {}, t.session ? `${[providerName(t.session.provider), t.session.role, t.session.model].filter(Boolean).join(" · ")} since ${new Date(t.session.since).toLocaleTimeString()}` : "none running"),
+        el("dt", {}, "Spend"), el("dd", {}, `${usd(t.usage.spend_usd)}${Number(t.usage.estimated_usd) > 0 ? ` (${usd(t.usage.estimated_usd)} estimated)` : ""} · ${tokens(t.usage.tokens)} tokens${t.usage.unknown_cost_invocations ? ` · ${t.usage.unknown_cost_invocations} unknown-cost` : ""}`),
         el("dt", {}, "Next action"), el("dd", {}, t.blocked ? `${t.blocked.action} (owner ${t.blocked.owner})` : (t.next_action || "—"))),
       el("h3", {}, "Gates"),
       el("ul", { class: "gates" }, gates.map((g) => {
@@ -256,6 +277,8 @@
           ev ? [`${ev.result} on ${ev.sha_kind || "sha"} `, el("span", { class: "mono" }, shortSha(ev.sha)),
             ev.url ? [" ", el("a", { href: ev.url, rel: "noreferrer" }, "evidence")] : ""] : "no evidence yet");
       })),
+      testRuns("Local test runs", t.test_runs?.local || []),
+      testRuns("GitHub CI runs", t.test_runs?.github || []),
       t.worktrees.length ? el("p", {}, "Worktrees: ", t.worktrees.map((id) =>
         el("button", { class: "link", onclick: () => openWorktree(id) }, `W${id} `))) : "");
   }
@@ -275,9 +298,10 @@
       el("p", {}, `${w.task_id} · branch ${w.branch} · base `, el("span", { class: "mono" }, shortSha(w.base_sha)),
         " · head ", el("span", { class: "mono" }, shortSha(w.head_sha)), w.removed_at ? ` · removed ${new Date(w.removed_at).toLocaleString()}` : ""),
       w.attempts.map((a) => el("div", { class: "attempt" }, el("h3", {}, `Attempt ${a.attempt} · ${a.status}${a.outcome ? ` (${a.outcome})` : ""}`),
-        el("table", {}, el("thead", {}, el("tr", {}, ["Invocation", "Role", "Model", "Input", "Output", "Cache read", "Cache write", "Active", "Waiting", "Cost", "Outcome"].map((h) => el("th", { scope: "col" }, h)))),
+        el("table", {}, el("thead", {}, el("tr", {}, ["Invocation", "Role", "Activity", "Provider", "Model", "Input", "Output", "Cache read", "Cache write", "Active", "Waiting", "Cost", "Outcome"].map((h) => el("th", { scope: "col" }, h)))),
           el("tbody", {}, a.invocations.map((i) => el("tr", {},
-            el("td", { class: "mono" }, i.invocation_id), el("td", {}, i.role), el("td", {}, i.model || "unavailable"),
+            el("td", { class: "mono" }, i.invocation_id), el("td", {}, i.role), el("td", {}, (i.activity || "other").replaceAll("_", " ")),
+            el("td", {}, providerName(i.provider) || "unavailable"), el("td", {}, i.model || "unavailable"),
             el("td", {}, tokens(i.tokens.input_tokens)), el("td", {}, tokens(i.tokens.output_tokens)),
             el("td", {}, tokens(i.tokens.cache_read_tokens)), el("td", {}, tokens(i.tokens.cache_creation_tokens)),
             el("td", {}, seconds(i.active_seconds)), el("td", {}, seconds(i.waiting_seconds)),
@@ -294,6 +318,25 @@
           el("td", {}, r.url ? el("a", { href: r.url, rel: "noreferrer" }, "open") : "—"))))));
   }
 
+  function sessionBreakdown(sessions) {
+    if (!sessions?.length) return sessions?.length ?? 0;
+    return el("details", {}, el("summary", {}, `${sessions.length} sessions`),
+      el("ul", {}, sessions.map((session) => {
+        const label = [session.invocation_id, providerName(session.provider) || session.provider,
+          session.model, session.activity.replaceAll("_", " ")].filter(Boolean).join(" · ");
+        const usage = [`${tokens(session.fields.input_tokens)} input`, `${tokens(session.fields.output_tokens)} output`,
+          `${tokens(session.fields.cache_read_tokens)} cache reads`, `${tokens(session.fields.cache_creation_tokens)} cache writes`,
+          `${usd(session.fields.cost_usd)} (${session.cost_source})`].join(" · ");
+        const breakdown = Object.entries(session.activity_breakdown || {});
+        return el("li", {}, el("strong", {}, label), el("div", {}, usage),
+          breakdown.length ? el("ul", {}, breakdown.map(([activity, fields]) => {
+            const count = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"]
+              .reduce((total, key) => total + Number(fields[key] || 0), 0);
+            return el("li", {}, `${activity.replaceAll("_", " ")} · ${tokens(count)} tokens · ${usd(fields.cost_usd)}`);
+          })) : "");
+      })));
+  }
+
   function spendView(snap) {
     const views = [["pr", "Per PR"], ["feature", "Per feature"], ["product", "Product"]];
     return el("section", { class: "panel" }, el("h2", {}, "Spend"),
@@ -301,10 +344,11 @@
       el("div", { role: "tablist", "aria-label": "Spend view" }, views.map(([k, label]) =>
         el("button", { role: "tab", "aria-selected": state.spendView === k ? "true" : "false",
           onclick: () => { state.spendView = k; render(); } }, label))),
-      el("table", {}, el("thead", {}, el("tr", {}, ["Scope", "Provider", "Estimated", "Total", "Unknown-cost calls", "Invocations"].map((h) => el("th", { scope: "col" }, h)))),
+      el("table", {}, el("thead", {}, el("tr", {}, ["Scope", "Provider-reported", "Estimated", "Known total", "Unknown-cost calls", "Invocations"].map((h) => el("th", { scope: "col" }, h)))),
         el("tbody", {}, spendRows(snap.spend, state.spendView).map((r) => el("tr", {},
           el("td", {}, r.key), el("td", {}, usd(r.provider_usd)), el("td", {}, usd(r.estimated_usd)),
-          el("td", {}, usd(r.total_usd)), el("td", {}, r.unknown_cost_invocations), el("td", {}, r.invocations.length))))),
+          el("td", {}, usd(r.total_usd)), el("td", {}, r.unknown_cost_invocations),
+          el("td", {}, r.sessions ? sessionBreakdown(r.sessions) : r.invocations.length))))),
       snap.spend.infrastructure.length ? el("div", {}, el("h3", {}, "CI and infrastructure (separate)"),
         el("ul", {}, snap.spend.infrastructure.map((c) => el("li", {}, `${c.kind} · ${c.scope} ${c.scope_ref || ""} · ${usd(c.amount_usd)} (${c.source})`)))) : "");
   }

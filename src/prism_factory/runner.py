@@ -1,4 +1,4 @@
-"""Run sandboxed Claude workers and reviewers and accept durable handoffs.
+"""Run sandboxed workers and reviewers and accept durable handoffs.
 
 Lifecycle of one invocation:
 
@@ -33,7 +33,7 @@ from typing import Callable
 import prism_factory
 
 from . import handoff as handoff_mod
-from . import paths, sessions, worktrees
+from . import paths, providers, sessions, worktrees
 from .errors import Conflict, InvalidInput, NotFound
 from .plan import load_revision
 from .redact import redact, redact_text
@@ -45,7 +45,7 @@ REVIEWER_TOOLS = "Read,Glob,Grep,Bash"
 # Session-wide refusals: the operator's Claude login is missing or about to expire. Every
 # launch path checks this first (Runner.preflight), before it changes anything, so a refusal
 # leaves attempts, fix budgets, and notes untouched and the next tick simply tries again.
-ENVIRONMENT_REFUSALS = frozenset({"claude_login_expiring", "claude_login_missing", "claude_login_unreadable"})
+ENVIRONMENT_REFUSALS = frozenset({"codex_login_missing", "claude_login_expiring", "claude_login_missing", "claude_login_unreadable"})
 # A running session whose stream-json log has not grown for this long is stopped. Long tool
 # calls (a full test run) are silent until they finish, so this stays well above them.
 DEFAULT_IDLE_TIMEOUT = 20 * 60
@@ -77,6 +77,18 @@ class LaunchSpec:
     brief_path: Path
     model: str | None = None
     extra: dict = field(default_factory=dict)
+    reasoning_effort: str | None = None
+
+
+def codex_command(spec: LaunchSpec) -> list[str]:
+    # Factory already applies the role-specific OS sandbox to the whole process group.
+    argv = [os.getenv("FACTORY_CODEX_BIN", "codex"), "exec", "--json", "--ephemeral",
+            "--sandbox", "danger-full-access"]
+    if spec.model:
+        argv.extend(["--model", spec.model])
+    if spec.reasoning_effort:
+        argv.extend(["--config", f"model_reasoning_effort={json.dumps(spec.reasoning_effort)}"])
+    return [*argv, f"Read {spec.brief_path} and follow it exactly."]
 
 
 def claude_command(spec: LaunchSpec, *, claude_bin: str | None = None) -> list[str]:
@@ -221,7 +233,8 @@ class Runner:
         if sandbox is not None:
             worktrees.use_sandbox(sandbox)  # Git inside task clones runs confined too
         self.launcher = launcher or sessions.HeadlessLauncher()
-        self.command = command or session_command_override() or claude_command
+        self.providers = providers.Providers()
+        self.command = command or session_command_override() or self._provider_command
         self.lease_seconds = lease_seconds
         self.session_timeout = session_timeout
         self.idle_timeout = idle_timeout  # seconds without new session.log output; 0 disables
@@ -373,12 +386,19 @@ class Runner:
                          (expires, attempt_id, token))
         return expires
 
-    def preflight(self) -> dict | None:
+    def _provider_command(self, spec):
+        if getattr(self.providers, spec.role) == "codex":
+            return codex_command(spec)
+        return claude_command(spec)
+
+    def preflight(self, role="worker") -> dict | None:
         """The login a session would carry, or a Conflict in ENVIRONMENT_REFUSALS. No side effects."""
         if not self.carry_login:
             return None
         from . import credentials
 
+        if getattr(self.providers, role) == "codex":
+            return credentials.codex_login()
         return credentials.session_login(min_valid_seconds=self.session_timeout + 300)
 
     # ----------------------------------------------------------- launch
@@ -432,7 +452,10 @@ class Runner:
                       f"`next_action`. Use the same command:", "", "```bash", handoff_cmd, "```"]
         if notes:
             lines += ["", "## Why this attempt exists", redact_text(notes)]
-        context = {"role": role, "task_id": task["task_id"], "epic_id": task["epic_id"],
+        activity = spec.get("activity", "coding")
+        if role == "reviewer":
+            activity = {"design": "design_review", "docs": "docs_review"}.get(activity, "review")
+        context = {"role": role, "task_id": task["task_id"], "epic_id": task["epic_id"], "activity": activity,
                    "plan_revision": attempt["plan_revision"], "requirements": [r["id"] for r in reqs],
                    "checks": sorted({c for r in reqs for c in r["acceptance_check_ids"]}),
                    "tools": WORKER_TOOLS if role == "worker" else REVIEWER_TOOLS,
@@ -442,7 +465,7 @@ class Runner:
         return "\n".join(lines) + "\n", context
 
     def launch(self, attempt_id: int, role: str = "worker", *, model: str | None = None,
-               review_sha: str | None = None, notes: str | None = None) -> dict:
+               review_sha: str | None = None, notes: str | None = None, activity: str | None = None) -> dict:
         self.lock.require()
         if role not in ("worker", "reviewer"):
             raise InvalidInput("invalid_role", f"Unknown role {role!r}.")
@@ -461,11 +484,17 @@ class Runner:
             "SELECT id FROM invocations WHERE attempt_id = ? AND status IN ('starting', 'running')", (attempt_id,)).fetchone()
         if running:
             raise Conflict("session_running", f"Invocation {running['id']} is still running for this attempt.")
-        login = self.preflight()  # a refused login changes nothing; the caller retries on a later tick
+        login = self.preflight(role)  # a refused login changes nothing; the caller retries on a later tick
         inv_id = f"INV-{secrets.token_hex(6)}"
         inbox = worktrees.inboxes_root(self.repo) / task["task_id"] / f"attempt-{attempt['number']}" / role / inv_id
         inbox.mkdir(parents=True, mode=0o700)
         brief, context = self._brief(role, task, attempt, wt, inv_id, inbox, review_sha, notes)
+        if activity:
+            context["activity"] = activity
+        context["provider"] = getattr(self.providers, role)
+        if context["provider"] == "codex":
+            context["reasoning_effort"] = getattr(self.providers, role + "_reasoning_effort")
+        model = model or getattr(self.providers, role + "_model")
         context["notes"] = bool(notes)
         brief_path = inbox / "brief.md"
         brief_path.write_text(brief, encoding="utf-8")
@@ -562,7 +591,10 @@ class Runner:
         if login is not None:
             from . import credentials
 
-            credentials.install(claude_home, login)
+            if context["provider"] == "codex":
+                credentials.install(claude_home, login, codex=True)
+            else:
+                credentials.install(claude_home, login)
         workdir = Path(wt["path"])
         if role == "reviewer":
             # Never the worker's clone: a fresh checkout of exactly the pinned head.
@@ -578,7 +610,8 @@ class Runner:
         setup["tmpdir"] = session_tmp
         context["tmpdir"] = str(session_tmp)
         spec = LaunchSpec(role, task["task_id"], attempt_id, inv_id, int(attempt["plan_revision"]), attempt["base_sha"],
-                          workdir, wt["name"], inbox, brief_path, model)
+                          workdir, wt["name"], inbox, brief_path, model,
+                          reasoning_effort=context.get("reasoning_effort"))
         argv = sandbox.wrap(self.command(spec), policy)
         env = session_env({
             "FACTORY_INBOX": str(inbox), "FACTORY_INVOCATION_ID": inv_id, "FACTORY_ATTEMPT_ID": str(attempt_id),
@@ -587,6 +620,12 @@ class Runner:
             "PYTHONPATH": str(Path(prism_factory.__file__).resolve().parent.parent),
             **session_cache_env(session_cache_root(role, workdir, session_tmp)),
         })
+        if context["provider"] == "codex":
+            env = {k: v for k, v in env.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_"))}
+            env["CODEX_HOME"] = str(claude_home)
+            key = os.getenv("CODEX_API_KEY") or os.getenv("OPENAI_API_KEY")
+            if key and self.carry_login:
+                env["CODEX_API_KEY"] = key
         context["sandbox"] = sandbox.name
         context["login"] = ("operator_subscription" if login is not None else
                             ("environment" if self.carry_login else "none"))
@@ -761,13 +800,26 @@ class Runner:
                 self._event(conn, "usage.rejected", "invocation", invocation_id, {"kind": kind})
 
     def _meter_exit(self, invocation_id: str) -> None:
-        """Read Claude's final result (usage and cost) from the session log, if present."""
+        """Read the provider's final result (usage and cost) from the session log, if present."""
         from . import usage
 
         inv = self._invocation(invocation_id)
         log_path = Path(inv["inbox"]) / "session.log"
         text = _log_tail(log_path, 200_000)
         try:
+            if json.loads(inv["context"]).get("provider") == "codex":
+                result = usage.parse_codex_result(text, inv["model"])
+                if result:
+                    fields = result["fields"]
+                    cost = result["estimated_usd"]
+                    reported = self.store.conn.execute(
+                        "SELECT 1 FROM usage WHERE invocation_id = ? AND cost_source = 'provider'",
+                        (invocation_id,)).fetchone()
+                    if cost is not None and not reported:
+                        fields["cost_usd"] = cost
+                    usage.report(self.store, invocation_id, kind="exit", fields=fields, model=inv["model"],
+                                 cost_source="estimated" if "cost_usd" in fields else None)
+                return
             result = usage.parse_claude_result(text)
             if result is None:
                 # Stopped before its final line: keep the exact input and cache tokens the log

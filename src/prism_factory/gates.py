@@ -148,6 +148,32 @@ class Gates:
             (task["id"], attempt["id"] if attempt else None, kind, check_id, result, sha, sha_kind, url, source,
              task["approved_revision"], json.dumps(detail or {}, sort_keys=True), self.clock()))
 
+    def _observe_github_checks(self, task, pr_number: int, runs) -> None:
+        """Store GitHub's job status independently of gate decisions and model usage."""
+        if not runs:
+            return
+        observed = self.clock()
+        with self.store.transaction() as conn:
+            changed = 0
+            for run in runs:
+                if not run.run_id:
+                    continue
+                changed += conn.execute(
+                    "INSERT INTO github_check_runs (task_pk, run_id, pr_number, name, sha, status,"
+                    " conclusion, url, started_at, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT (task_pk, run_id) DO UPDATE SET status = excluded.status,"
+                    " conclusion = excluded.conclusion, started_at = excluded.started_at,"
+                    " observed_at = excluded.observed_at"
+                    " WHERE github_check_runs.status <> excluded.status"
+                    " OR COALESCE(github_check_runs.conclusion, '') <> COALESCE(excluded.conclusion, '')"
+                    " OR COALESCE(github_check_runs.started_at, '') <> COALESCE(excluded.started_at, '')",
+                    (task["id"], run.run_id, pr_number, run.name, run.head_sha, run.status,
+                     run.conclusion, run.url, run.started_at, observed)).rowcount
+            if changed:
+                Store.append_event(conn, "task.github_checks_updated", repo_id=self.repo_id,
+                                   entity_type="task", entity_id=task["task_id"],
+                                   payload={"pr": pr_number, "changed": changed})
+
     def _has_evidence(self, task, *, kind: str, sha: str, result: str = "pass") -> bool:
         return self.store.conn.execute(
             "SELECT 1 FROM evidence WHERE task_pk = ? AND kind = ? AND sha = ? AND result = ?",
@@ -264,6 +290,8 @@ class Gates:
             raise Conflict("head_not_locally_checked", f"{head[:12]} has no passing local checks from a successful "
                            "worker handoff; Factory publishes only locally checked heads.")
         doc = self.doc(task)
+        if self.runner.providers.max_rounds and self._review_result(task, head) != "pass":
+            raise Conflict("pair_review_required", "Pair-loop requires approval of this head before publication.")
         branch = self.store.conn.execute("SELECT branch FROM worktrees WHERE id = ?",
                                          (attempt["worktree_id"],)).fetchone()["branch"]
         self.gh.push_branch(root=self.root, sha=head, branch=branch)
@@ -306,7 +334,8 @@ class Gates:
 
     # ------------------------------------------------------------ fixes
 
-    def schedule_fix(self, task, *, reason: str, notes: str, authorized_by: str | None = None) -> dict:
+    def schedule_fix(self, task, *, reason: str, notes: str, authorized_by: str | None = None,
+                     local_head: str | None = None, activity: str | None = None) -> dict:
         """End the current attempt and launch a fix attempt on the same worktree.
 
         A merge conflict comes from other merges into the target, not from the task's own work, so it
@@ -330,7 +359,7 @@ class Gates:
         attempt = self.current_attempt(task)
         if attempt is not None and attempt["status"] == "active":
             self.runner.end_attempt(attempt["id"], status="superseded", outcome=reason)
-        if task["pr_head_sha"]:
+        if task["pr_head_sha"] and not local_head:
             self._sync_worktree(task, task["pr_head_sha"])
         with self.store.transaction() as conn:
             conn.execute("UPDATE tasks SET fix_attempts = fix_attempts + ? WHERE id = ?",
@@ -339,8 +368,10 @@ class Gates:
                                entity_id=task["task_id"], payload={"reason": reason, "authorized_by": authorized_by})
         task = self.task(task["task_id"])
         new = self.runner.start_attempt(task["task_id"], reuse_worktree=True, allow_states=(task["state"],),
-                                        base_sha=task["pr_head_sha"])
-        self.runner.launch(new["id"], "worker", notes=notes)
+                                        base_sha=local_head or task["pr_head_sha"])
+        activity = activity or {"review_changes_requested": "review_fix", "ci_failed": "test_fix",
+                                "local_checks_failed": "test_fix"}.get(reason)
+        self.runner.launch(new["id"], "worker", notes=notes, activity=activity)
         return {"task_id": task["task_id"], "state": "running", "attempt": new["number"], "reason": reason}
 
     def _sync_worktree(self, task, sha: str) -> None:
@@ -398,6 +429,7 @@ class Gates:
             return self._conflict(task, pr, doc)
         # Only a candidate built from the head observed above is evidence for it.
         candidate, runs = self.gh.candidate_checks(pr.number, head_sha=pr.head_sha)
+        self._observe_github_checks(task, pr.number, runs)
         if candidate != task["candidate_sha"]:
             with self.store.transaction() as conn:
                 self._stale(conn, task, kind="ci", sha=task["candidate_sha"])
@@ -781,7 +813,10 @@ class Gates:
         required = policy["regression_checks"]
         app = policy.get("check_app")
         groups: dict[str, list] = {}
-        for r in self.gh.check_runs(merge_sha):
+        runs = self.gh.check_runs(merge_sha)
+        if task["pr_number"]:
+            self._observe_github_checks(task, task["pr_number"], runs)
+        for r in runs:
             if not app or r.app == app:
                 groups.setdefault(r.name, []).append(r)
         names = required or sorted(groups)
@@ -859,25 +894,45 @@ class Gates:
                 return self.block(task, "worker_made_no_change", decision="The worker reported success without "
                                   "changing the task's base; retry with notes or cancel the task.",
                                   action="retry_or_cancel")
+            if self.runner.providers.max_rounds and head == attempt["base_sha"] and head != task["pr_head_sha"]:
+                return self.block(task, "worker_made_no_change", decision=self._review_notes(task, head),
+                                  action="retry_or_cancel")
             if head and head != attempt["base_sha"] and head != task["pr_head_sha"]:
                 try:
                     self.publish(task_id)
                 except Conflict as exc:
+                    if exc.code == "pair_review_required":
+                        return self._pair_review(task, attempt, head)
                     if exc.code != "head_not_locally_checked":
                         raise
                     return self._local_checks_failed(task, attempt)
                 task = self.task(task_id)
             if task["pr_head_sha"] == head and self._review_result(task, head) is None:
-                reviewing = self.store.conn.execute(
-                    "SELECT 1 FROM invocations WHERE attempt_id = ? AND role = 'reviewer' AND status = 'running'",
-                    (attempt["id"],)).fetchone()
-                if not reviewing:
-                    inv = self.runner.launch(attempt["id"], "reviewer", review_sha=head)
-                    return {"task_id": task_id, "state": "reviewing", "reviewer": inv["id"]}
-                return {"task_id": task_id, "state": "reviewing", "next_action": "await_review"}
+                return self._launch_review(task_id, attempt, head)
         if task["state"] in ACTIVE_GATES:
             return self.evaluate(task_id)
         return {"task_id": task_id, "state": task["state"]}
+
+    def _pair_review(self, task, attempt, head):
+        if self._review_result(task, head) != "fail":
+            return self._launch_review(task["task_id"], attempt, head)
+        notes = self._review_notes(task, head)
+        rounds = self.store.conn.execute(
+            "SELECT COUNT(*) FROM evidence WHERE task_pk = ? AND kind = 'review'"
+            " AND result = 'fail' AND revision = ?",
+            (task["id"], task["approved_revision"])).fetchone()[0]
+        if rounds >= self.runner.providers.max_rounds:
+            return self.block(task, "pair_round_limit", decision=notes, action="retry_or_cancel")
+        return self.schedule_fix(task, reason="review_changes_requested", local_head=head, notes=notes)
+
+    def _launch_review(self, task_id, attempt, head):
+        reviewing = self.store.conn.execute(
+            "SELECT 1 FROM invocations WHERE attempt_id = ? AND role = 'reviewer' AND status = 'running'",
+            (attempt["id"],)).fetchone()
+        if not reviewing:
+            inv = self.runner.launch(attempt["id"], "reviewer", review_sha=head)
+            return {"task_id": task_id, "state": "reviewing", "reviewer": inv["id"]}
+        return {"task_id": task_id, "state": "reviewing", "next_action": "await_review"}
 
     def review_current_head(self, task_id: str) -> dict:
         """Start a new owned attempt that reviews the PR's current head.
@@ -1052,12 +1107,18 @@ class Gates:
             # A task blocked on a conflict needs the resolution brief, not only the block reason.
             target = self.doc(task)["target_branch"]
             notes += "\n\n" + self._conflict_notes(target, self._target_tip(target))
+        activity = None
+        if task["blocked_reason"] in ("human_changes_requested", "pair_round_limit"):
+            activity = "review_fix"
+        elif task["blocked_decision"] in ("ci_failed", "local_checks_failed"):
+            activity = "test_fix"
         if pr is not None:
             if self._review_result(task, pr.head_sha) == "fail":
                 # Blocked on a review (for example, out of fix budget): the retry needs the findings.
                 notes += "\n\n" + self._review_notes(task, pr.head_sha)
+                activity = "review_fix"
             notes += self._retry_ci_notes(task, pr)
-        result = self.schedule_fix(task, reason="owner_retry", notes=notes, authorized_by=owner)
+        result = self.schedule_fix(task, reason="owner_retry", notes=notes, authorized_by=owner, activity=activity)
         self._clear_block(task)
         return result
 

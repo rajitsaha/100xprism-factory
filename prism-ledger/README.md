@@ -62,14 +62,15 @@ commit. Failed runs are recorded in `ledger.runs` with `status = 'failed'`, and 
 
 ## Dashboard
 
-`prism-ledger dashboard [--port 8766] [--open] [--source auto|postgres|local]` serves one read-only page on `127.0.0.1` for Factory work, spend and Claude session tokens. `100xprism-factory dashboard` with no epic opens the same page. It refreshes every minute.
+`prism-ledger dashboard [--port 8766] [--open] [--source auto|postgres|local]` serves one read-only page on `127.0.0.1` for Factory work, spend and session tokens. `100xprism-factory dashboard` with no epic opens the same page. It refreshes every minute.
 
 - **Where the data comes from:** with `auto` (the default) it reads the Postgres ledger when `PRISM_LEDGER_DATABASE_URL` is set, and this machine's SQLite files otherwise. If Postgres cannot be reached it falls back to the local files and says so on the page. Both sources go through the same code, so they show the same numbers.
 - **Factory work:** every epic with its tasks by state (done, open, stopped) and a progress bar.
 
 - **Totals:** known spend, sessions with unknown cost, sessions and tasks, tokens, agent time, and cost per task.
 - **Factory spend per day:** stacked by worker and reviewer, with a hover breakdown and a table view.
-- **Spend by model**, and **Claude session tokens per day** from token economics.
+- **Session usage** by invocation, PR, activity, and 100xprism session. The table shows input, output, cache reads, cache writes, and reported or estimated cost.
+- **Spend by model**, and **Session tokens per day**. Switch between Factory sessions (including Claude and Codex workers and reviewers) and 100xprism token economics. The chart keeps these sources separate to avoid counting the same session twice.
 - **Spend by task:** sortable and searchable, with links to each GitHub issue and PR.
 - Filters for 7, 30 or 90 days or all time, and by repository. Light and dark themes.
 
@@ -87,7 +88,7 @@ commit. Failed runs are recorded in `ledger.runs` with `status = 'failed'`, and 
 
 - `raw_rows`: the latest copy of every source row as JSONB, keyed by `(source, host, tbl, pk)`. Changes to the source tools' schemas never break collection.
 - `raw_history`: an append-only audit trail. It gets a row whenever a source row first appears or changes.
-- `session_usage`: Claude session tokens by day and model, taken from the token-economics summaries.
+- `session_usage`: Session tokens by day and model, taken from the token-economics summaries.
 - `runs`: one row per collection, with its status and row counts.
 - Views:
   - `factory_usage`: each invocation with repo, epic, task, issue, tokens and cost.

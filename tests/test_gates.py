@@ -824,6 +824,45 @@ class EdgePathTests(GatesTestCase):
             self.gates.task("TASK-404")
         self.assertEqual(self.gates.evaluate(self.T1)["state"], "queued")
 
+    def test_pair_loop_stops_at_configured_limit_without_publishing(self):
+        from prism_factory.providers import resolve
+
+        config = self.tmp / "home" / ".100xprism" / "config.json"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(json.dumps({"pair_loop": {
+            "coder": "codex", "reviewer": "claude", "max_rounds": 1,
+            "coder_model": "gpt-6.2-sol", "coder_reasoning_effort": "high", "reviewer_model": "sonnet",
+        }}))
+        swapped = resolve(provider="claude", pair_loop=True)
+        self.assertEqual((swapped.worker_model, swapped.reviewer_model, swapped.reviewer_reasoning_effort),
+                         ("sonnet", "gpt-6.2-sol", "high"))
+        self.runner.providers = resolve(pair_loop=True)
+        self.runner.carry_login = False
+        self.review_mode = "review-reject"
+        attempt = self.runner.start_attempt(self.T1)
+        worker = self.runner.launch(attempt["id"], "worker")
+        self.assertEqual(json.loads(worker["context"])["provider"], "codex")
+        self.assertIn("reviewer", self.step())
+        self.assertEqual(self.step()["reason"], "pair_round_limit")
+        self.assertFalse(self.gh.prs)
+
+    def test_pair_loop_fixes_locally_before_publishing(self):
+        from prism_factory.providers import Providers
+
+        self.runner.providers = Providers("claude", "codex", max_rounds=3)
+        self.runner.carry_login = False
+        self.review_mode = "review-reject"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        self.assertIn("reviewer", self.step())
+        self.assertFalse(self.gh.prs)
+        self.assertEqual(self.step()["reason"], "review_changes_requested")
+        self.review_mode = "review-approve"
+        self.assertIn("reviewer", self.step())
+        self.assertFalse(self.gh.prs)
+        self.assertEqual(self.step()["state"], "waiting_ci")
+        self.assertEqual(len(self.gh.prs), 1)
+
     def test_reviewer_requested_changes_schedules_fix_with_findings(self):
         self.review_mode = "review-reject"
         attempt = self.runner.start_attempt(self.T1)

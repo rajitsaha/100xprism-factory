@@ -154,12 +154,26 @@ def test_local_and_postgres_summaries_agree(tmp_path, monkeypatch, pg_url):
     from prism_ledger.dashboard import summary
     import psycopg
     _local_env(tmp_path, monkeypatch, "parity")
+    with sqlite3.connect(c.factory_db()) as db:
+        db.executescript("""
+        CREATE TABLE evidence (id INTEGER PRIMARY KEY, task_pk INT, kind TEXT, check_id TEXT,
+                               result TEXT, sha TEXT, created_at TEXT);
+        INSERT INTO evidence VALUES (1,1,'local_check','unit','pass','head','2026-12-13T21:00:00Z'),
+                                    (2,1,'review','review','pass','head','2026-12-13T21:00:00Z');
+        CREATE TABLE github_check_runs (task_pk INT, run_id TEXT, pr_number INT, name TEXT, sha TEXT,
+            status TEXT, conclusion TEXT, url TEXT, started_at TEXT, observed_at TEXT,
+            PRIMARY KEY (task_pk, run_id));
+        INSERT INTO github_check_runs VALUES (1,'job-1',107,'ci unit','head','queued',NULL,
+            'https://github.com/o/r/actions/runs/1',NULL,'2026-12-13T22:00:00Z');
+        """)
     c.collect(pg_url)  # creates the schema
     with psycopg.connect(pg_url) as pg:  # the dashboard sums every host; keep only this one
         pg.execute("DELETE FROM ledger.raw_rows WHERE host <> 'parity'")
         pg.execute("DELETE FROM ledger.session_usage WHERE host <> 'parity'")
     local, pg = summary(None, None, "github.com/o/r"), summary(pg_url, None, "github.com/o/r")
-    for key in ("kpi", "by_day", "by_task", "by_model", "work"):
+    assert [r["name"] for r in local["test_runs"]["local"]] == ["unit"]
+    assert [(r["pr"], r["status"]) for r in local["test_runs"]["github"]] == [(107, "queued")]
+    for key in ("kpi", "by_day", "by_task", "by_model", "work", "test_runs"):
         assert local[key] == pg[key], key
 
 
@@ -204,3 +218,42 @@ def test_auto_mode_falls_back_to_local_when_postgres_is_down(tmp_path, monkeypat
     assert s["source"] == "local" and "Postgres unavailable" in s["fallback"]
     with pytest.raises(OSError):
         dashboard.summary_or_local("postgresql://x", None, None, fallback_local=False)
+
+
+def test_factory_codex_tokens_are_separate_from_external_sessions():
+    from prism_ledger import model
+    factory = [
+        ("h", "invocations", {"id": "i", "context": '{"provider":"codex"}'}),
+        ("h", "usage", {"invocation_id": "i", "first_at": "2026-12-15T00:00:00Z",
+                        "role": "reviewer", "cost_source": "unknown"}),
+        ("h", "usage_fields", {"invocation_id": "i", "field": "input_tokens", "value": "12"}),
+        ("h", "usage_fields", {"invocation_id": "i", "field": "cache_read_tokens", "value": "8"}),
+    ]
+    data = model.summarize(model.usage_rows(factory), [], [], [], None, None)
+    assert data["sessions"] == []
+    assert data["factory_sessions"][0]["model"] == "Codex · reviewer"
+    assert data["factory_sessions"][0]["tokens"] == 20
+    assert data["kpi"]["unknown_cost_invocations"] == 1
+    assert data["by_model"][0]["cost_usd"] is None
+    assert data["by_model"][0]["unknown"] == 1
+
+
+def test_activity_and_pr_rollups_do_not_add_usage_to_session_total():
+    from prism_ledger import model
+    factory = [
+        ("h", "usage", {"invocation_id": "external", "pr_number": 12, "provider": "codex",
+                        "activity": "design", "first_at": "2026-12-15T00:00:00Z", "cost_source": "estimated",
+                        "activity_breakdown": '{"document_reading":{"input_tokens":"80"},'
+                                              '"unallocated":{"input_tokens":"20","cost_usd":"0.02"}}'}),
+        ("h", "usage_fields", {"invocation_id": "external", "field": "input_tokens", "value": "100"}),
+        ("h", "usage_fields", {"invocation_id": "external", "field": "cost_usd", "value": "0.02"}),
+    ]
+    external = [{"session_key": "independent", "tool": "codex", "day": "2026-12-15", "model": "gpt-6.2-sol",
+                 "input_tokens": 15, "output_tokens": 10, "cache_read_tokens": 0, "cache_creation_tokens": 0,
+                 "estimated_usd": 0.00013}]
+    data = model.summarize(model.usage_rows(factory), external, [], [], None, None)
+    assert data["by_pr"][0]["input_tokens"] == data["token_totals"]["input_tokens"] == 100
+    assert sum(row["input_tokens"] for row in data["by_activity"]) == 100
+    assert data["by_pr"][0]["estimated_usd"] == data["kpi"]["estimated_cost_usd"] == 0.02
+    assert data["external_token_totals"]["estimated_usd"] == 0.00013
+    assert data["external_sessions"][0]["output_tokens"] == 10

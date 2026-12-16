@@ -109,10 +109,48 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 - macOS or Linux
 - Python 3.11 or later
 - Git and the GitHub CLI, signed in with `gh auth login`
-- Claude Code
+- Claude Code or Codex CLI for sessions. Pair-loop uses both.
 - Node.js 18 or later. `100xprism-factory install` installs the latest [100xPrism](https://github.com/rajitsaha/100xprism), which provides `100xprism init`.
 - A running Docker Engine, which `100xprism-factory install` checks
 - Linux only: bubblewrap (`apt install bubblewrap`). Workers run inside an OS sandbox, which is Seatbelt on macOS and bubblewrap on Linux.
+
+### Session providers and pair-loop
+
+For an approved epic, choose one of these runs. Claude is the default.
+
+```bash
+100xprism-factory run EPIC-1 --provider codex
+100xprism-factory run EPIC-1 --pair-loop
+100xprism-factory run EPIC-1 --pair-loop --provider codex
+```
+
+Install Codex with `npm install -g @openai/codex`. Use a file-based `codex login` or set `CODEX_API_KEY` or `OPENAI_API_KEY`. Factory gives each Codex session a private home and applies its OS sandbox to the process and its children. Factory estimates Codex cost at standard short-context API rates for recognized models and labels it as estimated in both dashboards. The estimate uses the 30-minute rate for cache writes. Codex turns can span several requests, so the estimate uses one rate tier across the turn. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+
+Factory uses the installed 100xprism companion to normalize Codex tokens and price them with the same catalog as its token dashboard. Standalone Factory and older companions use a snapshot of the same module. Refresh it from the sibling checkout with `python3 scripts/sync_prism_pricing.py`.
+
+Pair-loop defaults to Claude coding and Codex reviewing. A Codex reviewer uses `gpt-6.2-sol` with `medium` reasoning by default. Factory reads `coder`, `reviewer`, `coder_model`, `reviewer_model`, `coder_reasoning_effort`, `reviewer_reasoning_effort` and `max_rounds` from the `pair_loop` object in `~/.100xprism/config.json`. An explicit provider selects the coder and assigns the other CLI to review. After local checks, the reviewer gets a read-only checkout of the exact commit. Findings go back to the worker before publication. The default limit is three rounds, subject to the plan's fix budget. Factory records handoffs and review evidence in its controller database and runs its usual PR and CI gates after approval.
+
+Repeat the flags when resuming or stepping through `task start` and `task advance`, or export `FACTORY_PAIR_LOOP=1` and optionally `FACTORY_PROVIDER=codex` for the shell.
+
+### Session and PR usage
+
+Prism Ledger shows each Factory session, PR totals, activity totals, and sessions collected by 100xprism. Each view shows input, output, cache reads and cache writes. The Factory and 100xprism source totals are shown independently.
+
+Both dashboards list local checks reported in Factory handoffs and GitHub CI jobs observed by the controller in separate run lists. These runs carry check status and commit information. Model sessions, including sessions tagged `testing` or `test_fix`, keep their own token and cost totals.
+
+Factory tags worker sessions with the approved task's `activity` and tags reviewer, review-fix and test-fix sessions from the workflow. Use `activity` values such as `coding`, `testing`, `design`, `docs`, `document_reading`, and `image_generation` in the plan's task objects.
+
+Import a measured session run outside Factory with a stable provider session ID. Omit `--pr` for work that belongs to the project or epic.
+
+```bash
+100xprism-factory usage record --session-id design-001 --provider codex \
+  --activity design --model gpt-6.2-sol --pr 42 --stdin <<'JSON'
+{"usage":{"input_tokens":1200,"output_tokens":300,"cache_read_tokens":500},
+ "activities":{"document_reading":{"input_tokens":250}}}
+JSON
+```
+
+Supply `usage.cost_usd` for provider-reported cost or use `--cost-source estimated` for a supplied estimate. An image or tool run with a measured dollar amount can be recorded with a cost-only receipt. For an existing completed Factory invocation, `100xprism-factory usage breakdown INV-ID --stdin` accepts a JSON map of measured activities to token or cost fields. Measured portions and the unallocated remainder add up to the session total.
 
 #### Fresh macOS laptop
 

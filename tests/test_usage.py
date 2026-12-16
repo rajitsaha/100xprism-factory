@@ -18,7 +18,7 @@ from prism_factory.store import Store, provision_sqlite
 class UsageTestCase(IsolatedTestCase):
     def setUp(self):
         super().setUp()
-        self.db = self.tmp / "f.sqlite3"
+        self.db = self.tmp / "factory.sqlite3"
         provision_sqlite(self.db)
         self.store = Store(self.db)
         save_draft(self.store, repo=REPO, origin_url=ORIGIN, document=sample(), confirm_repo=REPO)
@@ -48,6 +48,41 @@ class UsageTestCase(IsolatedTestCase):
 
     def totals(self, inv):
         return usage.record(self.store, inv)["fields"]
+
+
+class ExternalReceiptTests(UsageTestCase):
+    def test_receipt_replay_breakdown_and_pr_totals(self):
+        from prism_factory.context import Context
+        from support import make_repo
+
+        repo = make_repo(self.tmp / "checkout", ORIGIN)
+        ctx = Context(state_dir=self.tmp)
+        arguments = ["usage", "record", "--repo", str(repo), "--stdin", "--session-id", "design-001",
+                     "--provider", "codex", "--model", "gpt-6.2-sol", "--activity", "design",
+                     "--pr", "42", "--epic", "EPIC-1"]
+        receipt = {"usage": {"input_tokens": 400, "output_tokens": 100, "cache_read_tokens": 1200},
+                   "activities": {"document_reading": {"input_tokens": 100}}}
+        code, result, _ = self.cli(arguments, stdin=json.dumps(receipt), ctx=ctx)
+        self.assertEqual(code, 0, result)
+        session = result["usage"]
+        self.assertEqual(session["cost_source"], "estimated")
+        self.assertEqual(Decimal(session["fields"]["cost_usd"]), Decimal("0.00192"))
+        self.assertEqual(session["activity_breakdown"]["unallocated"]["input_tokens"], "300")
+        self.assertEqual(Decimal(session["activity_breakdown"]["document_reading"]["cost_usd"]), Decimal("0.0002"))
+        code, replay, _ = self.cli(arguments, stdin=json.dumps(receipt), ctx=ctx)
+        self.assertEqual(code, 0, replay)
+        self.assertEqual(session, replay["usage"])
+        breakdown_args = ["usage", "breakdown", session["invocation_id"], "--repo", str(repo), "--stdin"]
+        code, update, _ = self.cli(breakdown_args, stdin='{"testing":{"output_tokens":20}}', ctx=ctx)
+        self.assertEqual(code, 0, update)
+        self.assertEqual(update["usage"]["activity_breakdown"]["unallocated"]["output_tokens"], "80")
+        self.assertEqual(Decimal(update["usage"]["activity_breakdown"]["testing"]["cost_usd"]), Decimal("0.0002"))
+        self.assertEqual(update["usage"]["fields"], session["fields"])
+        code, invalid, _ = self.cli(breakdown_args, stdin='{"testing":{"output_tokens":120}}', ctx=ctx)
+        self.assertNotEqual(code, 0, invalid)
+        rollup = usage.rollup(self.store, repo_id=self.repo_id)
+        self.assertEqual(rollup["pr"]["42"]["invocations"], [session["invocation_id"]])
+        self.assertEqual(Decimal(rollup["pr"]["42"]["estimated_usd"]), Decimal("0.00192"))
 
 
 class MeteringTests(UsageTestCase):

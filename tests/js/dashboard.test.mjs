@@ -79,3 +79,10 @@ test("spend views for PR, feature, and product", () => {
   assert.deepEqual(ui.spendRows(spend, "product").map((r) => r.key),
     ["Product (all features)", "Product-wide work", "Unattributed"]);
 });
+
+test("activity names the provider and preserves older session labels", () => {
+  const task = { reason: "reviewer session active", session: { provider: "codex" } };
+  assert.equal(ui.activity(task), "Codex · reviewer session active");
+  assert.equal(ui.activity({ ...task, session: {} }), task.reason);
+  assert.equal(ui.activity({ reason: "waiting" }), "waiting");
+});

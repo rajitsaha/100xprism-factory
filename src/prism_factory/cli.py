@@ -242,6 +242,7 @@ def _open_controller(ctx: Context, args):
     idle = getattr(args, "idle_minutes", None)
     session = getattr(args, "session_minutes", None)
     return open_controller(ctx, args.repo, launcher=getattr(args, "launcher", "auto"), open_store=_open_store,
+                           provider=getattr(args, "provider", None), pair_loop=getattr(args, "pair_loop", False),
                            idle_timeout=None if idle is None else round(idle * 60),
                            session_timeout=None if session is None else round(session * 60))
 
@@ -394,6 +395,72 @@ def _status(ctx: Context, args) -> dict:
     return envelope(ctx, "ok", "status", **snap)
 
 
+@command("usage.record", capability=LOCAL_DRAFT)
+def _usage_record(ctx: Context, args) -> dict:
+    import hashlib
+
+    from . import usage
+    from .repo import discover_repo, redact_url
+    from .store import Store
+
+    if not args.stdin or not args.session_id.strip():
+        raise InvalidInput("invalid_arguments", "Provide a session ID and pass a usage receipt with --stdin.")
+    if args.pr is not None and args.pr < 1:
+        raise InvalidInput("invalid_arguments", "The PR number must be positive.")
+    try:
+        document = json.loads(_read_stdin())
+    except ValueError as exc:
+        raise InvalidInput("invalid_json", f"The usage receipt is not valid JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise InvalidInput("invalid_usage", "The usage receipt must be an object.")
+    fields = usage.normalize(document.get("usage"))
+    if not fields:
+        raise InvalidInput("invalid_usage", "The receipt must contain measured tokens, cost or active time.")
+    cost_source = (args.cost_source or "provider") if "cost_usd" in fields else "unknown"
+    estimate_model = None
+    if cost_source == "unknown":
+        estimate = usage.estimate_usage(fields, args.model)
+        if estimate is not None:
+            fields["cost_usd"] = estimate
+            cost_source = "estimated"
+            estimate_model = args.model
+    breakdown = usage.receipt_breakdown(fields, document.get("activities", {}), estimate_model=estimate_model)
+    repo = discover_repo(args.repo)
+    key = json.dumps([repo.canonical, args.provider, args.session_id.strip()])
+    invocation_id = "EXT-" + hashlib.sha256(key.encode()).hexdigest()[:32]
+    with _open_store(ctx) as store:
+        with store.transaction() as conn:
+            repo_id = Store.ensure_repo(conn, repo.canonical, redact_url(repo.origin_url))
+            if args.epic and not conn.execute("SELECT 1 FROM epics WHERE repo_id = ? AND epic_id = ?",
+                                             (repo_id, args.epic)).fetchone():
+                raise InvalidInput("invalid_usage", f"{args.epic} does not exist in this repo.")
+        scope = "pr" if args.pr else "epic" if args.epic else "product"
+        result = usage.report(store, invocation_id, kind="exit", seq=1, fields=fields,
+                              cost_source=cost_source, model=args.model, repo_id=repo_id,
+                              scope=scope, scope_ref=args.epic,
+                              receipt={"provider": args.provider, "activity": args.activity,
+                                       "pr_number": args.pr, "breakdown": breakdown})
+    return envelope(ctx, "ok", "usage_recorded", repo=repo.canonical, usage=result)
+
+
+@command("usage.breakdown", capability=LOCAL_DRAFT)
+def _usage_breakdown(ctx: Context, args) -> dict:
+    from . import usage
+    from .repo import discover_repo
+
+    if not args.stdin:
+        raise InvalidInput("invalid_arguments", "Provide the measured activity buckets with --stdin.")
+    try:
+        breakdown = json.loads(_read_stdin())
+    except ValueError as exc:
+        raise InvalidInput("invalid_json", f"The activity breakdown is not valid JSON: {exc}") from exc
+    repo = discover_repo(args.repo)
+    with _open_store(ctx) as store:
+        result = usage.set_activity_breakdown(store, args.invocation_id, repo_id=store.repo_pk(repo.canonical),
+                                              breakdown=breakdown)
+    return envelope(ctx, "ok", "usage_activities_updated", repo=repo.canonical, usage=result)
+
+
 @command("dashboard")
 def _dashboard(ctx: Context, args) -> dict:
     from .dashboard import DashboardServer
@@ -525,7 +592,7 @@ def tick_line(number: int, summary: dict, previous: dict[str, str]) -> str:
     if summary.get("error"):
         parts.append(f"tick failed ({summary['failed_ticks']} in a row), retrying next tick: {summary['error']}")
     if summary.get("held"):
-        parts.append(f"launches held: {summary['held']} (fix the Claude login; the run resumes by itself)")
+        parts.append(f"launches held: {summary['held']} (fix the session login; the run resumes by itself)")
     reconcile = summary.get("reconcile") or {}
     for key, label in (("accepted", "handoff accepted"), ("exited", "session exited")):
         if reconcile.get(key):
@@ -699,7 +766,14 @@ def _epic_arg(value: str) -> str:
     return value.upper()
 
 
+def _provider_options(parser):
+    parser.add_argument("--provider", choices=("claude", "codex"), help="Session provider or pair-loop coder")
+    parser.add_argument("--pair-loop", action="store_true", help="Review locally with the other provider before publishing")
+
+
 def build_parser() -> argparse.ArgumentParser:
+    from .usage import ACTIVITIES
+
     parser = _Parser(prog="100xprism-factory", description="100xPrism Factory")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
 
@@ -715,6 +789,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".")
     p.add_argument("--json", action="store_true", help="JSON output (always on)")
     p.set_defaults(handler="doctor")
+
+    usage_parser = sub.add_parser("usage", help="Record measured session usage")
+    usage_commands = usage_parser.add_subparsers(dest="usage_action", required=True, parser_class=_Parser)
+    p = usage_commands.add_parser("record", help="Import one completed external session receipt")
+    p.add_argument("--session-id", required=True)
+    p.add_argument("--provider", required=True)
+    p.add_argument("--model")
+    p.add_argument("--activity", choices=ACTIVITIES, required=True)
+    p.add_argument("--cost-source", choices=("provider", "estimated"))
+    p.add_argument("--repo", default=".")
+    p.add_argument("--pr", type=int)
+    p.add_argument("--epic", type=_epic_arg)
+    p.add_argument("--stdin", action="store_true")
+    p.set_defaults(handler="usage.record")
+    p = usage_commands.add_parser("breakdown", help="Attach measured activity buckets to a completed session")
+    p.add_argument("invocation_id")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--stdin", action="store_true")
+    p.set_defaults(handler="usage.breakdown")
 
     p = sub.add_parser("intake", help="Classify /factory input read from stdin")
     p.add_argument("--repo", default=".")
@@ -738,6 +831,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--repo", default=".")
         p.add_argument("--json", action="store_true", help="JSON output (always on)")
         p.add_argument("--launcher", choices=["auto", "headless", "iterm"], default="auto", help=LAUNCHER_HELP)
+        _provider_options(p)
         p.add_argument("--owner", default=None)
         if name in ("start", "run"):
             p.add_argument("--model", default=None)
@@ -786,6 +880,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=float, default=30.0)
     p.add_argument("--max-ticks", type=int, default=None)
     p.add_argument("--launcher", choices=["auto", "headless", "iterm"], default="auto", help=LAUNCHER_HELP)
+    _provider_options(p)
     p.add_argument("--idle-minutes", type=_idle_minutes, default=None,
                    help="stop a session whose log has not grown for this many minutes (default 20, minimum 2; "
                         "0 disables)")

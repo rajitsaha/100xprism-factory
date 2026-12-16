@@ -27,9 +27,10 @@ class Controller:
 
 @contextlib.contextmanager
 def open_controller(ctx, repo_path: str, *, launcher: str = "auto", open_store=None, github=None,
-                    idle_timeout: int | None = None, session_timeout: int | None = None):
+                    idle_timeout: int | None = None, session_timeout: int | None = None,
+                    provider=None, pair_loop=False):
     """Resolve the repo, take the repo-keyed lock, and build the controller."""
-    from . import sessions
+    from . import providers, sessions
     from .gates import Gates
     from .github import GhCli
     from .repo import discover_repo
@@ -55,6 +56,7 @@ def open_controller(ctx, repo_path: str, *, launcher: str = "auto", open_store=N
             limits.update(session_timeout=session_timeout, lease_seconds=max(3600, session_timeout))
         runner = Runner(store, repo=repo.canonical, root=Path(repo.root), lock=lock, launcher=chosen,
                         sandbox=getattr(ctx, "sandbox", None), command=getattr(ctx, "command", None), **limits)
+        runner.providers = providers.resolve(provider, pair_loop)
         gates = Gates(store, gh, runner, repo=repo.canonical, root=Path(repo.root), lock=lock)
         yield Controller(repo, store, lock, runner, gates, gh)
     finally:

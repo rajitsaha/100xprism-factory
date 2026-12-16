@@ -99,7 +99,7 @@
   <header>
     <div>
       <h1>100xPrism dashboard</h1>
-      <p class="sub">Factory work, spend and Claude session tokens in one place</p>
+      <p class="sub">Factory work, spend and session tokens in one place</p>
       <p class="status" id="status">Loading…</p>
       <nav class="links" aria-label="Other views">
         <a href="http://127.0.0.1:8787/" target="_blank" rel="noopener">Session token detail (100xprism tokens)</a>
@@ -129,24 +129,54 @@
 
   <section class="grid2">
     <div class="card">
+      <div class="chart-head"><h2>Local test runs</h2></div>
+      <div id="local-test-runs" class="table-wrap"></div>
+    </div>
+    <div class="card">
+      <div class="chart-head"><h2>GitHub CI runs</h2></div>
+      <div id="github-ci-runs" class="table-wrap"></div>
+    </div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
       <div class="chart-head">
-        <div><h2>Factory spend per day</h2><p class="sub">Provider-reported USD, by session role</p></div>
-        <div class="legend"><span><i style="background:var(--series-1)"></i>Worker</span><span><i style="background:var(--series-2)"></i>Reviewer</span></div>
+        <div><h2>Factory spend per day</h2><p class="sub">Reported and estimated USD by session role</p></div>
+        <div class="legend"><span><i style="background:var(--series-1)"></i>Worker</span><span><i style="background:var(--series-2)"></i>Reviewer</span><span><i style="background:var(--text-secondary)"></i>Other</span></div>
       </div>
       <div id="daily"></div>
       <details><summary>Show as table</summary><div class="table-wrap" id="daily-table"></div></details>
     </div>
     <div class="card">
-      <div class="chart-head"><div><h2>Spend by model</h2><p class="sub">Known USD</p></div></div>
+      <div class="chart-head"><div><h2>Spend by model</h2><p class="sub">Reported and estimated USD</p></div></div>
       <div id="models"></div>
     </div>
   </section>
 
   <section class="card" style="margin-bottom:12px">
     <div class="chart-head">
-      <div><h2>Claude session tokens per day</h2><p class="sub">From 100xprism token economics (tokens only; no dollar cost is recorded there)</p></div>
+      <div><h2>Session tokens per day</h2><p class="sub" id="token-caption"></p></div>
+      <select id="token-source" aria-label="Token source">
+        <option value="factory_sessions">Factory sessions</option>
+        <option value="sessions">100xprism token economics</option>
+      </select>
     </div>
     <div id="sessions"></div>
+  </section>
+
+  <section class="card" style="margin-bottom:12px">
+    <div class="chart-head">
+      <h2>Session usage</h2>
+      <select id="usage-view" aria-label="Usage breakdown">
+        <option value="invocation_usage">Factory sessions</option>
+        <option value="by_pr">Pull requests</option>
+        <option value="by_activity">Activities</option>
+        <option value="external_sessions">100xprism sessions</option>
+      </select>
+    </div>
+    <label for="usage-filter">Filter usage</label>
+    <input id="usage-filter" type="search" placeholder="PR, activity, model, or session ID">
+    <div class="table-wrap" id="usage-detail"></div>
   </section>
 
   <section class="card">
@@ -162,7 +192,9 @@
 <script>
 const $ = s => document.querySelector(s);
 const state = { days: "30", repo: "", sort: { key: "cost_usd", dir: -1 }, q: "", data: null };
-const usd = v => v == null ? "—" : "$" + Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const usd = v => v == null ? "—" : "$" + Number(v).toLocaleString(undefined, {
+  minimumFractionDigits: 2, maximumFractionDigits: v > 0 && v < 0.01 ? 12 : 2
+});
 const num = v => v == null ? "—" : Number(v).toLocaleString();
 const compact = v => v == null ? "—" : Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(v);
 const dur = s => { s = Number(s || 0); const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h}h ${m}m` : `${m}m`; };
@@ -241,11 +273,11 @@ function hbars(target, rows, label, value, fmt) {
     const y = i * rh; const w = Math.max(2, (W - 90) * value(r) / max);
     el("text", { x: 0, y: y + 11, style: "fill:var(--text-primary)" }, svg).textContent = label(r);
     const g = el("g", { class: "bar" }, svg);
-    el("path", { d: `M0,${y + 16}H${w - 4}Q${w},${y + 16} ${w},${y + 20}V${y + 24}Q${w},${y + 28} ${w - 4},${y + 28}H0Z`, fill: css("--series-1") }, g);
+    if (value(r) > 0) el("path", { d: `M0,${y + 16}H${w - 4}Q${w},${y + 16} ${w},${y + 20}V${y + 24}Q${w},${y + 28} ${w - 4},${y + 28}H0Z`, fill: css("--series-1") }, g);
     el("text", { x: w + 6, y: y + 26 }, svg).textContent = fmt(value(r));
     const hit = el("rect", { x: 0, y, width: W, height: rh, class: "hit" }, svg);
     hit.addEventListener("mouseenter", ev => { svg.classList.add("hovering"); g.classList.add("on");
-      showTip(ev, `<b>${esc(label(r))}</b><div class="row"><span>Known spend</span><span>${usd(r.cost_usd)}</span></div><div class="row"><span>Sessions</span><span>${num(r.invocations)}</span></div>`); });
+      showTip(ev, `<b>${esc(label(r))}</b><div class="row"><span>Spend</span><span>${usd(r.cost_usd)}</span></div><div class="row"><span>Estimated</span><span>${usd(r.estimated_usd)}</span></div><div class="row"><span>Sessions</span><span>${num(r.invocations)}</span></div><div class="row"><span>Unknown cost</span><span>${num(r.unknown)}</span></div>`); });
     hit.addEventListener("mousemove", moveTip);
     hit.addEventListener("mouseleave", () => { svg.classList.remove("hovering"); g.classList.remove("on"); hideTip(); });
   });
@@ -256,39 +288,50 @@ function render() {
   const D = state.data; if (!D) return;
   const k = D.kpi;
   $("#kpis").innerHTML = [
-    ["Known spend", usd(k.known_cost_usd), "Provider-reported"],
-    ["Unknown cost", num(k.unknown_cost_invocations), "Sessions with no reported cost", k.unknown_cost_invocations > 0],
+    ["Reported spend", usd(k.provider_cost_usd), "Provider-reported"],
+    ["Estimated spend", usd(k.estimated_cost_usd), "API list prices"],
+    ["Unknown cost", num(k.unknown_cost_invocations), "Sessions without reported or estimated cost", k.unknown_cost_invocations > 0],
     ["Sessions", num(k.invocations), `${num(k.tasks)} tasks`],
     ["Tokens", compact(k.tokens), "Incl. cache reads/writes"],
     ["Agent time", dur(k.active_seconds), "Active session time"],
-    ["Cost per task", k.tasks ? usd(k.known_cost_usd / k.tasks) : "—", "Known spend ÷ tasks"],
+    ["Cost per task", k.tasks ? usd(k.known_cost_usd / k.tasks) : "—", "Reported and estimated spend ÷ tasks"],
   ].map(([l, v, n, warn]) => `<div class="card kpi${warn ? " warn" : ""}"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${n}</div></div>`).join("");
 
   // daily spend
   const days = dayRange(state.days, D.by_day);
   const by = role => Object.fromEntries(D.by_day.filter(r => r.role === role).map(r => [r.day, r.cost_usd]));
   const meta = {}; D.by_day.forEach(r => { (meta[r.day] ||= { inv: 0, unk: 0 }); meta[r.day].inv += r.invocations; meta[r.day].unk += r.unknown; });
-  const worker = by("worker"), reviewer = by("reviewer");
-  dayBars($("#daily"), days, [{ values: worker, color: css("--series-1") }, { values: reviewer, color: css("--series-2") }], v => "$" + compact(v),
+  const worker = by("worker"), reviewer = by("reviewer"), other = by("other");
+  dayBars($("#daily"), days, [{ values: worker, color: css("--series-1") }, { values: reviewer, color: css("--series-2") },
+    { values: other, color: css("--text-secondary") }], v => "$" + compact(v),
     d => `<div class="row"><span><i style="background:var(--series-1)"></i>Worker</span><span>${usd(worker[d] || 0)}</span></div>
           <div class="row"><span><i style="background:var(--series-2)"></i>Reviewer</span><span>${usd(reviewer[d] || 0)}</span></div>
+          <div class="row"><span>Other</span><span>${usd(other[d] || 0)}</span></div>
           <div class="row"><span>Sessions</span><span>${num(meta[d]?.inv || 0)}</span></div>` +
           (meta[d]?.unk ? `<div class="row"><span>Unknown cost</span><span>${meta[d].unk}</span></div>` : ""));
-  $("#daily-table").innerHTML = `<table><thead><tr><th>Day</th><th class="num">Worker</th><th class="num">Reviewer</th><th class="num">Sessions</th></tr></thead><tbody>` +
-    days.filter(d => meta[d]).map(d => `<tr><td>${d}</td><td class="num">${usd(worker[d] || 0)}</td><td class="num">${usd(reviewer[d] || 0)}</td><td class="num">${meta[d].inv}</td></tr>`).join("") + "</tbody></table>";
+  $("#daily-table").innerHTML = `<table><thead><tr><th>Day</th><th class="num">Worker</th><th class="num">Reviewer</th><th class="num">Other</th><th class="num">Sessions</th></tr></thead><tbody>` +
+    days.filter(d => meta[d]).map(d => `<tr><td>${d}</td><td class="num">${usd(worker[d] || 0)}</td><td class="num">${usd(reviewer[d] || 0)}</td><td class="num">${usd(other[d] || 0)}</td><td class="num">${meta[d].inv}</td></tr>`).join("") + "</tbody></table>";
 
   hbars($("#models"), D.by_model, r => r.model, r => r.cost_usd, usd);
 
   // sessions
-  const sdays = dayRange(state.days, D.sessions);
+  const source = $("#token-source");
+  if (!source.dataset.chosen) source.value = D.factory_sessions.length ? "factory_sessions" : "sessions";
+  const sessions = D[source.value];
+  $("#token-caption").textContent = source.value === "factory_sessions"
+    ? "Factory workers and reviewers by provider and model" : "All projects tracked by 100xprism";
+  const sdays = dayRange(state.days, sessions);
   const tot = {}, models = {};
-  D.sessions.forEach(r => { tot[r.day] = (tot[r.day] || 0) + r.tokens; (models[r.day] ||= []).push(r); });
+  sessions.forEach(r => { tot[r.day] = (tot[r.day] || 0) + r.tokens; (models[r.day] ||= []).push(r); });
   dayBars($("#sessions"), sdays, [{ values: tot, color: css("--series-1") }], compact,
     d => (models[d] || []).sort((a, b) => b.tokens - a.tokens).map(r => `<div class="row"><span>${esc(r.model)}</span><span>${compact(r.tokens)}</span></div>`).join("") ||
          '<div class="row"><span>No sessions</span><span></span></div>');
 
   renderTasks();
+  renderUsage();
   renderWork();
+  renderTestRuns("#local-test-runs", D.test_runs?.local || []);
+  renderTestRuns("#github-ci-runs", D.test_runs?.github || []);
 
   const run = D.runs[0];
   const src = D.source === "local" ? "Local data on this machine" : "Postgres ledger";
@@ -302,18 +345,74 @@ function renderTasks() {
   const { key, dir } = state.sort;
   rows = rows.slice().sort((a, b) => { const x = a[key], y = b[key]; if (x == null) return 1; if (y == null) return -1; return (x > y ? 1 : x < y ? -1 : 0) * dir; });
   const max = Math.max(...rows.map(r => r.cost_usd || 0), 0.0001);
-  const cols = [["task", "Task"], ["epic", "Epic"], ["issue", "Issue"], ["pr", "PR"], ["invocations", "Sessions", 1], ["tokens", "Tokens", 1], ["active_seconds", "Agent time", 1], ["cost_usd", "Known spend", 1], ["last_at", "Last activity"]];
+  const cols = [["task", "Task"], ["epic", "Epic"], ["issue", "Issue"], ["pr", "PR"], ["invocations", "Sessions", 1], ["tokens", "Tokens", 1], ["active_seconds", "Agent time", 1], ["cost_usd", "Spend", 1], ["last_at", "Last activity"]];
   const gh = (repo, kind, n) => n && repo ? `<a href="https://${esc(repo)}/${kind}/${n}" target="_blank" rel="noopener">#${n}</a>` : "—";
   $("#tasks").innerHTML = !rows.length ? '<p class="empty">No tasks match.</p>' :
     `<table><thead><tr>${cols.map(([c, l, n]) => `<th data-k="${c}" class="${n ? "num" : ""}" ${key === c ? `aria-sort="${dir > 0 ? "ascending" : "descending"}"` : ""}>${l}${key === c ? (dir > 0 ? " ↑" : " ↓") : ""}</th>`).join("")}</tr></thead><tbody>` +
     rows.map(r => `<tr><td><b>${esc(r.task || "unattributed")}</b>${state.repo ? "" : `<div class="muted" style="font-size:12px">${esc((r.repo || "").replace("github.com/", ""))}</div>`}</td>
       <td>${esc(r.epic || "—")}</td><td>${gh(r.repo, "issues", r.issue)}</td><td>${gh(r.repo, "pull", r.pr)}</td>
       <td class="num">${num(r.invocations)}</td><td class="num">${compact(r.tokens)}</td><td class="num">${dur(r.active_seconds)}</td>
-      <td class="num"><div class="cell-bar"><span class="b" style="width:${Math.round(60 * (r.cost_usd || 0) / max)}px"></span>${usd(r.cost_usd)}${r.unknown ? ` <span class="pill" title="Sessions with no reported cost">+${r.unknown} unknown</span>` : ""}</div></td>
+      <td class="num"><div class="cell-bar"><span class="b" style="width:${Math.round(60 * (r.cost_usd || 0) / max)}px"></span>${usd(r.cost_usd)}${r.estimated_usd ? ` <span class="pill">${usd(r.estimated_usd)} estimated</span>` : ""}${r.unknown ? ` <span class="pill" title="Sessions without reported or estimated cost">+${r.unknown} unknown</span>` : ""}</div></td>
       <td class="muted">${r.last_at ? new Date(r.last_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "—"}</td></tr>`).join("") + "</tbody></table>";
   document.querySelectorAll("#tasks th").forEach(th => th.onclick = () => {
     const k = th.dataset.k; state.sort = { key: k, dir: state.sort.key === k ? -state.sort.dir : -1 }; renderTasks();
   });
+}
+
+const tokenColumns = [["input_tokens", "Input"], ["output_tokens", "Output"],
+                      ["cache_read_tokens", "Cache read"], ["cache_creation_tokens", "Cache write"]];
+
+function activityName(value) {
+  return String(value || "other").replaceAll("_", " ");
+}
+
+function renderUsage() {
+  const view = $("#usage-view").value;
+  const query = $("#usage-filter").value.toLowerCase().trim();
+  const data = state.data;
+  const rows = data[view].filter(r => [
+    r.repo, r.pr, r.task, r.activity, r.provider, r.model, r.project, r.invocation_id, r.session_key,
+    ...Object.keys(r.activity_breakdown || {}),
+  ].some(value => String(value ?? "").toLowerCase().includes(query)));
+  const total = view === "external_sessions" ? data.external_token_totals : data.token_totals;
+  const totalTokens = tokenColumns.reduce((sum, [field]) => sum + (total[field] || 0), 0);
+  const spend = row => usd(row.cost_usd) +
+    (row.estimated_usd ? ` <span class="pill">${usd(row.estimated_usd)} estimated</span>` : "") +
+    (row.unknown ? ` <span class="pill">${num(row.unknown)} unknown</span>` : "");
+  const tokens = row => tokenColumns.map(([field]) =>
+    `<td class="num">${row[field] == null ? "—" : num(row[field])}</td>`).join("");
+  const heading = row => {
+    if (view === "by_activity") return esc(activityName(row.activity));
+    const pr = row.pr ? `PR #${row.pr}` : "";
+    const detail = [row.repo || row.project, pr, row.task, row.provider, row.model].filter(Boolean).join(" · ");
+    const id = row.invocation_id || row.session_key || pr;
+    const activity = row.activity ? `<div>${esc(activityName(row.activity))}</div>` : "";
+    const slices = Object.entries(row.activity_breakdown || {});
+    const breakdown = slices.length ? `<details><summary>Measured activities</summary><ul>${slices.map(([name, fields]) =>
+      `<li>${esc(activityName(name))} · ${tokenColumns.filter(([key]) => fields[key] != null).map(([key, label]) =>
+        `${num(fields[key])} ${label.toLowerCase()}`).join(" · ")}${fields.cost_usd == null ? "" : ` · ${usd(fields.cost_usd)}`}</li>`
+    ).join("")}</ul></details>` : "";
+    return `<div><b>${esc(id || "—")}</b></div><div class="muted">${esc(detail)}</div>${activity}${breakdown}`;
+  };
+  $("#usage-detail").innerHTML =
+    `<table><thead><tr><th>Session or activity</th>${tokenColumns.map(([, title]) =>
+      `<th scope="col" class="num">${title}</th>`).join("")}<th scope="col" class="num">Cost</th></tr></thead>
+      <tbody>${rows.map(row => `<tr><td>${heading(row)}</td>${tokens(row)}
+        <td class="num">${spend({...row, estimated_usd: row.estimated_usd ?? (row.cost_source === "estimated" ? row.cost_usd : null)})}</td></tr>`).join("")}
+      ${rows.length ? "" : '<tr><td colspan="6">No usage matches.</td></tr>'}</tbody>
+      <tfoot><tr><th scope="row">Source total · ${num(totalTokens)} tokens</th>${tokens(total)}<td class="num">${spend(total)}</td></tr></tfoot></table>`;
+}
+
+function renderTestRuns(selector, runs) {
+  $(selector).innerHTML = !runs.length ? '<p class="empty">No runs recorded.</p>' :
+    '<table><thead><tr><th>Check</th><th>Status</th><th>Task / PR</th><th>Commit</th><th>Time</th></tr></thead><tbody>' +
+    runs.map(r => {
+      const name = esc(r.name || "—");
+      const check = /^https:\/\//i.test(r.url || "") ? `<a href="${esc(r.url)}" rel="noreferrer">${name}</a>` : name;
+      const task = [r.repo?.replace("github.com/", ""), r.epic, r.task, r.pr ? `#${r.pr}` : ""].filter(Boolean).join(" · ");
+      return `<tr><td>${check}</td><td>${esc(r.status || "—")}</td><td>${esc(task)}</td>
+        <td>${esc(r.sha?.slice(0, 12) || "—")}</td><td>${r.at ? esc(new Date(r.at).toLocaleString()) : "—"}</td></tr>`;
+    }).join("") + "</tbody></table>";
 }
 
 function renderWork() {
@@ -345,7 +444,13 @@ async function load() {
 
 $("#range").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return;
   document.querySelectorAll("#range button").forEach(x => x.setAttribute("aria-pressed", x === b)); state.days = b.dataset.days; load(); });
+$("#token-source").addEventListener("change", e => {
+  e.target.dataset.chosen = "true";
+  if (state.data) render();
+});
 $("#repo").addEventListener("change", e => { state.repo = e.target.value; load(); });
+$("#usage-view").addEventListener("change", () => state.data && renderUsage());
+$("#usage-filter").addEventListener("input", () => state.data && renderUsage());
 $("#q").addEventListener("input", e => { state.q = e.target.value; state.data && renderTasks(); });
 $("#theme").addEventListener("click", () => {
   const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;

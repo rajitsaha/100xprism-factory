@@ -73,7 +73,19 @@ def render(line: str) -> list[tuple[str, str]]:
         return [("plain", redact_text(line))]
     kind = event.get("type")
     rows: list[tuple[str, str]] = []
-    if kind == "system" and event.get("subtype") == "init":
+    if kind in ("item.started", "item.completed"):
+        item = event.get("item")
+        if isinstance(item, dict):
+            if item.get("type") == "command_execution" and kind == "item.started":
+                rows.append(("tool", _clip(redact_text(str(item.get("command", ""))))))
+            elif item.get("type") == "agent_message" and kind == "item.completed":
+                lines = redact_text(str(item.get("text", ""))).splitlines()
+                rows.extend(("plain", line) for line in lines[:MAX_TEXT_LINES])
+    elif kind == "turn.completed":
+        rows.append(("head", "■ Codex turn complete"))
+    elif kind in ("turn.failed", "error"):
+        rows.append(("error", _clip(redact_text(str(event.get("error") or event.get("message"))))))
+    elif kind == "system" and event.get("subtype") == "init":
         rows.append(("head", f"● session started · model {event.get('model', '?')} · {event.get('cwd', '')}"))
     elif kind == "assistant":
         for block in (event.get("message") or {}).get("content") or []:

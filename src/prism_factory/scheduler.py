@@ -138,6 +138,8 @@ class Scheduler:
         """
         try:
             self.runner.preflight()
+            if self.runner.providers.max_rounds:
+                self.runner.preflight("reviewer")
         except Conflict as exc:
             if exc.code not in ENVIRONMENT_REFUSALS:
                 raise
