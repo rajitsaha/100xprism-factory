@@ -32,6 +32,8 @@ FACTORY_TABLES = {
     "closeouts": None,
     "events": None,
     "ci_failures": None,
+    "evidence": ["id"],
+    "github_check_runs": ["task_pk", "run_id"],
     "external_actions": None,
 }
 TOKEN_TABLES = {"session_summaries": ["session_key"], "session_contributions": ["contribution_key"]}
@@ -87,7 +89,11 @@ def read_rows(conn: sqlite3.Connection, tables: dict) -> list[tuple[str, str, di
             continue
         pkcols = _pk_columns(conn, table, declared)
         select = "SELECT rowid AS rowid, *" if pkcols == ["rowid"] else "SELECT *"
-        for row in conn.execute(f"{select} FROM {table}"):
+        query = f"{select} FROM {table}"
+        if table == "evidence":
+            query = ("SELECT id, task_pk, kind, check_id, result, sha, created_at"
+                     " FROM evidence WHERE kind = 'local_check'")
+        for row in conn.execute(query):
             data = dict(row)
             pk = "|".join(str(data[c]) for c in pkcols)
             out.append((table, pk, data))

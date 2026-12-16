@@ -165,6 +165,12 @@ def validate_draft(doc: Any) -> dict:
             errors.add(f"{p}priority", "invalid_type", "priority must be an integer.")
             priority = 0
         paths = _str_list(task, "paths", errors, p, required=False)
+        activity = task.get("activity")
+        if activity is not None:
+            from .usage import PLAN_ACTIVITIES
+
+            if activity not in PLAN_ACTIVITIES:
+                errors.add(f"{p}activity", "invalid_value", "Choose one of " + ", ".join(PLAN_ACTIVITIES) + ".")
         for rid in reqs:
             if rid not in req_ids:
                 errors.add(f"{p}requirement_ids", "unknown_requirement", f"Unknown requirement ID {rid!r}.")
@@ -180,6 +186,8 @@ def validate_draft(doc: Any) -> dict:
             task_ids.append(tid)
         norm_tasks.append({"id": tid, "title": title, "depends_on": deps, "requirement_ids": reqs,
                            "priority": priority, "paths": paths})
+        if activity is not None:
+            norm_tasks[-1]["activity"] = activity
 
     known = set(task_ids)
     for i, task in enumerate(norm_tasks):

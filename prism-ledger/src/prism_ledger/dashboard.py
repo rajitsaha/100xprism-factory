@@ -25,7 +25,8 @@ def _json(v):
     raise TypeError(type(v))
 
 
-FACTORY_TABLES = ("repos", "epics", "tasks", "attempts", "invocations", "usage", "usage_fields")
+FACTORY_TABLES = ("repos", "epics", "tasks", "attempts", "invocations", "usage", "usage_fields",
+                  "evidence", "github_check_runs")
 
 
 def load_postgres(pg_url: str):
@@ -38,7 +39,7 @@ def load_postgres(pg_url: str):
         cur.execute("SELECT host, tbl, data FROM ledger.raw_rows WHERE source = 'factory' AND tbl = ANY(%s)",
                     (list(FACTORY_TABLES),))
         factory = [(h, t, d) for h, t, d in cur.fetchall()]
-        cur.execute("""SELECT host, session_key, day, model, input_tokens, output_tokens,
+        cur.execute("""SELECT host, session_key, tool, project, day, model, input_tokens, output_tokens,
                               cache_read_tokens, cache_creation_tokens FROM ledger.session_usage""")
         cols = [d.name for d in cur.description]
         sessions = [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -63,11 +64,40 @@ def load_local():
     return factory, sessions, []
 
 
+def _price_token_sessions(sessions, days):
+    """Use the installed 100xprism catalog for logs collected outside Factory."""
+    import shutil
+    import subprocess
+    from datetime import date, datetime, timedelta, timezone
+
+    companion = shutil.which("100xprism")
+    if not companion or not sessions:
+        return
+    floor = datetime.now(timezone.utc).date() - timedelta(days=days) if days else date.min
+    selected = [row for row in sessions if date.fromisoformat(str(row["day"])[:10]) >= floor]
+    payload = {"sessions": [{"model": row["model"], "tokens": {
+        "input": row["input_tokens"], "output": row["output_tokens"], "cache_read": row["cache_read_tokens"],
+        "cache_write": row["cache_creation_tokens"],
+    }} for row in selected]}
+    try:
+        proc = subprocess.run([companion, "usage-economics"], input=json.dumps(payload, default=_json),
+                              capture_output=True, check=True, text=True, timeout=10)
+        prices = json.loads(proc.stdout)
+        for row, price in zip(selected, prices, strict=True):
+            row["estimated_usd"] = float(price) if price is not None else None
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError):
+        # Older companion releases lack the shared pricing command.
+        return
+
+
 def summary(pg_url: str | None, days: int | None, repo: str | None) -> dict:
     """Dashboard data from Postgres when a URL is given, else from the local SQLite files."""
     factory, sessions, runs = load_postgres(pg_url) if pg_url else load_local()
-    return model.summarize(model.usage_rows(factory), sessions, model.work_rows(factory), runs, days, repo,
+    _price_token_sessions(sessions, days)
+    data = model.summarize(model.usage_rows(factory), sessions, model.work_rows(factory), runs, days, repo,
                            source="postgres" if pg_url else "local")
+    data["test_runs"] = model.test_runs(factory, days, repo)
+    return data
 
 
 def summary_or_local(pg_url: str | None, days, repo, fallback_local: bool) -> dict:

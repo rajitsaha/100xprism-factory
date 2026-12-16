@@ -9,9 +9,11 @@ Unknown costs stay ``None`` (never zero), matching ``ledger.factory_usage``.
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
+PROVIDER_NAMES = {"codex": "Codex", "claude": "Claude"}
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 TASK_DONE = {"verified", "merged", "released", "closed"}
 TASK_STOPPED = {"cancelled", "abandoned", "superseded"}
@@ -43,6 +45,15 @@ def _index(factory, table):
     return {(h, str(d.get("id"))): d for h, t, d in factory if t == table}
 
 
+def _object(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
 def usage_rows(factory) -> list[dict]:
     """Factory invocations joined to repo / epic / task: the ``factory_usage`` view in Python."""
     fields = defaultdict(dict)
@@ -52,27 +63,65 @@ def usage_rows(factory) -> list[dict]:
     invocations, attempts = _index(factory, "invocations"), _index(factory, "attempts")
     tasks, epics, repos = _index(factory, "tasks"), _index(factory, "epics"), _index(factory, "repos")
     out = []
-    for h, t, u in factory:
-        if t != "usage":
-            continue
+    receipts = {(h, str(u["invocation_id"])): u for h, table, u in factory if table == "usage"}
+    for key, invocation in invocations.items():
+        if invocation.get("started_at"):
+            receipts.setdefault(key, {"invocation_id": invocation["id"], "cost_source": "unknown"})
+    for (h, _), u in receipts.items():
         inv = str(u.get("invocation_id"))
         f = fields.get((h, inv), {})
         i = invocations.get((h, inv), {})
+        context = _object(i.get("context"))
         a = attempts.get((h, str(i.get("attempt_id"))), {})
         task = tasks.get((h, str(a.get("task_pk"))), {})
         epic = epics.get((h, str(task.get("epic_pk"))), {})
-        repo = repos.get((h, str(u.get("repo_id"))), {})
+        repo = repos.get((h, str(u.get("repo_id") or task.get("repo_id"))), {})
+        role = u.get("role") or i.get("role")
+        activity = u.get("activity") or context.get("activity")
+        activity = activity or {"worker": "coding", "reviewer": "review"}.get(role, "other")
         row = {
-            "host": h, "invocation_id": inv, "repo": repo.get("canonical"), "epic": epic.get("epic_id"),
-            "task": task.get("task_id"), "issue": _num(task.get("issue_number"), int), "pr": _num(task.get("pr_number"), int),
-            "role": u.get("role"), "model": u.get("model"), "at": _at(u.get("first_at")),
+            "host": h, "invocation_id": inv, "repo": repo.get("canonical"), "epic": epic.get("epic_id") or u.get("scope_ref"),
+            "task": task.get("task_id"), "issue": _num(task.get("issue_number"), int),
+            "pr": _num(u.get("pr_number") or task.get("pr_number"), int),
+            "provider": u.get("provider") or context.get("provider"), "role": role,
+            "model": u.get("model") or i.get("model"), "at": _at(u.get("first_at") or i.get("started_at")),
+            "activity": activity, "activity_breakdown": _object(u.get("activity_breakdown")),
+            "status": u.get("status", "unavailable"),
+            "cost_source": u.get("cost_source"),
             "cost_usd": None if u.get("cost_source") == "unknown" else _num(f.get("cost_usd")),
             "active_seconds": _num(f.get("active_seconds")),
         }
         for k in TOKEN_FIELDS:
-            row[k] = _num(f.get(k), int) or 0
+            row[k] = _num(f.get(k), int)
         out.append(row)
     return out
+
+
+def test_runs(factory, days: int | None, repo: str | None) -> dict:
+    tasks, epics, repos = (_index(factory, table) for table in ("tasks", "epics", "repos"))
+    since = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+    result = {"local": [], "github": []}
+    for host, table, row in factory:
+        if table == "evidence" and row.get("kind") == "local_check":
+            kind, at = "local", _at(row.get("created_at"))
+            name, status = row.get("check_id"), row.get("result")
+        elif table == "github_check_runs":
+            kind, at = "github", _at(row.get("started_at") or row.get("observed_at"))
+            name, status = row.get("name"), row.get("conclusion") or row.get("status")
+        else:
+            continue
+        task = tasks.get((host, str(row.get("task_pk"))), {})
+        epic = epics.get((host, str(task.get("epic_pk"))), {})
+        canonical = repos.get((host, str(epic.get("repo_id"))), {}).get("canonical")
+        if (repo and canonical != repo) or (since and (not at or at < since)):
+            continue
+        result[kind].append({"host": host, "repo": canonical, "epic": epic.get("epic_id"),
+                             "task": task.get("task_id"), "pr": row.get("pr_number") or task.get("pr_number"),
+                             "name": name, "status": status, "at": at, "sha": row.get("sha"),
+                             "url": row.get("url")})
+    for rows in result.values():
+        rows.sort(key=lambda row: row["at"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    return result
 
 
 def work_rows(factory) -> list[dict]:
@@ -106,7 +155,17 @@ def _sum(values):
 
 
 def _tokens(r) -> int:
-    return sum(r[k] for k in TOKEN_FIELDS)
+    return sum(r[k] or 0 for k in TOKEN_FIELDS)
+
+
+def _estimated_cost(rows):
+    return sum(row["cost_usd"] or 0 for row in rows if row.get("cost_source") == "estimated")
+
+
+def _usage_totals(rows):
+    return {**{field: sum(row[field] or 0 for row in rows) for field in TOKEN_FIELDS},
+            "cost_usd": _sum(row["cost_usd"] for row in rows), "estimated_usd": _estimated_cost(rows),
+            "unknown": sum(row["cost_usd"] is None for row in rows)}
 
 
 def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, now: datetime | None = None,
@@ -115,34 +174,63 @@ def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, n
     since = now - timedelta(days=days) if days else None
     rows = [r for r in usage if (not since or (r["at"] and r["at"] >= since)) and (not repo or r["repo"] == repo)]
 
+    factory_tokens = defaultdict(int)
     by_day = defaultdict(list)
     for r in rows:
         if r["at"]:
-            by_day[(r["at"].date(), r["role"])].append(r)
+            role = r["role"] if r["role"] in ("worker", "reviewer") else "other"
+            by_day[(r["at"].date(), role)].append(r)
+            provider = PROVIDER_NAMES.get(r.get("provider"))
+            label = " · ".join(filter(None, (provider, r["model"], r["role"]))) or "Unknown"
+            factory_tokens[(r["at"].date(), label)] += _tokens(r)
     by_task = defaultdict(list)
     for r in rows:
         by_task[(r["repo"], r["epic"], r["task"], r["issue"], r["pr"])].append(r)
     by_model = defaultdict(list)
     for r in rows:
-        by_model[r["model"] or "unknown"].append(r)
+        provider = PROVIDER_NAMES.get(r.get("provider"))
+        by_model[r["model"] or provider or "unknown"].append(r)
+
+    by_pr = defaultdict(list)
+    by_activity = defaultdict(list)
+    for row in rows:
+        if row["pr"]:
+            by_pr[(row["repo"], row["pr"])].append(row)
+        for activity, counters in (row["activity_breakdown"] or {row["activity"]: row}).items():
+            by_activity[activity].append({
+                **{field: _num(counters.get(field), int) or 0 for field in TOKEN_FIELDS},
+                "cost_usd": _num(counters.get("cost_usd")),
+                "cost_source": row["cost_source"],
+            })
 
     day_floor = (now - timedelta(days=days)).date() if days else None
     sess = defaultdict(lambda: {"tokens": 0, "output_tokens": 0, "keys": set()})
+    external = defaultdict(list)
     for s in sessions:
         d = s["day"] if isinstance(s["day"], date) else date.fromisoformat(str(s["day"])[:10])
         if day_floor and d < day_floor:
             continue
+        external[(s.get("host"), s["session_key"], s.get("tool"))].append({
+            **s, "cost_usd": s.get("estimated_usd"), "cost_source": "estimated",
+        })
         g = sess[(d, s["model"])]
         g["tokens"] += _tokens(s)
         g["output_tokens"] += s["output_tokens"]
         g["keys"].add((s.get("host"), s["session_key"]))
+
+    models_out = []
+    for model, group in by_model.items():
+        known = [r["cost_usd"] for r in group if r["cost_usd"] is not None]
+        models_out.append({"model": model, "cost_usd": sum(known) if known else None,
+                           "estimated_usd": _estimated_cost(group), "invocations": len(group), "unknown": len(group) - len(known)})
 
     tasks_out = []
     for (rp, ep, tk, iss, pr), g in by_task.items():
         ats = [r["at"] for r in g if r["at"]]
         tasks_out.append({
             "repo": rp, "epic": ep, "task": tk, "issue": iss, "pr": pr, "invocations": len(g),
-            "cost_usd": _sum(r["cost_usd"] for r in g), "unknown": sum(r["cost_usd"] is None for r in g),
+            "cost_usd": _sum(r["cost_usd"] for r in g), "estimated_usd": _estimated_cost(g),
+            "unknown": sum(r["cost_usd"] is None for r in g),
             "tokens": sum(_tokens(r) for r in g), "active_seconds": _sum(r["active_seconds"] for r in g),
             "last_at": max(ats) if ats else None,
         })
@@ -153,15 +241,30 @@ def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, n
         "repos": sorted({r["repo"] for r in usage if r["repo"]} | {w["repo"] for w in work if w["repo"]}),
         "kpi": {
             "known_cost_usd": sum(r["cost_usd"] or 0 for r in rows),
+            "estimated_cost_usd": _estimated_cost(rows),
+            "provider_cost_usd": sum(r["cost_usd"] or 0 for r in rows if r.get("cost_source") == "provider"),
             "unknown_cost_invocations": sum(r["cost_usd"] is None for r in rows),
             "invocations": len(rows), "tasks": len({r["task"] for r in rows if r["task"]}),
             "tokens": sum(_tokens(r) for r in rows), "active_seconds": sum(r["active_seconds"] or 0 for r in rows),
         },
         "by_day": [{"day": d, "role": role, "cost_usd": sum(r["cost_usd"] or 0 for r in g), "invocations": len(g),
                     "unknown": sum(r["cost_usd"] is None for r in g)} for (d, role), g in sorted(by_day.items(), key=lambda kv: (kv[0][0], kv[0][1] or ""))],
+        "by_pr": [{"repo": repo_name, "pr": pr, "sessions": len(group), **_usage_totals(group)}
+                  for (repo_name, pr), group in sorted(by_pr.items(), key=lambda pair: (pair[0][0] or "", pair[0][1]))],
+        "by_activity": [{"activity": activity, **_usage_totals(group)} for activity, group in sorted(by_activity.items())],
+        "invocation_usage": sorted(rows, key=lambda row: row["at"] or datetime.min.replace(tzinfo=timezone.utc),
+                                   reverse=True),
+        "token_totals": _usage_totals(rows),
         "by_task": tasks_out,
-        "by_model": sorted(({"model": m, "cost_usd": sum(r["cost_usd"] or 0 for r in g), "invocations": len(g)}
-                            for m, g in by_model.items()), key=lambda r: -r["cost_usd"]),
+        "by_model": sorted(models_out, key=lambda r: -(r["cost_usd"] or 0)),
+        "factory_sessions": [{"day": d, "model": label, "tokens": tokens}
+                             for (d, label), tokens in sorted(factory_tokens.items())],
+        "external_token_totals": _usage_totals([row for group in external.values() for row in group]),
+        "external_sessions": [{
+            "session_key": key, "host": host, "provider": tool, "project": group[0].get("project"),
+            "model": ", ".join(sorted({row["model"] for row in group})),
+            **_usage_totals(group),
+        } for (host, key, tool), group in external.items()],
         "sessions": [{"day": d, "model": m, "tokens": g["tokens"], "output_tokens": g["output_tokens"],
                       "sessions": len(g["keys"])} for (d, m), g in sorted(sess.items())],
         "work": [w for w in work if not repo or w["repo"] == repo],

@@ -66,8 +66,26 @@ def session_login(*, min_valid_seconds: float) -> dict | None:
     return {"claudeAiOauth": {k: v for k, v in oauth.items() if k not in ("refreshToken", "refreshTokenExpiresAt")}}
 
 
-def install(config_dir: Path, login: dict) -> Path:
-    path = Path(config_dir) / FILENAME
+def codex_login() -> dict | None:
+    if os.getenv("CODEX_API_KEY") or os.getenv("OPENAI_API_KEY"):
+        return None
+    home = Path(os.getenv("CODEX_HOME") or paths.home() / ".codex")
+    try:
+        login = json.loads((home / "auth.json").read_text(encoding="utf-8"))
+        if login.get("OPENAI_API_KEY"):
+            return {"OPENAI_API_KEY": login["OPENAI_API_KEY"]}
+        tokens = login["tokens"]
+        if not tokens["access_token"]:
+            raise ValueError
+        # A session must never rotate the operator's refresh token.
+        return {"auth_mode": "chatgpt", "tokens": {**tokens, "refresh_token": ""},
+                "last_refresh": login.get("last_refresh")}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise Conflict("codex_login_missing", "Run codex login or set CODEX_API_KEY.") from exc
+
+
+def install(config_dir: Path, login: dict, *, codex=False) -> Path:
+    path = Path(config_dir) / ("auth.json" if codex else FILENAME)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(login, handle)
@@ -75,12 +93,14 @@ def install(config_dir: Path, login: dict) -> Path:
 
 
 def remove(config_dir: Path) -> bool:
-    path = Path(config_dir) / FILENAME
-    try:
-        path.unlink()
-        return True
-    except FileNotFoundError:
-        return False
+    removed = False
+    for name in (FILENAME, "auth.json"):
+        try:
+            (Path(config_dir) / name).unlink()
+            removed = True
+        except FileNotFoundError:
+            pass
+    return removed
 
 
 def carried(inboxes_root: Path) -> list[tuple[str, Path]]:
@@ -92,7 +112,7 @@ def carried(inboxes_root: Path) -> list[tuple[str, Path]]:
     if not root.is_dir():
         return []
     found = []
-    for path in root.glob(f"*/*/*/*/claude-config/{FILENAME}"):
-        if path.is_file() or path.is_symlink():
+    for path in root.glob("*/*/*/*/claude-config/*"):
+        if path.name in (FILENAME, "auth.json") and (path.is_file() or path.is_symlink()):
             found.append((path.parent.parent.name, path.parent))
     return found

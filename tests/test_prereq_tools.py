@@ -14,7 +14,7 @@ class CheckToolsTests(unittest.TestCase):
         found = {"git": "/usr/bin/git", "gh": "/opt/homebrew/bin/gh"}
         rows = {r["name"]: r for r in prereq.check_tools(which=lambda name: found.get(name))}
 
-        self.assertEqual(set(rows), {"git", "gh", "claude", "100xprism-factory"})
+        self.assertEqual(set(rows), {"git", "gh", "claude", "codex", "100xprism-factory"})
         self.assertTrue(rows["git"]["ok"])
         self.assertEqual(rows["git"]["path"], "/usr/bin/git")
         self.assertIsNone(rows["git"]["hint"])
@@ -53,7 +53,7 @@ class InstallReportsToolsTests(IsolatedTestCase):
     def test_install_output_includes_tool_readiness_without_failing(self):
         code, out, _ = self.cli(["install"])
         self.assertEqual(code, 0, out)
-        self.assertEqual({r["name"] for r in out["tools"]}, {"git", "gh", "claude", "100xprism-factory"})
+        self.assertEqual({r["name"] for r in out["tools"]}, {"git", "gh", "claude", "codex", "100xprism-factory"})
         for row in out["tools"]:
             self.assertEqual(set(row), {"name", "ok", "path", "hint"})
 

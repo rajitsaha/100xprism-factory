@@ -23,9 +23,12 @@ feature spend plus product-wide work; unattributed spend is shown on its own.
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from decimal import Decimal, InvalidOperation
 from typing import Iterable
 
+from . import _prism_pricing
 from .errors import Conflict, InvalidInput, NotFound
 from .redact import redact
 from .store import Store, utcnow
@@ -34,6 +37,9 @@ FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_
           "active_seconds")
 TOKEN_FIELDS = FIELDS[:4]
 COST_SOURCES = ("provider", "estimated", "unknown")
+ACTIVITIES = ("coding", "review", "review_fix", "testing", "test_fix", "design", "design_review",
+              "docs", "docs_review", "document_reading", "image_generation", "planning", "other")
+PLAN_ACTIVITIES = ("coding", "testing", "design", "docs", "document_reading", "image_generation", "planning", "other")
 KINDS = ("checkpoint", "handoff", "exit")
 ZERO = Decimal("0")
 
@@ -78,7 +84,8 @@ def normalize(report: dict) -> dict[str, str]:
 
 def report(store: Store, invocation_id: str, *, kind: str, fields: dict, seq: int | None = None,
            cost_source: str | None = None, model: str | None = None, role: str | None = None,
-           repo_id: int | None = None, scope: str | None = None, scope_ref: str | None = None) -> dict:
+           repo_id: int | None = None, scope: str | None = None, scope_ref: str | None = None,
+           receipt: dict | None = None) -> dict:
     """Apply one cumulative usage report. Idempotent; returns the record's totals."""
     if kind not in KINDS:
         raise InvalidInput("invalid_usage", f"Unknown report kind {kind!r}.")
@@ -98,17 +105,26 @@ def report(store: Store, invocation_id: str, *, kind: str, fields: dict, seq: in
                 (invocation_id, repo_id if repo_id is not None else (inv["repo_id"] if inv else None),
                  role or (inv["role"] if inv else None), model or (inv["model"] if inv else None),
                  scope or ("derived" if inv else "unattributed"), scope_ref, now, now))
+            if receipt is not None:
+                conn.execute("UPDATE usage SET provider = ?, activity = ?, pr_number = ?, activity_breakdown = ?"
+                             " WHERE invocation_id = ?",
+                             (receipt["provider"], receipt["activity"], receipt["pr_number"],
+                              json.dumps(receipt["breakdown"], sort_keys=True), invocation_id))
             row = conn.execute("SELECT * FROM usage WHERE invocation_id = ?", (invocation_id,)).fetchone()
         if seq is None:
             seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM usage_reports WHERE invocation_id = ?",
                                    (invocation_id,)).fetchone()[0])
-        payload = json.dumps({"kind": kind, "fields": values, "cost_source": cost_source, "model": model},
-                             sort_keys=True)
+        document = {"kind": kind, "fields": values, "cost_source": cost_source, "model": model}
+        if receipt is not None:
+            document["receipt"] = {**receipt, "scope_ref": scope_ref}
+        payload = json.dumps(document, sort_keys=True)
         prior = conn.execute("SELECT * FROM usage_reports WHERE invocation_id = ? AND seq = ?",
                              (invocation_id, seq)).fetchone()
         changed = False
         if prior is not None:
             if prior["payload"] != payload:
+                if receipt is not None:
+                    raise Conflict("usage_receipt_conflict", "This session already has a different receipt.")
                 kept = json.loads(prior["payload"])["fields"]
                 for field, value in values.items():
                     if kept.get(field) != value:
@@ -164,7 +180,63 @@ def record(store: Store, invocation_id: str) -> dict:
     return {"invocation_id": invocation_id, "role": row["role"], "model": row["model"], "status": row["status"],
             "cost_source": row["cost_source"], "revision": row["revision"], "scope": row["scope"],
             "scope_ref": row["scope_ref"],
+            "activity": row["activity"], "provider": row["provider"], "pr_number": row["pr_number"],
+            "activity_breakdown": json.loads(row["activity_breakdown"] or "{}"),
             "fields": {f: totals.get(f) for f in FIELDS}}  # None = unavailable, never silently zero
+
+
+def receipt_breakdown(fields: dict, breakdown: dict, *, estimate_model: str | None = None) -> dict:
+    """Validate activity slices and balance them against the authoritative session receipt."""
+    if not isinstance(breakdown, dict):
+        raise InvalidInput("invalid_usage", "activities must map activity names to measured usage.")
+    if not breakdown:
+        return {}
+    remaining = {field: Decimal(value) for field, value in fields.items() if value is not None}
+    result = {activity: normalize(counters) for activity, counters in breakdown.items()}
+    if estimate_model:
+        billable = [counters for counters in result.values() if "cost_usd" not in counters and
+                    any(field in counters for field in TOKEN_FIELDS)]
+        for counters, price in zip(billable, _estimate_batch(billable, estimate_model), strict=True):
+            if price is not None:
+                counters["cost_usd"] = price
+    for activity, counters in result.items():
+        if activity not in ACTIVITIES:
+            raise InvalidInput("invalid_usage", f"Unsupported activity {activity!r}.")
+        for field, value in counters.items():
+            if field not in remaining or Decimal(value) > remaining[field]:
+                raise InvalidInput("invalid_usage", f"Activity usage exceeds the session total for {field}.")
+            remaining[field] -= Decimal(value)
+    unallocated = {field: str(value) for field, value in remaining.items() if value}
+    if unallocated:
+        result["unallocated"] = unallocated
+    return result
+
+
+def set_activity_breakdown(store: Store, invocation_id: str, *, repo_id: int, breakdown: dict) -> dict:
+    """Attach measured slices to the completed session, without adding usage."""
+    with store.transaction() as conn:
+        row = conn.execute("SELECT status, model, cost_source FROM usage WHERE invocation_id = ? AND repo_id = ?",
+                           (invocation_id, repo_id)).fetchone()
+        if row is None:
+            raise NotFound("not_found", f"No usage for {invocation_id} in this repo.")
+        if row["status"] != "final":
+            raise Conflict("usage_not_final", "The session must have a final usage receipt.")
+        fields = _totals(conn, invocation_id)
+        estimate_model = None
+        if row["cost_source"] == "estimated" and "cost_usd" in fields:
+            price = estimate_usage(fields, row["model"])
+            if price is not None and Decimal(price) == Decimal(fields["cost_usd"]):
+                estimate_model = row["model"]
+        values = receipt_breakdown(fields, breakdown, estimate_model=estimate_model)
+        serialized = json.dumps(values, sort_keys=True)
+        changed = conn.execute(
+            "UPDATE usage SET activity_breakdown = ?, updated_at = ?, revision = revision + 1"
+            " WHERE invocation_id = ? AND COALESCE(activity_breakdown, '') != ?",
+            (serialized, utcnow(), invocation_id, serialized))
+        if changed.rowcount:
+            Store.append_event(conn, "usage.activities_updated", repo_id=repo_id, entity_type="invocation",
+                               entity_id=invocation_id)
+    return record(store, invocation_id)
 
 
 def attribute(store: Store, invocation_id: str, *, epic_id: str | None = None, product: bool = False) -> None:
@@ -238,6 +310,15 @@ class _Bucket:
 
 def _owner(store: Store, invocation_id: str, rec_row) -> tuple[str, str | None, int | None]:
     """(scope, epic_id, pr_number) for an invocation's usage."""
+    if rec_row["scope"] == "pr":
+        epic_id = rec_row["scope_ref"]
+        if not epic_id:
+            epics = store.conn.execute(
+                "SELECT DISTINCT e.epic_id FROM tasks t JOIN epics e ON e.id = t.epic_pk"
+                " WHERE t.repo_id = ? AND t.pr_number = ?", (rec_row["repo_id"], rec_row["pr_number"])).fetchall()
+            if len(epics) == 1:
+                epic_id = epics[0]["epic_id"]
+        return "pr", epic_id, rec_row["pr_number"]
     if rec_row["scope"] != "derived":
         return rec_row["scope"], rec_row["scope_ref"], None
     row = store.conn.execute(
@@ -253,6 +334,7 @@ def rollup(store: Store, *, repo_id: int, since: str | None = None, until: str |
     """Spend per PR, per feature, and for the product, without double counting."""
     rows = store.conn.execute("SELECT * FROM usage WHERE repo_id = ? ORDER BY invocation_id", (repo_id,)).fetchall()
     prs: dict[int, _Bucket] = {}
+    pr_sessions: dict[int, list[dict]] = {}
     features: dict[str, _Bucket] = {}
     product_wide = _Bucket()
     unattributed = _Bucket()
@@ -267,7 +349,17 @@ def rollup(store: Store, *, repo_id: int, since: str | None = None, until: str |
         scope, epic_id, pr = _owner(store, row["invocation_id"], row)
         if scope == "pr":
             prs.setdefault(pr, _Bucket()).add(rec)
-            for epic, weight in (allocations.get(pr) or {epic_id: Decimal("1")}).items():
+            session = store.conn.execute("SELECT context FROM invocations WHERE id = ?",
+                                         (rec["invocation_id"],)).fetchone()
+            context = json.loads(session["context"]) if session else {}
+            pr_sessions.setdefault(pr, []).append({
+                "invocation_id": rec["invocation_id"], "provider": rec["provider"] or context.get("provider"),
+                "activity": rec["activity"] or context.get("activity")
+                or {"worker": "coding", "reviewer": "review"}.get(rec["role"], "other"),
+                "model": rec["model"], "cost_source": rec["cost_source"], "fields": rec["fields"],
+                "activity_breakdown": rec["activity_breakdown"],
+            })
+            for epic, weight in (allocations.get(pr) or ({epic_id: Decimal("1")} if epic_id else {})).items():
                 features.setdefault(epic, _Bucket()).add(rec, weight)
             product.add(rec)
         elif scope == "epic":
@@ -283,7 +375,7 @@ def rollup(store: Store, *, repo_id: int, since: str | None = None, until: str |
         (repo_id,))]
     return {
         "period": {"since": since, "until": until},
-        "pr": {str(k): v.as_dict() for k, v in sorted(prs.items())},
+        "pr": {str(k): {**v.as_dict(), "sessions": pr_sessions[k]} for k, v in sorted(prs.items())},
         "feature": {k: v.as_dict() for k, v in sorted(features.items())},
         "product": {**product.as_dict(), "product_wide": product_wide.as_dict()},
         "unattributed": unattributed.as_dict(),
@@ -297,6 +389,63 @@ def display_usd(value: str | None) -> str:
     if value is None:
         return "unavailable"
     return f"${Decimal(value).quantize(Decimal('0.01'))}"
+
+
+def _shared_economics(payload: dict, fallback):
+    companion = shutil.which("100xprism")
+    if companion:
+        try:
+            result = subprocess.run(
+                [companion, "usage-economics"], input=json.dumps(payload),
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            return json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Standalone Factory and installations with an older companion use the same source snapshot.
+            pass
+    return fallback()
+
+
+def _estimate_batch(rows: list[dict], model: str) -> list:
+    if not rows:
+        return []
+    buckets = [dict(zip(_prism_pricing.TOKEN_KEYS, (row.get(field, "0") for field in TOKEN_FIELDS), strict=True))
+               for row in rows]
+
+    def standalone():
+        prices = [_prism_pricing.cost_of_decimal(tokens, model, allow_fallback=False) for tokens in buckets]
+        return [str(price) if price is not None else None for price in prices]
+
+    return _shared_economics({"sessions": [{"tokens": tokens, "model": model} for tokens in buckets]}, standalone)
+
+
+def estimate_usage(fields: dict, model: str | None) -> str | None:
+    if not model or not {"input_tokens", "output_tokens"} <= fields.keys():
+        return None
+    return _estimate_batch([fields], model)[0]
+
+
+def parse_codex_result(text: str, model: str | None = None) -> dict | None:
+    """Extract normalized usage and its list-price estimate from a completed turn."""
+    for line in reversed(text.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "turn.completed":
+            continue
+        counters = event.get("usage")
+        result = _shared_economics({"usage": counters, "model": model},
+                                   lambda: _prism_pricing.codex_turn_economics(counters, model))
+        if result is None:
+            continue
+        tokens = result["tokens"]
+        fields = {"input_tokens": tokens["input"], "cache_read_tokens": tokens["cache_read"],
+                  "output_tokens": tokens["output"]}
+        if counters.get("cache_write_input_tokens") is not None:
+            fields["cache_creation_tokens"] = tokens["cache_write"]
+        return {"fields": fields, "estimated_usd": result["estimated_usd"]}
+    return None
 
 
 def parse_claude_result(text: str) -> dict | None:

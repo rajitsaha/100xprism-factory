@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 import time
 import unittest
 import urllib.error
@@ -13,6 +14,7 @@ from test_plan import REPO
 
 from prism_factory import dashboard, paths, usage, worktrees
 from prism_factory.context import Context
+from prism_factory.github import CheckRun
 from prism_factory.store import Store
 
 
@@ -75,6 +77,23 @@ class SnapshotTests(DashboardTestCase):
         self.assertEqual((b["evidence"]["ci"]["result"], b["evidence"]["ci"]["sha"]), ("fail", cand))
         self.assertEqual(self.task_view(self.snap(), self.T3)["reason"], f"waiting for {self.T1}, {self.T2}")
         self.assertEqual(self.snap()["progress"][2]["state"], "blocked")
+
+    def test_check_runs_are_separate_from_usage_and_update_in_place(self):
+        task = self.to_pr(self.T1)
+        number = task["pr_number"]
+        candidate = self.gh.candidate(number)
+        self.gh.checks[candidate] = [CheckRun("test", "queued", None, candidate, run_id="123")]
+        self.gates.advance(self.T1)
+        pending = self.task_view(self.snap(), self.T1)
+        self.assertTrue(pending["test_runs"]["local"])
+        self.assertEqual(pending["test_runs"]["github"][0]["status"], "queued")
+
+        self.gh.checks[candidate] = [
+            CheckRun("test", "completed", "success", candidate, run_id="123")]
+        self.gates.advance(self.T1)
+        finished = self.task_view(self.snap(), self.T1)
+        self.assertEqual([r["conclusion"] for r in finished["test_runs"]["github"]], ["success"])
+        self.assertEqual(finished["usage"], pending["usage"])
 
     def test_snapshot_and_replay_agree(self):
         first = self.snap()
@@ -141,6 +160,37 @@ class WorktreeViewTests(DashboardTestCase):
 
         with self.assertRaises(NotFound):
             dashboard.worktree_view(self.store, 999)
+
+    def test_codex_pair_reviewer_activity_and_usage(self):
+        from prism_factory.providers import resolve
+
+        self.runner.providers = resolve(provider="claude", pair_loop=True)
+        self.runner.carry_login = False
+        self.review_mode = "hang"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        reviewer = self.step()["reviewer"]
+        task = self.task_view(self.snap(), self.T1)
+        live = task["session"]
+        self.assertEqual((live["role"], live["provider"], live["model"]), ("reviewer", "codex", "gpt-6.2-sol"))
+        inbox = self.inv_row(reviewer)["inbox"]
+        with open(f"{inbox}/session.log", "a") as log:
+            log.write(json.dumps({"type": "turn.completed", "usage": {
+                "input_tokens": 200, "cached_input_tokens": 75, "cache_write_input_tokens": 25, "output_tokens": 20}}) + "\n")
+        self.runner.shutdown_invocation(reviewer)
+        view = dashboard.worktree_view(self.store, attempt["worktree_id"])
+        calls = view["attempts"][0]["invocations"]
+        self.assertEqual([i["provider"] for i in calls], ["claude", "codex"])
+        self.assertEqual(calls[1]["tokens"]["input_tokens"], "100")
+        self.assertEqual(calls[1]["tokens"]["cache_read_tokens"], "75")
+        self.assertEqual(calls[1]["tokens"]["cache_creation_tokens"], "25")
+        self.assertEqual(calls[1]["context"]["reasoning_effort"], "medium")
+        self.assertEqual(calls[1]["cost_source"], "estimated")
+        self.assertEqual(Decimal(calls[1]["cost_usd"]), Decimal("0.00047"))
+        after = self.task_view(self.snap(), self.T1)
+        self.assertIsNone(after["session"])
+        self.assertEqual(Decimal(after["usage"]["estimated_usd"]), Decimal("0.00047"))
+        self.assertEqual(int(after["usage"]["tokens"]) - int(task["usage"]["tokens"]), 220)
 
     def test_exit_report_from_claude_result_is_metered(self):
         self.mode = "success-exit"

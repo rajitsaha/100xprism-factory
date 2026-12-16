@@ -83,6 +83,31 @@ class SessionCarryTests(RunnerTestCase):
         self.runner.shutdown_invocation(inv["id"])
         self.assertFalse(carried.exists(), "the carried login is deleted once exit is confirmed")
 
+    def test_codex_worker_uses_private_auth_and_meters_cached_reads(self):
+        from prism_factory.providers import Providers
+
+        self.runner.providers = Providers("codex", "codex")
+        self.mode = "hang"
+        auth = self.tmp / "auth.json"
+        auth.write_text(json.dumps({"tokens": {"access_token": "fake", "refresh_token": "private"}}))
+        with mock.patch.dict(os.environ, CODEX_HOME=str(self.tmp), CODEX_API_KEY="", OPENAI_API_KEY=""):
+            attempt = self.runner.start_attempt("TASK-1")
+            with mock.patch.object(self.launcher, "start", wraps=self.launcher.start) as start:
+                inv = self.runner.launch(attempt["id"], "worker")
+        env = start.call_args.kwargs["env"]
+        self.assertNotIn("CLAUDE_CONFIG_DIR", env)
+        carried = Path(env["CODEX_HOME"]) / "auth.json"
+        self.assertNotIn("private", carried.read_text())
+        self.assertEqual(json.loads(inv["context"])["provider"], "codex")
+        (Path(inv["inbox"]) / "session.log").write_text(json.dumps({
+            "type": "turn.completed", "usage": {"input_tokens": 15, "cached_input_tokens": 10, "output_tokens": 3}}))
+        self.runner.shutdown_invocation(inv["id"])
+        self.assertFalse(carried.exists())
+        self.assertTrue(auth.exists())
+        row = dict(self.store.conn.execute(
+            "SELECT field, value FROM usage_fields WHERE invocation_id = ?", (inv["id"],)))
+        self.assertEqual((int(row["input_tokens"]), int(row["cache_read_tokens"])), (5, 10))
+
     def test_expiring_login_blocks_launch_without_a_session(self):
         Path(os.environ["FACTORY_CLAUDE_CREDENTIALS_FILE"]).write_text(json.dumps(
             {"claudeAiOauth": {"accessToken": "a", "expiresAt": (time.time() + 30) * 1000}}))

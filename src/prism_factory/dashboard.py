@@ -85,6 +85,7 @@ def _epic_row(conn, repo: str, epic_id: str):
 
 def _task_usage(conn, task_pk: int) -> dict:
     total = Decimal("0")
+    estimated = Decimal("0")
     unknown = 0
     tokens = Decimal("0")
     for row in conn.execute(
@@ -93,12 +94,25 @@ def _task_usage(conn, task_pk: int) -> dict:
             " WHERE a.task_pk = ?", (task_pk,)):
         if row["field"] == "cost_usd" and row["cost_source"] != "unknown":
             total += Decimal(row["value"])
+            if row["cost_source"] == "estimated":
+                estimated += Decimal(row["value"])
         elif row["field"] in usage.TOKEN_FIELDS:
             tokens += Decimal(row["value"])
     unknown = conn.execute(
         "SELECT COUNT(*) FROM usage u JOIN invocations i ON i.id = u.invocation_id JOIN attempts a"
         " ON a.id = i.attempt_id WHERE a.task_pk = ? AND u.cost_source = 'unknown'", (task_pk,)).fetchone()[0]
-    return {"spend_usd": str(total), "tokens": str(tokens), "unknown_cost_invocations": unknown}
+    return {"spend_usd": str(total), "estimated_usd": str(estimated), "tokens": str(tokens),
+            "unknown_cost_invocations": unknown}
+
+
+def _test_runs(conn, task_pk: int) -> dict:
+    local = conn.execute(
+        "SELECT check_id AS name, result AS status, sha, created_at AS at FROM evidence"
+        " WHERE task_pk = ? AND kind = 'local_check' ORDER BY id DESC", (task_pk,))
+    github = conn.execute(
+        "SELECT name, status, conclusion, sha, url, pr_number, COALESCE(started_at, observed_at) AS at"
+        " FROM github_check_runs WHERE task_pk = ? ORDER BY at DESC, name, run_id", (task_pk,))
+    return {"local": [dict(row) for row in local], "github": [dict(row) for row in github]}
 
 
 def snapshot(store: Store, repo: str, epic_id: str) -> dict:
@@ -117,7 +131,7 @@ def snapshot(store: Store, repo: str, epic_id: str) -> dict:
         for row in rows:
             spec = specs.get(row["task_id"])
             live = conn.execute(
-                "SELECT i.role, i.started_at FROM invocations i JOIN attempts a ON a.id = i.attempt_id"
+                "SELECT i.role, i.started_at, i.context, i.model FROM invocations i JOIN attempts a ON a.id = i.attempt_id"
                 " WHERE a.task_pk = ? AND i.status = 'running' ORDER BY i.started_at DESC LIMIT 1",
                 (row["id"],)).fetchone()
             live_total += 1 if live else 0
@@ -158,8 +172,9 @@ def snapshot(store: Store, repo: str, epic_id: str) -> dict:
                 "blocked": {"reason": row["blocked_reason"], "decision": row["blocked_decision"],
                             "action": row["blocked_action"], "owner": row["blocked_owner"]}
                 if row["state"] == "blocked" else None,
-                "session": {"role": live["role"], "since": live["started_at"]} if live else None,
-                "evidence": evidence, "usage": _task_usage(conn, row["id"]),
+                "session": {"role": live["role"], "since": live["started_at"], "model": live["model"],
+                            "provider": json.loads(live["context"]).get("provider")} if live else None,
+                "evidence": evidence, "test_runs": _test_runs(conn, row["id"]), "usage": _task_usage(conn, row["id"]),
                 "worktrees": [w["id"] for w in conn.execute(
                     "SELECT id FROM worktrees WHERE task_pk = ? ORDER BY id", (row["id"],))],
                 "state_changed_at": row["state_changed_at"],
@@ -259,12 +274,16 @@ def worktree_view(store: Store, worktree_id: int) -> dict:
                 active = i["active_seconds"]
                 if rec and rec["fields"].get("active_seconds") is not None:
                     active = float(rec["fields"]["active_seconds"])
+                context = redact(json.loads(i["context"]))
                 invs.append({
+                    "provider": context.get("provider"),
+                    "activity": context.get("activity") or ("review" if i["role"] == "reviewer" else "coding"),
+                    "activity_breakdown": rec["activity_breakdown"] if rec else {},
                     "invocation_id": i["id"], "role": i["role"], "model": (rec or {}).get("model") or i["model"],
-                    "context": redact(json.loads(i["context"])), "status": i["status"],
+                    "context": context, "status": i["status"],
                     "started_at": i["started_at"], "ended_at": i["ended_at"],
                     "active_seconds": active,  # None = unavailable (distinct from 0)
-                    "waiting_seconds": (elapsed - active) if (elapsed is not None and active is not None) else None,
+                    "waiting_seconds": max(0, elapsed - active) if elapsed is not None and active is not None else None,
                     "tokens": {f: (rec["fields"][f] if rec else None) for f in usage.TOKEN_FIELDS},
                     "cost_usd": rec["fields"]["cost_usd"] if rec else None,
                     "cost_source": rec["cost_source"] if rec else "unknown",
