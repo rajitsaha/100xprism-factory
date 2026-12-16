@@ -7,9 +7,11 @@ This runbook takes one feature from intake to a verified staging release and a r
 Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login`), Claude Code, [100xPrism](https://github.com/rajitsaha/100xprism) (Node.js 18+, for `100xprism init`), and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
 
 ```bash
-npm install -g 100xprism && 100xprism install   # unless 100xPrism is installed; provides `100xprism init`
-pipx install 100xprism-factory       # the released version, from PyPI
-100xprism-factory install            # /factory skill + SQLite schema, after a Docker check
+cd ~                                 # once per machine, from your home folder
+npm install -g 100xprism-factory@latest   # or: pipx install 100xprism-factory
+100xprism-factory install --database sqlite   # /factory skill + SQLite schema; also installs the latest 100xprism and prism-ledger
+export PATH="$HOME/.local/bin:$PATH"  # put this in your shell profile
+prism-ledger collect                 # sets up and loads the ledger database
 cd /path/to/project && 100xprism init
 100xprism-factory doctor --repo . --json
 ```

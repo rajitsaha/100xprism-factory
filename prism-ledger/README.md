@@ -13,7 +13,14 @@ The sources are opened **read-only** and are never modified.
 
 ## Install
 
-`100xprism-factory install` installs and updates prism-ledger for you. To install it on its own:
+You normally don't install prism-ledger yourself. Run `100xprism-factory install --database sqlite` once from your home folder; it installs or updates the latest prism-ledger and 100xprism. Then set up the database with prism-ledger:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"   # where uv puts prism-ledger; add it to your shell profile
+prism-ledger collect                   # creates schema `ledger` on first run; safe to repeat
+```
+
+To install it on its own:
 
 ```sh
 uv tool install prism-ledger      # or: pipx install prism-ledger

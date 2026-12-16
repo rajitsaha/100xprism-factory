@@ -110,7 +110,7 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 - Python 3.11 or later
 - Git and the GitHub CLI, signed in with `gh auth login`
 - Claude Code
-- [100xPrism](https://github.com/rajitsaha/100xprism), which provides `100xprism init`: `npm install -g 100xprism && 100xprism install` (Node.js 18 or later)
+- Node.js 18 or later. `100xprism-factory install` installs the latest [100xPrism](https://github.com/rajitsaha/100xprism), which provides `100xprism init`.
 - A running Docker Engine, which `100xprism-factory install` checks
 - Linux only: bubblewrap (`apt install bubblewrap`). Workers run inside an OS sandbox, which is Seatbelt on macOS and bubblewrap on Linux.
 
@@ -131,6 +131,22 @@ Factory reads the token from `CLAUDE_CODE_OAUTH_TOKEN` (or `ANTHROPIC_API_KEY`) 
 
 `100xprism-factory install` reports the `git`, `gh`, and `claude` tools in its `tools` field, with a fix for each one that is missing. It still completes when a tool is missing, so you can fix the gaps and run it again.
 
+### One-time setup (recommended)
+
+Install Factory **once per machine, from your home folder**. It does not need a project or a Git repository. `100xprism-factory install` brings along the latest [100xPrism](https://github.com/rajitsaha/100xprism) and [prism-ledger](prism-ledger/README.md), so you do not install them separately. Database setup belongs to prism-ledger: `prism-ledger collect` creates the ledger schema on its first run.
+
+```bash
+cd ~                                             # run from your home folder; no project needed
+npm install -g 100xprism-factory@latest          # or: uv tool install --upgrade 100xprism-factory
+100xprism-factory install --database sqlite      # also installs/updates the latest 100xprism and prism-ledger
+export PATH="$HOME/.local/bin:$PATH"             # add to ~/.zshrc or ~/.bashrc so prism-ledger is found
+prism-ledger sources                             # confirms both SQLite sources were found
+prism-ledger collect                             # sets up and loads the ledger database; safe to repeat
+100xprism-factory dashboard --open               # integrated dashboard on http://127.0.0.1:8766/
+```
+
+To update everything later, run the same first three commands again. After that, `prism-ledger collect` brings the ledger up to date.
+
 ### Install
 
 Each release is published under the same version to three registries. Use one.
@@ -146,8 +162,8 @@ The [runbook](docs/RUNBOOK.md#1--install) covers installing from a checkout and 
 ### First run
 
 ```bash
-npm install -g 100xprism && 100xprism install   # once per machine, unless 100xPrism is installed
-100xprism-factory install             # once per machine
+cd ~ && 100xprism-factory install --database sqlite   # once per machine; also installs the latest 100xprism + prism-ledger
+prism-ledger collect                  # sets up the ledger database
 100xprism-factory --version           # prints {"status": "ok", "code": "version", "version": "0.3.0", …}
 cd /path/to/project
 100xprism init                        # configures this repo for 100xPrism
