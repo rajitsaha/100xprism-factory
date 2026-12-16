@@ -9,7 +9,7 @@
 
 A design for how engineering teams can adopt AI-assisted delivery, and a CLI that implements it. Start with a feature request in Claude Code, turn it into an approved plan, and follow the work through review, CI, and release evidence.
 
-**Current release: 0.1.3**, on [PyPI](https://pypi.org/project/100xprism-factory/), [npm](https://www.npmjs.com/package/100xprism-factory), and [GHCR](https://github.com/rajitsaha/100xprism-factory/pkgs/container/100xprism-factory). It ships the `100xprism-factory` CLI and the `/factory` Claude Code skill. [Install it](#setup-and-first-run), or see [what changed](CHANGELOG.md).
+**Current release: 0.2.0**, on [PyPI](https://pypi.org/project/100xprism-factory/), [npm](https://www.npmjs.com/package/100xprism-factory), and [GHCR](https://github.com/rajitsaha/100xprism-factory/pkgs/container/100xprism-factory). It ships the `100xprism-factory` CLI and the `/factory` Claude Code skill. [Install it](#setup-and-first-run), or see [what changed](CHANGELOG.md).
 
 **Read the story:** [Why I Built 100xPrism Factory: From Vibe Coding to an AI Software Factory](https://medium.com/@saha.rajit/why-i-built-100xprism-factory-from-vibe-coding-to-an-ai-software-factory-36e1a238ae51) explains the problem, the design, and why each task and review runs in its own Claude session.
 
@@ -139,7 +139,7 @@ Each release is published under the same version to three registries. Use one.
 |---|---|---|
 | PyPI | `pipx install 100xprism-factory` or `uv tool install 100xprism-factory` | The CLI in its own environment. This is the direct install. Both put the command in `~/.local/bin`; if that is not on `PATH`, run `uv tool update-shell` or `pipx ensurepath` and open a new terminal. `npx` installs nothing, so the skill cannot find the CLI after `npx 100xprism-factory install`: use `npm install -g` instead. With `pip install --user`, add the folder that `python3 -m site --user-base` prints, plus `/bin`, to `PATH`. `100xprism-factory install` reports the right fix in `tools` when the CLI is not on `PATH`. |
 | npm | `npm install -g 100xprism-factory` | A launcher that runs the matching PyPI version through `uvx`, or through `pipx run` when uv is absent. It needs Node 18 or later and one of uv or pipx on `PATH`. |
-| GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:0.1.3 --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, so it cannot run workers. Run epics from a PyPI or npm install. |
+| GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:0.2.0 --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, so it cannot run workers. Run epics from a PyPI or npm install. |
 
 The [runbook](docs/RUNBOOK.md#1--install) covers installing from a checkout and the optional PostgreSQL backend.
 
@@ -148,7 +148,7 @@ The [runbook](docs/RUNBOOK.md#1--install) covers installing from a checkout and 
 ```bash
 npm install -g 100xprism && 100xprism install   # once per machine, unless 100xPrism is installed
 100xprism-factory install             # once per machine
-100xprism-factory --version           # prints {"status": "ok", "code": "version", "version": "0.1.3", …}
+100xprism-factory --version           # prints {"status": "ok", "code": "version", "version": "0.2.0", …}
 cd /path/to/project
 100xprism init                        # configures this repo for 100xPrism
 100xprism-factory doctor --repo . --json
