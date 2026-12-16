@@ -66,7 +66,7 @@ def main(argv=None) -> int:
             for f in old:
                 f.unlink()
     elif a.cmd == "collect":
-        print(json.dumps(c.collect(_url())))
+        print(json.dumps(c.collect_with_retry(_url())))
     elif a.cmd == "dashboard":
         from .dashboard import serve
         serve(_url(), a.port)

@@ -31,7 +31,18 @@ The sources are opened **read-only** and are never modified.
    ```
 
    A password containing `@`, `:` or `/` must be URL-encoded (for example `@` as `%40`).
-   Supabase's direct `db.<ref>.supabase.co` host can need IPv6; use the session pooler if it won't connect.
+   Use Supabase's **Session pooler** URL (Supabase > Connect > Session pooler,
+   `postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres`).
+   The direct `db.<ref>.supabase.co` host is IPv6-only, so it fails on IPv4-only networks with
+   "No route to host".
+
+### If a sync fails
+
+`collect` retries connection failures three times (after 5 s, 30 s and 2 min) with a 15 s connect
+timeout, and prints the pooler hint when the host is unreachable. Each run is one transaction of
+idempotent upserts, so nothing is lost: the next hourly run re-sends whatever a failed run did not
+commit. Failed runs are recorded in `ledger.runs` with `status = 'failed'`, and the job logs to
+`~/.local/share/prism-ledger/collect.log`.
 
 ## Dashboard
 

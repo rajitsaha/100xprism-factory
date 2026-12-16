@@ -4,6 +4,10 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Fixed
+
+- prism-ledger: `collect` retries connection failures with backoff and a connect timeout, and says to use the Supabase Session pooler when the IPv6-only direct host is unreachable.
+
 ### Added
 
 - `prism-ledger/` (released separately as `prism-ledger-v0.1.0`): copies Factory and 100xprism token-economics usage into an external Postgres database (Supabase or Neon), with an append-only audit trail, daily SQLite snapshots, an hourly launchd job, and an interactive dashboard (`prism-ledger dashboard`) showing spend by day, model and task. Unknown costs stay NULL, never zero.

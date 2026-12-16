@@ -95,3 +95,37 @@ def test_dashboard_rejects_foreign_host():
         return conn.getresponse().status
     assert get(f"127.0.0.1:{port}") == 200
     assert get(f"evil.example:{port}") == 403
+
+
+def test_collect_retries_connection_failures_then_succeeds(monkeypatch, capsys):
+    psycopg = pytest.importorskip("psycopg")
+    calls, slept = [], []
+    def flaky(url):
+        calls.append(url)
+        if len(calls) < 3:
+            raise psycopg.OperationalError("connection failed: No route to host")
+        return {"ok": True}
+    monkeypatch.setattr(c, "collect", flaky)
+    assert c.collect_with_retry("postgresql://x", delays=(1, 2, 3), sleep=slept.append) == {"ok": True}
+    assert slept == [1, 2]
+    assert "Session pooler" in capsys.readouterr().err
+
+
+def test_collect_gives_up_after_last_retry(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    def down(url):
+        raise psycopg.OperationalError("timeout expired")
+    monkeypatch.setattr(c, "collect", down)
+    slept = []
+    with pytest.raises(psycopg.OperationalError):
+        c.collect_with_retry("postgresql://x", delays=(1, 2), sleep=slept.append)
+    assert slept == [1, 2]
+
+
+def test_collect_does_not_retry_data_errors(monkeypatch):
+    pytest.importorskip("psycopg")
+    def bad(url):
+        raise ValueError("bad row")
+    monkeypatch.setattr(c, "collect", bad)
+    with pytest.raises(ValueError):
+        c.collect_with_retry("postgresql://x", delays=(1,), sleep=lambda s: pytest.fail("slept"))
