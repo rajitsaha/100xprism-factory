@@ -135,6 +135,8 @@ class ProvisioningErrorTests(IsolatedTestCase):
             with self.assertRaises(Conflict) as caught:
                 pg._psycopg()
         self.assertEqual(caught.exception.code, "postgres_driver_missing")
+        self.assertIn(f"uv tool install --force '100xprism-factory[postgres]=={pg.__version__}'",
+                      caught.exception.message)
 
     def test_backend_config_and_switch_guard(self):
         from prism_factory import install

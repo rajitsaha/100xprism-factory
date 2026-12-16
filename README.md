@@ -185,6 +185,27 @@ prism-ledger collect                             # sets up and loads the ledger 
 
 To update everything later, run the same first three commands again. After that, `prism-ledger collect` brings the ledger up to date.
 
+#### Managed Postgres on macOS
+
+Install Factory with its Postgres extra before running setup:
+
+```bash
+cd ~
+uv tool install --upgrade '100xprism-factory[postgres]'
+export PATH="$HOME/.local/bin:$PATH"
+100xprism-factory install --database postgres
+```
+
+Keep `[postgres]` in the package spec when upgrading. If you see `postgres_driver_missing`, follow the error's `uv` command to restore the driver at your installed Factory version. For a persistent PATH update, run `uv tool update-shell` and open a new terminal.
+
+Factory's managed Postgres and prism-ledger's optional Postgres database serve different purposes. The integrated dashboard uses prism-ledger's configured history database or reads the local SQLite sources. It does not read Factory's managed Postgres database directly.
+
+#### Dashboard and Codex setup
+
+`100xprism-factory dashboard --open` reopens an existing integrated dashboard. To start a separate instance or work around a port occupied by another app, use `100xprism-factory dashboard --port 8767 --open`.
+
+For Codex sessions or the default Claude–Codex pair loop, run `npm install -g @openai/codex` and `codex login`. Check `command -v codex` in the shell that launches Factory if the installer reports Codex as missing.
+
 #### Remote data on Supabase (optional)
 
 There are two separate settings, and you can use either one or both:

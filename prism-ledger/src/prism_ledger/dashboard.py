@@ -5,9 +5,11 @@ Serves one HTML page and a JSON API on 127.0.0.1. It only runs SELECTs.
 
 from __future__ import annotations
 
+import errno
 import json
 from decimal import Decimal
 from datetime import date, datetime
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -112,6 +114,23 @@ def summary_or_local(pg_url: str | None, days, repo, fallback_local: bool) -> di
         return data
 
 
+def _dashboard_running(port: int) -> bool:
+    """Recognize the loopback dashboard, including instances from earlier releases."""
+    conn = HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        if response.status != 200 or response.getheader("Content-Type") != "text/html; charset=utf-8":
+            return False
+        page = response.read(128 * 1024)
+        return (b"<title>100xPrism dashboard</title>" in page and b'id="usage-detail"' in page
+                and b'id="work"' in page)
+    except (OSError, HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
 def serve(pg_url: str | None, port: int = 8766, fallback_local: bool = False, open_browser: bool = False) -> None:
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
@@ -144,13 +163,26 @@ def serve(pg_url: str | None, port: int = 8766, fallback_local: bool = False, op
                     return self._send(500, json.dumps({"error": type(exc).__name__}).encode(), "application/json")
             self._send(404, b"not found", "text/plain")
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    address = f"http://127.0.0.1:{port}/"
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        if fallback_local and _dashboard_running(port):
+            print(f"100xPrism dashboard is already running at {address}")
+            if open_browser:
+                import webbrowser
+                webbrowser.open(address)
+            return
+        raise SystemExit(f"Dashboard port {port} is already in use. Choose another with --port.") from None
     where = "Postgres" if pg_url else "this machine's local data"
     print(f"prism-ledger dashboard on http://127.0.0.1:{port}/ from {where}  (Ctrl-C to stop)")
     if open_browser:
         import webbrowser
         webbrowser.open(f"http://127.0.0.1:{port}/")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    with httpd:
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
