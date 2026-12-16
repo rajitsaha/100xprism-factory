@@ -11,6 +11,8 @@ import json
 import os
 import socket
 import sqlite3
+import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -135,6 +137,39 @@ def snapshot(dest: Path) -> list[Path]:
     return written
 
 
+RETRY_DELAYS = (5, 30, 120)  # seconds between attempts after a connection failure
+CONNECT_TIMEOUT = 15
+IPV6_HINT = (
+    "The database host is unreachable. Supabase's direct host (db.<ref>.supabase.co) is IPv6-only; "
+    "on an IPv4-only network use the Session pooler URL from Supabase > Connect "
+    "(aws-0-<region>.pooler.supabase.com:5432) in PRISM_LEDGER_DATABASE_URL."
+)
+
+
+def collect_with_retry(pg_url: str, delays=RETRY_DELAYS, sleep=time.sleep) -> dict:
+    """Run :func:`collect`, retrying when the connection fails.
+
+    A run is one transaction and every write is an idempotent upsert, so a retry
+    (or the next scheduled run) re-sends whatever a failed attempt did not commit.
+    Only connection-level errors are retried; data errors raise immediately.
+    """
+    import psycopg
+
+    for attempt, delay in enumerate((*delays, None), start=1):
+        try:
+            return collect(pg_url)
+        except psycopg.OperationalError as exc:
+            text = str(exc)
+            if "No route to host" in text or "Network is unreachable" in text:
+                print(IPV6_HINT, file=sys.stderr)
+            if delay is None:
+                raise
+            print(f"prism-ledger: connection failed (attempt {attempt}): {text.splitlines()[0] if text else exc!r}; "
+                  f"retrying in {delay}s", file=sys.stderr)
+            sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def collect(pg_url: str) -> dict:
     import psycopg
     from psycopg.types.json import Jsonb
@@ -150,7 +185,7 @@ def collect(pg_url: str) -> dict:
     h = host()
     schema = (Path(__file__).parent / "schema.sql").read_text()
     seen = changed = 0
-    with psycopg.connect(pg_url) as pg:
+    with psycopg.connect(pg_url, connect_timeout=CONNECT_TIMEOUT) as pg:
         pg.execute(schema)
         run_id = pg.execute("INSERT INTO ledger.runs (host) VALUES (%s) RETURNING id", (h,)).fetchone()[0]
         pg.commit()

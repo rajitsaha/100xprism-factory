@@ -4,6 +4,10 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Fixed
+
+- prism-ledger: `collect` retries connection failures with backoff and a connect timeout, and says to use the Supabase Session pooler when the IPv6-only direct host is unreachable.
+
 ### Added
 
 - `100xprism-factory install` now reports whether `100xprism-factory` itself is on `PATH`, with the fix for how it was installed: `uv tool update-shell`, `pipx ensurepath`, the exact `export PATH=…` line for a pip or venv script folder, or `npm install -g` after `npx`. The `/factory` skill calls the CLI by name.
