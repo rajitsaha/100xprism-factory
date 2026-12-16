@@ -97,6 +97,42 @@ def test_dashboard_rejects_foreign_host():
     assert get(f"evil.example:{port}") == 403
 
 
+@pytest.mark.parametrize("existing_dashboard", [True, False])
+def test_dashboard_port_collision(existing_dashboard, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    import webbrowser
+    from prism_ledger import dashboard
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(dashboard.PAGE.read_bytes() if existing_dashboard else b"other app")
+
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as existing:
+        thread = Thread(target=existing.serve_forever)
+        thread.start()
+        try:
+            port = existing.server_port
+            if existing_dashboard:
+                dashboard.serve(None, port, fallback_local=True, open_browser=True)
+                assert opened == [f"http://127.0.0.1:{port}/"]
+                with pytest.raises(SystemExit, match="already in use"):
+                    dashboard.serve("postgresql://unused", port, open_browser=True)
+                assert len(opened) == 1
+            else:
+                with pytest.raises(SystemExit, match="already in use. Choose another with --port"):
+                    dashboard.serve(None, port, fallback_local=True, open_browser=True)
+                assert opened == []
+        finally:
+            existing.shutdown()
+            thread.join()
+
+
 def test_collect_retries_connection_failures_then_succeeds(monkeypatch, capsys):
     psycopg = pytest.importorskip("psycopg")
     calls, slept = [], []

@@ -29,7 +29,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
-from . import paths
+from . import __version__, paths
 from .errors import Conflict
 
 PG_IMAGE = "postgres:16-alpine"
@@ -48,7 +48,9 @@ def _psycopg():
         import psycopg  # type: ignore
     except ImportError as exc:
         raise Conflict("postgres_driver_missing", "PostgreSQL support needs psycopg: "
-                       "`pipx inject 100xprism-factory 'psycopg[binary]'` (or `pip install '100xprism-factory[postgres]'`).") from exc
+                       f"For uv: `uv tool install --force '100xprism-factory[postgres]=={__version__}'`. "
+                       "For pipx: `pipx inject 100xprism-factory 'psycopg[binary]'`. "
+                       "For pip: `pip install '100xprism-factory[postgres]'`.") from exc
     return psycopg
 
 
