@@ -7,9 +7,11 @@ This runbook takes one feature from intake to a verified staging release and a r
 Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login`), Claude Code, [100xPrism](https://github.com/rajitsaha/100xprism) (Node.js 18+, for `100xprism init`), and a running Docker Engine. Workers run inside an OS sandbox, Seatbelt on macOS or bubblewrap on Linux (`apt install bubblewrap`).
 
 ```bash
-npm install -g 100xprism && 100xprism install   # unless 100xPrism is installed; provides `100xprism init`
-pipx install 100xprism-factory       # the released version, from PyPI
-100xprism-factory install            # /factory skill + SQLite schema, after a Docker check
+cd ~                                 # once per machine, from your home folder
+npm install -g 100xprism-factory@latest   # or: pipx install 100xprism-factory
+100xprism-factory install --database sqlite   # /factory skill + SQLite schema; also installs the latest 100xprism and prism-ledger
+export PATH="$HOME/.local/bin:$PATH"  # put this in your shell profile
+prism-ledger collect                 # sets up and loads the ledger database
 cd /path/to/project && 100xprism init
 100xprism-factory doctor --repo . --json
 ```
@@ -42,6 +44,16 @@ PostgreSQL is optional. Install the extra (see the table above), then run one of
 100xprism-factory install --database postgres                         # Factory-managed Compose service
 FACTORY_DATABASE_URL=postgresql://… 100xprism-factory install --database postgres   # a configured server
 ```
+
+**Supabase.** Use the Session pooler URL (Supabase > Connect > Session pooler), with `sslmode=require` and a URL-encoded password. The direct `db.<ref>.supabase.co` host only works on IPv6 networks. Export the variable in your shell profile so later commands reach the same server:
+
+```bash
+uv tool install --upgrade '100xprism-factory[postgres]'
+export FACTORY_DATABASE_URL='postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require'
+100xprism-factory install --database postgres
+```
+
+To keep Factory on SQLite and send only long-term history to Supabase, configure prism-ledger instead (`PRISM_LEDGER_DATABASE_URL` in `~/.config/prism-ledger/.env`, then `prism-ledger collect`). See the [prism-ledger README](../prism-ledger/README.md).
 
 ## 2 · Intake and the plan
 
