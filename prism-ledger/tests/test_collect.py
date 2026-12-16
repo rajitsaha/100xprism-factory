@@ -129,3 +129,78 @@ def test_collect_does_not_retry_data_errors(monkeypatch):
     monkeypatch.setattr(c, "collect", bad)
     with pytest.raises(ValueError):
         c.collect_with_retry("postgresql://x", delays=(1,), sleep=lambda s: pytest.fail("slept"))
+
+
+def _local_env(tmp_path, monkeypatch, host):
+    _factory(tmp_path / "f.db")
+    monkeypatch.setenv("FACTORY_SQLITE_PATH", str(tmp_path / "f.db"))
+    monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tmp_path / "missing.db"))
+    monkeypatch.setenv("PRISM_LEDGER_HOST", host)
+
+
+def test_local_summary_needs_no_postgres(tmp_path, monkeypatch):
+    from prism_ledger.dashboard import summary
+    _local_env(tmp_path, monkeypatch, "local")
+    s = summary(None, None, None)
+    assert s["source"] == "local" and s["runs"] == []
+    assert s["kpi"]["known_cost_usd"] == 1.5
+    assert s["kpi"]["unknown_cost_invocations"] == 1          # unknown cost is never counted as 0
+    task = next(r for r in s["by_task"] if r["task"] == "TASK-5")
+    assert (task["epic"], task["issue"], task["cost_usd"], task["unknown"]) == ("EPIC-1", 431, 1.5, 1)
+    assert s["work"][0]["epic"] == "EPIC-1" and s["work"][0]["tasks"] == 1
+
+
+def test_local_and_postgres_summaries_agree(tmp_path, monkeypatch, pg_url):
+    from prism_ledger.dashboard import summary
+    import psycopg
+    _local_env(tmp_path, monkeypatch, "parity")
+    c.collect(pg_url)  # creates the schema
+    with psycopg.connect(pg_url) as pg:  # the dashboard sums every host; keep only this one
+        pg.execute("DELETE FROM ledger.raw_rows WHERE host <> 'parity'")
+        pg.execute("DELETE FROM ledger.session_usage WHERE host <> 'parity'")
+    local, pg = summary(None, None, "github.com/o/r"), summary(pg_url, None, "github.com/o/r")
+    for key in ("kpi", "by_day", "by_task", "by_model", "work"):
+        assert local[key] == pg[key], key
+
+
+def test_unknown_cost_task_stays_unknown():
+    from prism_ledger import model
+    factory = [("h", "usage", {"invocation_id": "I", "repo_id": 1, "cost_source": "unknown", "first_at": "2026-12-01T00:00:00Z"}),
+               ("h", "usage_fields", {"invocation_id": "I", "field": "cost_usd", "value": "9"})]
+    s = model.summarize(model.usage_rows(factory), [], [], [], None, None)
+    assert s["by_task"][0]["cost_usd"] is None and s["kpi"]["known_cost_usd"] == 0
+
+
+def test_days_filter_and_work_progress():
+    from datetime import datetime, timezone
+    from prism_ledger import model
+    now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+    factory = [("h", "repos", {"id": 1, "canonical": "github.com/o/r"}),
+               ("h", "epics", {"id": 1, "repo_id": 1, "epic_id": "EPIC-1", "title": "t", "status": "approved", "updated_at": "x"}),
+               ("h", "tasks", {"id": 1, "epic_pk": 1, "state": "verified"}),
+               ("h", "tasks", {"id": 2, "epic_pk": 1, "state": "running"}),
+               ("h", "tasks", {"id": 3, "epic_pk": 1, "state": "cancelled"}),
+               ("h", "tasks", {"id": 4, "epic_pk": 1, "state": "verified", "removed_rev": 2}),
+               ("h", "usage", {"invocation_id": "old", "repo_id": 1, "first_at": "2026-10-01T00:00:00Z"}),
+               ("h", "usage", {"invocation_id": "new", "repo_id": 1, "first_at": "2026-12-15T00:00:00Z"})]
+    sessions = [{"host": "h", "session_key": "s", "day": "2026-12-15", "model": "m", "input_tokens": 1, "output_tokens": 2,
+                 "cache_read_tokens": 0, "cache_creation_tokens": 0},
+                {"host": "h", "session_key": "s", "day": "2026-01-01", "model": "m", "input_tokens": 5, "output_tokens": 0,
+                 "cache_read_tokens": 0, "cache_creation_tokens": 0}]
+    s = model.summarize(model.usage_rows(factory), sessions, model.work_rows(factory), [], 30, None, now=now)
+    assert s["kpi"]["invocations"] == 1
+    assert [r["tokens"] for r in s["sessions"]] == [3]
+    w = s["work"][0]
+    assert (w["tasks"], w["done"], w["open"], w["stopped"]) == (3, 1, 1, 1)
+
+
+def test_auto_mode_falls_back_to_local_when_postgres_is_down(tmp_path, monkeypatch):
+    from prism_ledger import dashboard
+    _local_env(tmp_path, monkeypatch, "fb")
+    def down(url):
+        raise OSError("unreachable")
+    monkeypatch.setattr(dashboard, "load_postgres", down)
+    s = dashboard.summary_or_local("postgresql://x", None, None, fallback_local=True)
+    assert s["source"] == "local" and "Postgres unavailable" in s["fallback"]
+    with pytest.raises(OSError):
+        dashboard.summary_or_local("postgresql://x", None, None, fallback_local=False)

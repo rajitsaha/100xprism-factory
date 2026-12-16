@@ -4,6 +4,12 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Added
+
+- `100xprism-factory install` installs or updates the companion tools: 100xprism (`npm install -g 100xprism@latest`, then `100xprism install --no-open`) and prism-ledger (`uv tool install --upgrade prism-ledger`, or pipx). Each is reported under `companions` with a fix when it fails; none can fail the install. `--no-companions` skips them.
+- `100xprism-factory dashboard` with no epic opens the integrated dashboard: Factory work by epic and task state, spend by day, model and task, and Claude session tokens, in one page.
+- prism-ledger 0.2.0: the dashboard reads this machine's SQLite files when no Postgres URL is set, and falls back to them when Postgres is unreachable. A new Factory work panel shows every epic's tasks by state. `prism-ledger --version`, `dashboard --open` and `--source`. prism-ledger is published to PyPI from `prism-ledger-v*` tags, and CI runs its tests.
+
 ### Released separately
 
 - prism-ledger 0.1.1 (`prism-ledger-v0.1.1`): `collect` retries connection failures and points to the Supabase Session pooler when the IPv6-only direct host is unreachable.

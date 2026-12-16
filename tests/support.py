@@ -73,7 +73,8 @@ class IsolatedTestCase(unittest.TestCase):
             FACTORY_CLAUDE_CREDENTIALS_FILE=None,
             ANTHROPIC_API_KEY=None,
             CLAUDE_CODE_OAUTH_TOKEN=None,
-            FACTORY_LAUNCHER="headless",  # `--launcher auto` must never open real iTerm2 windows in tests
+            FACTORY_LAUNCHER="headless",
+            FACTORY_COMPANIONS="off",  # never run npm or uv against the real machine in tests  # `--launcher auto` must never open real iTerm2 windows in tests
         )
         self._env.__enter__()
         self.set_docker(self.docker)

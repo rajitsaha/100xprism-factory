@@ -11,7 +11,16 @@ Both tools keep their data in local SQLite files that a reinstall, `cleanup`, or
 
 The sources are opened **read-only** and are never modified.
 
-## Setup
+## Install
+
+`100xprism-factory install` installs and updates prism-ledger for you. To install it on its own:
+
+```sh
+uv tool install prism-ledger      # or: pipx install prism-ledger
+prism-ledger dashboard --open     # works right away from this machine's data, no database needed
+```
+
+## Setup (optional: keep history in Postgres)
 
 1. Create a free Supabase or Neon project and copy its Postgres connection string (`sslmode=require`).
 2. Save the connection string:
@@ -46,7 +55,10 @@ commit. Failed runs are recorded in `ledger.runs` with `status = 'failed'`, and 
 
 ## Dashboard
 
-`prism-ledger dashboard [--port 8766]` serves a read-only page on `127.0.0.1`. It runs only SELECT queries and refreshes every minute.
+`prism-ledger dashboard [--port 8766] [--open] [--source auto|postgres|local]` serves one read-only page on `127.0.0.1` for Factory work, spend and Claude session tokens. `100xprism-factory dashboard` with no epic opens the same page. It refreshes every minute.
+
+- **Where the data comes from:** with `auto` (the default) it reads the Postgres ledger when `PRISM_LEDGER_DATABASE_URL` is set, and this machine's SQLite files otherwise. If Postgres cannot be reached it falls back to the local files and says so on the page. Both sources go through the same code, so they show the same numbers.
+- **Factory work:** every epic with its tasks by state (done, open, stopped) and a progress bar.
 
 - **Totals:** known spend, sessions with unknown cost, sessions and tasks, tokens, agent time, and cost per task.
 - **Factory spend per day:** stacked by worker and reviewer, with a hover breakdown and a table view.

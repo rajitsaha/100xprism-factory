@@ -21,6 +21,15 @@ def _load_env() -> None:
                 os.environ.setdefault(k.strip(), v.strip())
 
 
+def _version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("prism-ledger")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def _url() -> str:
     url = os.environ.get("PRISM_LEDGER_DATABASE_URL")
     if not url:
@@ -35,6 +44,7 @@ REPORT = """SELECT repo, epic, task, issue, invocations, round(known_cost_usd, 4
 def main(argv=None) -> int:
     _load_env()
     p = argparse.ArgumentParser(prog="prism-ledger")
+    p.add_argument("--version", action="version", version=_version())
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("collect", help="Copy factory and token-economics data into Postgres")
     s = sub.add_parser("snapshot", help="Write dated read-only copies of both SQLite sources")
@@ -46,6 +56,9 @@ def main(argv=None) -> int:
     sub.add_parser("sources", help="Show which source databases were found")
     d = sub.add_parser("dashboard", help="Serve the interactive dashboard on 127.0.0.1")
     d.add_argument("--port", type=int, default=8766)
+    d.add_argument("--source", choices=("auto", "postgres", "local"), default="auto",
+                   help="auto: Postgres when PRISM_LEDGER_DATABASE_URL is set, else this machine's SQLite files")
+    d.add_argument("--open", action="store_true", help="Open the dashboard in the browser")
     a = p.parse_args(argv)
 
     if a.cmd == "sources":
@@ -69,7 +82,12 @@ def main(argv=None) -> int:
         print(json.dumps(c.collect_with_retry(_url())))
     elif a.cmd == "dashboard":
         from .dashboard import serve
-        serve(_url(), a.port)
+        url = os.environ.get("PRISM_LEDGER_DATABASE_URL")
+        if a.source == "postgres":
+            url = _url()
+        elif a.source == "local":
+            url = None
+        serve(url, a.port, fallback_local=a.source == "auto", open_browser=a.open)
     elif a.cmd == "report":
         import psycopg
         with psycopg.connect(_url()) as pg:
