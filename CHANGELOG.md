@@ -4,6 +4,10 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Released separately
+
+- prism-ledger 0.1.1 (`prism-ledger-v0.1.1`): `collect` retries connection failures and points to the Supabase Session pooler when the IPv6-only direct host is unreachable.
+
 ## [0.2.0] - 2026-12-16
 
 ### Fixed

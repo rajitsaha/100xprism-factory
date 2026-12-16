@@ -1,6 +1,6 @@
 [project]
 name = "prism-ledger"
-version = "0.1.0"
+version = "0.1.1"
 description = "Durable cost and audit ledger for 100xprism and 100xprism-factory"
 requires-python = ">=3.11"
 dependencies = ["psycopg[binary]>=3.2"]
