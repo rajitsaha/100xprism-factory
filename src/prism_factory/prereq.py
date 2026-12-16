@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 
 from .errors import Conflict
@@ -71,7 +72,40 @@ TOOL_HINTS = {
         "Anthropic's setup guide also covers installing without npm: "
         "https://support.claude.com/en/articles/14552382-your-first-day-in-claude-code"
     ),
+    # The /factory skill calls the CLI by name, so it must be on PATH too.
+    # The hint depends on how the CLI was installed: see cli_path_hint.
+    "100xprism-factory": None,
 }
+
+
+CLI_NAME = "100xprism-factory"
+
+
+def cli_path_hint(env=None, argv0=None) -> str:
+    """How to put the factory CLI on PATH, for the way it was launched.
+
+    uv, pipx and ``pip install --user`` put the command in a folder a fresh
+    shell often lacks (``~/.local/bin``, ``~/Library/Python/3.x/bin``, a venv's
+    ``bin``). ``npx`` runs it from a temporary cache and installs nothing.
+    """
+    env = os.environ if env is None else env
+    argv0 = sys.argv[0] if argv0 is None else argv0
+    why = f" The /factory skill calls `{CLI_NAME}` by name."
+    if env.get("npm_command") == "exec" or "_npx" in env.get("npm_execpath", "") + argv0:
+        return f"npx runs {CLI_NAME} without installing it. Run `npm install -g {CLI_NAME}`, then `{CLI_NAME} install`." + why
+    bin_dir = os.path.dirname(os.path.abspath(argv0)) if argv0 and os.path.basename(argv0) == CLI_NAME else None
+    path_dirs = [os.path.normpath(d) for d in env.get("PATH", "").split(os.pathsep) if d]
+    if bin_dir and os.path.normpath(bin_dir) not in path_dirs:
+        return (
+            f"Add {bin_dir} to PATH: `echo 'export PATH=\"{bin_dir}:$PATH\"' >> ~/.zshrc` "
+            "(or ~/.bashrc), then open a new terminal. uv and pipx users can run "
+            "`uv tool update-shell` or `pipx ensurepath` instead." + why
+        )
+    return (
+        "Put the CLI on PATH: `uv tool update-shell` (uv), `pipx ensurepath` (pipx), "
+        "or add pip's script folder (`python3 -m site --user-base`, plus /bin) to PATH, "
+        "then open a new terminal." + why
+    )
 
 
 def check_tools(which=shutil.which) -> list[dict]:
@@ -83,6 +117,8 @@ def check_tools(which=shutil.which) -> list[dict]:
     rows = []
     for name, hint in TOOL_HINTS.items():
         found = which(name)
+        if not found and name == CLI_NAME:
+            hint = cli_path_hint()
         rows.append({"name": name, "ok": bool(found), "path": found, "hint": None if found else hint})
     return rows
 

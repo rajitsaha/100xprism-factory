@@ -6,6 +6,7 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ### Added
 
+- `100xprism-factory install` now reports whether `100xprism-factory` itself is on `PATH`, with the fix for how it was installed: `uv tool update-shell`, `pipx ensurepath`, the exact `export PATH=…` line for a pip or venv script folder, or `npm install -g` after `npx`. The `/factory` skill calls the CLI by name.
 - `prism-ledger/` (released separately as `prism-ledger-v0.1.0`): copies Factory and 100xprism token-economics usage into an external Postgres database (Supabase or Neon), with an append-only audit trail, daily SQLite snapshots, an hourly launchd job, and an interactive dashboard (`prism-ledger dashboard`) showing spend by day, model and task. Unknown costs stay NULL, never zero.
 
 ### Documentation
