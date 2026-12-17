@@ -43,6 +43,8 @@ MESSAGES = {  # the only texts a redirect can ask a page to show
     "bad-login": "Email or password is incorrect, or the email is not confirmed yet.",
     "bad-captcha": "Please complete the check and try again.",
     "expired": "That link has expired. Try again.",
+    "confirmed": "Your email is confirmed. Sign in to continue.",
+    "other-browser": "Open the reset link in the browser where you asked for it, or ask for a new one.",
     "session-ended": "Your session ended. Sign in again.",
     "password-set": "Your password is updated.",
     "weak-password": "Use at least 12 characters, with letters and numbers.",
@@ -80,6 +82,12 @@ class Portal:
         self.cookie = "__Host-prism_session" if cfg.secure else "prism_session"
         self.form_cookie = "__Host-prism_form" if cfg.secure else "prism_form"
         self.pkce_cookie = "__Host-prism_pkce" if cfg.secure else "prism_pkce"
+        self.reset_cookie = "__Host-prism_reset" if cfg.secure else "prism_reset"
+
+    def reset_mark(self, email: str) -> str:
+        """Binds a password-reset link to the browser that asked for it (and to that email)."""
+        return hmac.new(self.cfg.token_pepper.encode(), b"reset:" + email.strip().lower().encode(),
+                        hashlib.sha256).hexdigest()
 
     # ------------------------------------------------------------------ plumbing
     def headers(self, response: Response, turnstile: bool = False, cache: bool = False) -> Response:
@@ -108,9 +116,12 @@ class Portal:
 
     def ip(self, request: Request) -> str:
         if self.cfg.trust_proxy:
+            for name in ("x-vercel-forwarded-for", "x-real-ip"):  # set by the platform, not the client
+                if request.headers.get(name):
+                    return request.headers[name].split(",")[0].strip()[:64]
             forwarded = request.headers.get("x-forwarded-for", "")
-            if forwarded:
-                return forwarded.split(",")[0].strip()[:64]
+            if forwarded:  # the rightmost entry is the one the trusted proxy added
+                return forwarded.split(",")[-1].strip()[:64]
         return (request.client.host if request.client else "")[:64]
 
     def set_cookie(self, response: Response, name: str, value: str, max_age: int) -> None:
@@ -237,12 +248,18 @@ class Portal:
             return None, self.error(403, "admin_only")
         return scope, None
 
-    def audit_view(self, pg, s: dict, scope: str | None) -> None:
+    def audit_view(self, pg, s: dict, scope: str | None):
+        """Record an admin view; returns the key to mark once the transaction has committed."""
         if scope is None:
-            return
+            return None
         key = (s["token"], scope)
         if time.monotonic() - self.viewed.get(key, -1e9) > VIEW_AUDIT_SECONDS:
             pg.execute("SELECT ledger.audit_admin_view(%s)", (scope,))
+            return key
+        return None
+
+    def mark_viewed(self, key) -> None:
+        if key is not None:
             self.viewed[key] = time.monotonic()
 
 
@@ -347,13 +364,15 @@ def build(cfg: _config.Config | None = None, db: DB | None = None, auth: supabas
         form = await request.form()
         if not P.form_ok(request, form):
             return P.redirect("/reset-password?m=error")
+        email = str(form.get("email", "")).strip()
         try:
-            await run(P.auth.recover, str(form.get("email", "")).strip(), form.get("cf-turnstile-response"),
-                      f"{P.cfg.base_url}/auth/confirm")
+            await run(P.auth.recover, email, form.get("cf-turnstile-response"), f"{P.cfg.base_url}/auth/confirm")
         except supabase.AuthError as exc:
             if "captcha" in exc.code:
                 return P.redirect("/reset-password?m=bad-captcha")
-        return P.redirect("/sign-in?m=reset-sent")
+        response = P.redirect("/sign-in?m=reset-sent")
+        P.set_cookie(response, P.reset_cookie, P.reset_mark(email), 3600)
+        return response
 
     async def confirm(request):
         """Email links (Supabase template: {{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=…)."""
@@ -361,12 +380,23 @@ def build(cfg: _config.Config | None = None, db: DB | None = None, auth: supabas
         token_hash = request.query_params.get("token_hash", "")
         if kind not in ("email", "signup", "recovery") or not token_hash:
             return P.redirect("/sign-in?m=expired")
+        if kind == "recovery" and not request.cookies.get(P.reset_cookie):
+            return P.redirect("/sign-in?m=other-browser")  # before the link is used up
         try:
             tokens = await run(P.auth.verify, token_hash, kind)
         except supabase.AuthError:
             return P.redirect("/sign-in?m=expired")
+        if kind != "recovery":
+            # Confirming an address never signs anyone in: a link someone else sent cannot put this
+            # browser into their account (and a machine approved here would upload to it).
+            return P.redirect("/sign-in?m=confirmed")
+        user = await run(P.auth.user, tokens["access_token"])
+        if not hmac.compare_digest(request.cookies.get(P.reset_cookie, ""), P.reset_mark(user.get("email") or "")):
+            await run(P.auth.logout, tokens["access_token"])
+            return P.redirect("/sign-in?m=other-browser")
         response, state = await run(P.start_session, tokens)
-        if kind == "recovery" and state["status"] == "active":
+        P.clear_cookie(response, P.reset_cookie)
+        if state["status"] == "active":
             response.headers["location"] = "/new-password"
         return response
 
@@ -510,11 +540,12 @@ def build(cfg: _config.Config | None = None, db: DB | None = None, auth: supabas
 
     def _read(request, s, scope, fn, *args):
         with P.db.member(s["uid"], s["aal"], scope) as pg:
-            P.audit_view(pg, s, scope)
+            viewed = P.audit_view(pg, s, scope)
             key = (s["uid"], scope, fn.__name__, args, data.version(pg))
             cached = P.cache.get(key)
             if cached is None:
                 cached = P.cache.put(key, fn(pg, *args))
+        P.mark_viewed(viewed)  # only after the audit row committed
         return {**cached, "viewing": scope or "me"}
 
     async def summary(request):
@@ -555,16 +586,18 @@ def build(cfg: _config.Config | None = None, db: DB | None = None, auth: supabas
 
         def load():
             with P.db.member(s["uid"], s["aal"], scope) as pg:
-                P.audit_view(pg, s, scope)
+                viewed = P.audit_view(pg, s, scope)
                 devices = [dict(zip(("id", "owner", "name", "os", "cli_version", "created_at", "last_used_at",
                                      "last_ip", "revoked_at"), r, strict=True)) for r in pg.execute(
                     """SELECT id, user_id::text, name, os, cli_version, created_at, last_used_at, last_ip, revoked_at
                        FROM ledger.devices ORDER BY created_at DESC""")]
-                if scope is None:
-                    devices = [d for d in devices if d["owner"] == s["uid"]]
+                wanted = s["uid"] if scope is None else None if scope == "all" else scope
+                if wanted is not None:  # one person's machines: theirs only, as audited
+                    devices = [d for d in devices if d["owner"] == wanted]
                 seen = [dict(zip(("owner", "host", "source", "last_seen"), r, strict=True)) for r in pg.execute(
                     """SELECT owner_id::text, host, source, max(last_seen) FROM ledger.sources_seen
                        GROUP BY 1, 2, 3 ORDER BY 4 DESC""")]
+            P.mark_viewed(viewed)
             return {"devices": devices, "uploads": seen, "viewing": scope or "me"}
 
         return P.json(await run(load))

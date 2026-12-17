@@ -245,6 +245,9 @@ def test_sign_up_pending_approval_and_member_isolation(env, portal, monkeypatch)
     assert client.get("/auth/confirm?type=signup&token_hash=nope").headers["location"] == "/sign-in?m=expired"
     assert client.get("/auth/confirm?type=weird&token_hash=x").headers["location"] == "/sign-in?m=expired"
     r = client.get("/auth/confirm?type=signup&token_hash=confirm-b@example.com")
+    # Confirming never signs in: a link someone else sent cannot put this browser into their account.
+    assert r.headers["location"] == "/sign-in?m=confirmed" and app.state.portal.cookie not in client.cookies
+    client, r = sign_in(app, "b@example.com", "long-enough-123")
     assert r.headers["location"] == "/pending"
     assert "email=b@example.com" in client.get("/pending").text
     assert client.get("/", ).headers["location"] == "/pending"
@@ -329,9 +332,19 @@ def test_reset_and_new_password(portal):
         "location"] == "/reset-password?m=error"
     assert client.post("/auth/reset", data={"email": "admin@example.com", "form": form, "cf-turnstile-response": "bad"},
                        headers=ORIGIN).headers["location"] == "/reset-password?m=bad-captcha"
-    for email in ("admin@example.com", "nobody@example.com"):  # the same answer either way
+    for email in ("nobody@example.com", "admin@example.com"):  # the same answer either way
         assert client.post("/auth/reset", data={"email": email, "form": form}, headers=ORIGIN).headers[
             "location"] == "/sign-in?m=reset-sent"
+    # The link works only in the browser that asked for it, and only for that email.
+    other = TestClient(app, base_url=BASE, follow_redirects=False)
+    assert other.get("/auth/confirm?type=recovery&token_hash=reset-admin@example.com").headers[
+        "location"] == "/sign-in?m=other-browser"  # refused before the link is used up
+    asked_for_b = TestClient(app, base_url=BASE, follow_redirects=False)
+    asked_for_b.cookies.set(app.state.portal.reset_cookie, app.state.portal.reset_mark("b@example.com"))
+    auth.links["reset-again"] = OWNER
+    assert asked_for_b.get("/auth/confirm?type=recovery&token_hash=reset-again").headers[
+        "location"] == "/sign-in?m=other-browser"
+    assert auth.logged_out and app.state.portal.cookie not in asked_for_b.cookies  # its session is revoked
     r = client.get("/auth/confirm?type=recovery&token_hash=reset-admin@example.com")
     assert r.headers["location"] == "/new-password"
     page = client.get("/new-password").text
@@ -535,3 +548,49 @@ def test_config_from_environment():
                             ({"PORTAL_TOKEN_PEPPER": "short"}, "PEPPER")):
         with pytest.raises(config.ConfigError, match=message):
             config.load({**good, **broken})
+
+
+def test_machine_scope_client_ip_and_audit_marker(portal):
+    import dataclasses
+
+    from starlette.requests import Request
+    app, auth, ledger = portal
+    admin, csrf = admin_client(app)
+    other = str(uuid.uuid4())
+    with DB(ledger).login() as pg:  # the owner's URL: another member with a machine
+        pg.execute("INSERT INTO ledger.members (user_id, email, provider, role, status) "
+                   "VALUES (%s, 'o@example.com', 'email', 'user', 'active')", (other,))
+        pg.execute("INSERT INTO ledger.devices (id, user_id, name, token_hmac) VALUES ('d-other', %s, 'their-mac', 'x'),"
+                   " ('d-mine', %s, 'my-mac', 'y')", (other, OWNER))
+    names = lambda scope: sorted(d["name"] for d in admin.get(f"/api/machines?scope={scope}").json()["devices"])  # noqa: E731
+    assert names("me") == ["my-mac"] and names(other) == ["their-mac"] and names("all") == ["my-mac", "their-mac"]
+
+    # A view is marked as recorded only once its audit row committed.
+    P = app.state.portal
+    P.viewed.clear()
+
+    def boom(*a):
+        raise RuntimeError("read failed")
+    real = portal_app.data.sessions
+    portal_app.data.sessions = boom
+    try:
+        with pytest.raises(RuntimeError):
+            admin.get(f"/api/sessions?scope={other}")
+    finally:
+        portal_app.data.sessions = real
+    assert not P.viewed  # rolled back: not marked
+    admin.get(f"/api/sessions?scope={other}")
+    audit = admin.get("/api/admin/audit").json()["audit"]
+    assert [a["target"] for a in audit if a["action"] == "admin.view"].count(other) == 2  # machines, then sessions
+
+    # Behind the platform's proxy, the client IP comes from what the proxy set, never the client's own claim.
+    proxied = portal_app.Portal(dataclasses.replace(P.cfg, trust_proxy=True), P.db, auth)
+
+    def ip(*headers):
+        return proxied.ip(Request({"type": "http", "client": ("10.0.0.1", 1),
+                                   "headers": [(k.encode(), v.encode()) for k, v in headers]}))
+    assert ip(("x-forwarded-for", "6.6.6.6, 1.2.3.4")) == "1.2.3.4"
+    assert ip(("x-forwarded-for", "6.6.6.6"), ("x-real-ip", "5.5.5.5")) == "5.5.5.5"
+    assert ip(("x-vercel-forwarded-for", "4.4.4.4"), ("x-real-ip", "5.5.5.5")) == "4.4.4.4"
+    assert ip() == "10.0.0.1" and P.ip(Request({"type": "http", "client": ("10.0.0.2", 1), "headers": [
+        (b"x-forwarded-for", b"6.6.6.6")]})) == "10.0.0.2"  # not behind a proxy: headers ignored

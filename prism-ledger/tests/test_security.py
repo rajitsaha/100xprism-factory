@@ -98,8 +98,8 @@ def test_admin_scope_needs_a_second_factor_and_is_explicit(env, ledger, portal, 
     with member(portal, OWNER, aal="aal2", scope="all") as pg:
         assert {r[0] for r in pg.execute(owners)} == {OWNER, B}
         assert len({r[0] for r in pg.execute("SELECT repo FROM ledger.factory_usage")}) == 2
-    with member(portal, OWNER, aal="aal2", scope=B) as pg:
-        assert {r[0] for r in pg.execute(owners)} == {OWNER, B}
+    with member(portal, OWNER, aal="aal2", scope=B) as pg:  # one member: theirs only, not mixed with the admin's
+        assert {r[0] for r in pg.execute(owners)} == {B}
     with member(portal, B, aal="aal2", scope="all") as pg:  # not an admin
         assert {r[0] for r in pg.execute(owners)} == {B}
 
@@ -326,3 +326,17 @@ def test_delete_member_data_and_purge(env, ledger, portal, monkeypatch):
                    " WHERE id = (SELECT min(id) FROM ledger.raw_history)")
     with psycopg.connect(portal) as pg:
         assert pg.execute("SELECT ledger.purge_history('365 days')").fetchone()[0] == 1
+
+
+def test_admins_see_other_members_machines_only_in_their_chosen_scope(ledger, portal):
+    add_member(ledger, B, "b@example.com", status="active")
+    with owner_db(ledger) as pg:
+        pg.execute("INSERT INTO ledger.devices (id, user_id, name, token_hmac) VALUES ('da', %s, 'a-mac', 'x'),"
+                   " ('db', %s, 'b-mac', 'y')", (OWNER, B))
+    names = "SELECT name FROM ledger.devices ORDER BY name"
+    for aal, scope, seen in (("aal2", None, ["a-mac"]), ("aal2", str(B), ["b-mac"]), ("aal2", "all", ["a-mac", "b-mac"]),
+                             ("aal1", "all", ["a-mac"])):
+        with member(portal, OWNER, aal=aal, scope=scope) as pg:
+            assert [r[0] for r in pg.execute(names)] == seen, (aal, scope)
+    with member(portal, B, aal="aal2", scope="all") as pg:  # not an admin: own machines whatever the claim
+        assert [r[0] for r in pg.execute(names)] == ["b-mac"]

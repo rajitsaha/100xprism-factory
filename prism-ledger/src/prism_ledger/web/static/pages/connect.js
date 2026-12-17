@@ -47,6 +47,7 @@ async function show(ctx) {
   const done = r.decision && r.decision !== "pending";
   setHTML($("#connect-body"), html`
     <p><strong>A machine wants to upload to your account.</strong> Approve it only if you just started <code>prism-ledger login</code> on it.</p>
+    <p class="banner notice" id="connect-account">You are signed in as <strong>${ctx.me?.user?.email || "this account"}</strong>. If that is not your account, <a href="/account">sign out</a> instead of approving.</p>
     <dl class="facts">
       <dt>Machine</dt><dd>${r.machine || "—"}</dd><dt>System</dt><dd>${r.os || "—"}</dd>
       <dt>prism-ledger</dt><dd>${r.cli_version || "—"}</dd><dt>IP address</dt><dd>${r.ip || "—"}</dd>

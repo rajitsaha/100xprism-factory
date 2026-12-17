@@ -169,10 +169,12 @@ BEGIN
     EXECUTE format('DROP POLICY IF EXISTS %I ON ledger.%I', t || '_insert', t);
     EXECUTE format('DROP POLICY IF EXISTS %I ON ledger.%I', t || '_update', t);
     EXECUTE format('DROP POLICY IF EXISTS %I ON ledger.%I', t || '_delete', t);
-    -- Read: your own rows; an admin also reads the scope the portal set (everyone, or one member).
+    -- Read: your own rows; an admin who chose a scope reads exactly that scope (everyone, or one
+    -- member's rows without the admin's own mixed in).
     EXECUTE format($p$CREATE POLICY %I ON ledger.%I FOR SELECT TO ledger_user USING (
-      (SELECT ledger.is_active()) AND (owner_id = (SELECT ledger.uid())
-        OR ((SELECT ledger.is_admin()) AND ((SELECT ledger.scope()) = 'all' OR (SELECT ledger.scope()) = owner_id::text))))$p$,
+      (SELECT ledger.is_active()) AND CASE WHEN (SELECT ledger.is_admin()) AND (SELECT ledger.scope()) IS NOT NULL
+        THEN (SELECT ledger.scope()) = 'all' OR (SELECT ledger.scope()) = owner_id::text
+        ELSE owner_id = (SELECT ledger.uid()) END)$p$,
       t || '_read', t);
     -- Write: only your own rows, only while your account is active.
     EXECUTE format($p$CREATE POLICY %I ON ledger.%I FOR INSERT TO ledger_user
