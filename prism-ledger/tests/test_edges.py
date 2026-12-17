@@ -132,6 +132,8 @@ def test_host_save_survives_an_unwritable_config(monkeypatch, tmp_path):
 @pytest.mark.parametrize("url", [
     "postgresql://user:p%40ss:w@db.example.com:5432/ledger?sslmode=require",
     "postgresql://user:raw@pa@ss@db.example.com:5432/ledger",
+    "postgresql://user:raw@pa/ss@db.example.com:5432/ledger",
+    "postgresql://user:raw@pa:ss@db.example.com:5432/ledger",
     "postgresql://user@db.example.com:5432/ledger?password=sekret&sslmode=require",
     "host=db.example.com port=5432 user=user password=sekret dbname=ledger",
 ])

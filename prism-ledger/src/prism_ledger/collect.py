@@ -138,7 +138,10 @@ def describe_source(source) -> str | None:
     except Exception:  # never echo a string we could not parse
         return "postgres (unparseable connection string)"
     host, port = str(info.get("host") or ""), str(info.get("port") or "")
-    if "@" in host or (port and not port.isdigit()):  # a raw "@" in the password splits early
+    parts = (host, port, str(info.get("user") or ""), str(info.get("dbname") or ""))
+    # A raw "@" or "/" in a password splits the string early and pushes pieces of the
+    # password into the host, port or database; describe none of it then.
+    if any("@" in part for part in parts) or "/" in host or (port and not port.isdigit()):
         return "postgres (unparseable connection string)"
     where = str(info.get("host") or "localhost") + (f":{info['port']}" if info.get("port") else "")
     user = f"{info['user']}@" if info.get("user") else ""
