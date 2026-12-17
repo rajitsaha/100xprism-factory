@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import model
+from . import insights, model
 
 PAGE = Path(__file__).with_name("dashboard.html")
 
@@ -30,7 +30,7 @@ def _json(v):
     raise TypeError(type(v))
 
 
-FACTORY_TABLES = ("repos", "epics", "tasks", "attempts", "invocations", "usage", "usage_fields",
+FACTORY_TABLES = ("repos", "epics", "plan_revisions", "tasks", "attempts", "invocations", "usage", "usage_fields",
                   "evidence", "github_check_runs")
 
 
@@ -150,7 +150,8 @@ def summary(pg_url: str | None, days: int | None, repo: str | None, *, live: boo
         factory, sessions, runs = load_local()
     factory = scoped(factory)
     _price_token_sessions(sessions, days)
-    data = model.summarize(model.usage_rows(factory), sessions, model.work_rows(factory), runs, days, repo,
+    usage = model.usage_rows(factory)
+    data = model.summarize(usage, sessions, model.work_rows(factory, usage), runs, days, repo,
                            source="postgres" if pg_url else "local")
     data["test_runs"] = model.test_runs(factory, days, repo)
     data["live_factory"] = merged
@@ -226,6 +227,16 @@ def serve(pg_url: str | None, port: int = 8766, fallback_local: bool = False, op
             url = urlparse(self.path)
             if url.path == "/":
                 return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            if url.path in ("/api/sessions", "/api/search"):
+                q = parse_qs(url.query)
+                try:
+                    days = int(q["days"][0]) if q.get("days", ["all"])[0] != "all" else None
+                    project = (q.get("project") or [None])[0] or None
+                    data = (insights.report(insights.load(), days, project) if url.path == "/api/sessions"
+                            else insights.search((q.get("q") or [""])[0], days, project))
+                    return self._send(200, json.dumps(data, default=_json).encode(), "application/json")
+                except Exception as exc:  # report the class only
+                    return self._send(500, json.dumps({"error": type(exc).__name__}).encode(), "application/json")
             if url.path == "/api/summary":
                 q = parse_qs(url.query)
                 try:
