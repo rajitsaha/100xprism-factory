@@ -284,6 +284,67 @@ class AcceptanceCatalogTests(GatesTestCase):
         self.assertEqual(status["missing"], status["required"], "nothing is approved before review and CI pass")
 
 
+class UnpublishedHeadRetryTests(GatesTestCase):
+    """#108: a retry starts from its predecessor's accepted but never-published head."""
+
+    def handed_off_then_expired(self, mode):
+        """Attempt 1's worker hands off and Factory accepts it, but the lease expires before publishing."""
+        self.mode = mode
+        first = self.runner.start_attempt(self.T1)
+        self.runner.launch(first["id"], "worker")
+        self.wait_handoffs(self.T1)
+        inv = self.store.conn.execute("SELECT id FROM invocations WHERE attempt_id = ?", (first["id"],)).fetchone()["id"]
+        self.runner.accept_handoff(inv)
+        self.runner.end_attempt(first["id"], status="expired", outcome="lease_expired", task_state="queued")
+        self.assertEqual(self.gh.prs, {}, "nothing was published")
+        return self.gates._task_base(self.runner._attempt(first["id"])), self.runner._attempt(first["id"])["head_sha"]
+
+    def retry(self, mode="nocommit"):
+        self.mode = mode
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        return attempt, self.step()
+
+    def test_a_retry_that_hands_back_the_unpublished_head_publishes_it(self):
+        _, head = self.handed_off_then_expired("success")
+        attempt, out = self.retry()  # "no code change needed": the worker hands back the same commit
+        self.assertEqual(attempt["base_sha"], head)
+        self.assertIn("reviewer", out, out)  # published and under review, not stuck in reviewing
+        pr = next(iter(self.gh.prs.values()))
+        self.assertEqual(pr.head_sha, head)
+        self.assertEqual(self.step()["state"], "waiting_ci")
+
+    def test_a_retry_that_still_has_no_change_from_the_task_base_blocks(self):
+        base, head = self.handed_off_then_expired("nocommit")
+        self.assertEqual(head, base)
+        _, out = self.retry()
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "worker_made_no_change"))
+
+    def test_pair_loop_reviews_an_inherited_unreviewed_head(self):
+        from prism_factory.providers import Providers
+        self.runner.providers = Providers("claude", "codex", max_rounds=3)
+        self.runner.carry_login = False
+        _, head = self.handed_off_then_expired("success")
+        self.review_mode = "review-approve"
+        _, out = self.retry()
+        self.assertIn("reviewer", out, out)  # reviewed before publishing, not blocked as "no change"
+        self.assertEqual(self.step()["state"], "waiting_ci")
+        self.assertEqual(next(iter(self.gh.prs.values())).head_sha, head)
+
+    def test_pair_loop_blocks_a_round_that_ignores_review_findings(self):
+        from prism_factory.providers import Providers
+        self.runner.providers = Providers("claude", "codex", max_rounds=3)
+        self.runner.carry_login = False
+        self.review_mode = "review-reject"
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        self.assertIn("reviewer", self.step())
+        self.mode = "nocommit"  # the fix round answers the findings with no change
+        self.assertEqual(self.step()["reason"], "review_changes_requested")
+        out = self.step()
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "worker_made_no_change"))
+
+
 class HumanReviewOnlyTaskTests(GatesTestCase):
     """A task whose acceptance checks are all human_review has nothing a worker can check locally (#123)."""
     plan_changes = {

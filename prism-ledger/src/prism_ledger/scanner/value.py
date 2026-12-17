@@ -25,14 +25,14 @@ def mangle_path(abs_path):
     return re.sub(r"[^a-zA-Z0-9]", "-", abs_path)
 
 
-# The dashboard turns a transcript dir like "-Users-rajit-foo-bar" into a label.
+# The dashboard turns a transcript dir like "-Users-alex-foo-bar" into a label.
 #
 # Important: this is a lossy fallback only. Claude Code mangles every
 # non-alphanumeric character to "-", so "/" vs "." vs literal "-" cannot be
 # reconstructed from the transcript directory name alone. Real paths should be
 # recovered through the home scan index or resolve_real_dir(); this fallback must
 # not pretend ambiguous "-" characters are path separators.
-_HOME_MANGLED = mangle_path(HOME)  # e.g. "-Users-rajit-saha"
+_HOME_MANGLED = mangle_path(HOME)  # e.g. "-Users-alex"
 
 
 # ----------------------------------------------------------------- labels
