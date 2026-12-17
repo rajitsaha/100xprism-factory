@@ -437,7 +437,10 @@ CREATE POLICY allowed_read ON ledger.allowed_emails FOR SELECT TO ledger_user
   USING ((SELECT ledger.is_admin()));
 DROP POLICY IF EXISTS devices_read ON ledger.devices;
 CREATE POLICY devices_read ON ledger.devices FOR SELECT TO ledger_user
-  USING ((SELECT ledger.is_active()) AND (user_id = (SELECT ledger.uid()) OR (SELECT ledger.is_admin())));
+  -- An admin who chose a scope (audited) sees exactly that scope's machines; otherwise your own.
+  USING ((SELECT ledger.is_active()) AND CASE WHEN (SELECT ledger.is_admin()) AND (SELECT ledger.scope()) IS NOT NULL
+    THEN (SELECT ledger.scope()) = 'all' OR (SELECT ledger.scope()) = user_id::text
+    ELSE user_id = (SELECT ledger.uid()) END);
 DROP POLICY IF EXISTS audit_read ON ledger.audit;
 CREATE POLICY audit_read ON ledger.audit FOR SELECT TO ledger_user
   USING ((SELECT ledger.is_admin()) OR ((SELECT ledger.is_active())
