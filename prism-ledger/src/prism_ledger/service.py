@@ -143,6 +143,9 @@ def configured_port() -> int:
         return DEFAULT_PORT
 
 
+PLATFORM = sys.platform  # read at call time, so tests can run the macOS paths on any OS
+
+
 def _listeners(port: int) -> list[int]:
     proc = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
                           capture_output=True, text=True, check=False)
@@ -150,7 +153,9 @@ def _listeners(port: int) -> list[int]:
 
 
 def _command_of(pid: int) -> str:
-    proc = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    # -ww: never cut the command line (Linux's ps cuts it at 80 columns when not writing to a terminal).
+    proc = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                          check=False)
     return proc.stdout.strip()
 
 
@@ -184,8 +189,9 @@ def _unsupported(platform: str) -> dict:
                     "service manager (for example a systemd user unit with Restart=always)."}
 
 
-def install(port: int | None = None, platform: str = sys.platform) -> dict:
+def install(port: int | None = None, platform: str | None = None) -> dict:
     """Write and load both jobs, replacing any running dashboard, and collect now."""
+    platform = platform or PLATFORM
     if platform != "darwin":
         return _unsupported(platform)
     port = port or configured_port()
@@ -207,8 +213,9 @@ def install(port: int | None = None, platform: str = sys.platform) -> dict:
     return result
 
 
-def restart(platform: str = sys.platform) -> dict:
+def restart(platform: str | None = None) -> dict:
     """Restart only the dashboard on the installed code, then collect now."""
+    platform = platform or PLATFORM
     if platform != "darwin":
         return _unsupported(platform)
     port = configured_port()
@@ -229,7 +236,8 @@ def restart(platform: str = sys.platform) -> dict:
     return out
 
 
-def status(platform: str = sys.platform) -> dict:
+def status(platform: str | None = None) -> dict:
+    platform = platform or PLATFORM
     if platform != "darwin":
         return _unsupported(platform)
     from .dashboard import _dashboard_running
@@ -247,7 +255,8 @@ def status(platform: str = sys.platform) -> dict:
     return jobs
 
 
-def remove(platform: str = sys.platform) -> dict:
+def remove(platform: str | None = None) -> dict:
+    platform = platform or PLATFORM
     if platform != "darwin":
         return {"removed": False, "hint": "Remove the prism-ledger cron line and dashboard unit you added."}
     return {"removed": {"dashboard": _unload(DASHBOARD_LABEL), "scanner": _unload(SCANNER_LABEL),

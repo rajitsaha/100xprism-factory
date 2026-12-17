@@ -51,6 +51,7 @@ def launchd(monkeypatch):
     monkeypatch.setattr(service, "_launchctl", fake)
     monkeypatch.setattr(service, "_binary", lambda: "/opt/my tools/prism-ledger")
     monkeypatch.setattr(service, "stop_dashboards", lambda port, timeout=5.0: [])
+    monkeypatch.setattr(service, "PLATFORM", "darwin")  # the CLI takes the launchd paths on any OS
     return fake
 
 
