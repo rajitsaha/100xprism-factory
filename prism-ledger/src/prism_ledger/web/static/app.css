@@ -128,6 +128,14 @@ h3 { font-size: 14px; margin: 12px 0 4px; }
 .kpi .label { color: var(--text-secondary); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
 .kpi .value { font-size: 24px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .kpi .note { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
+/* "How it's calculated" toggletips: CSS only (the CSP allows no inline styles), shown on hover and focus. */
+.how { position: relative; border: 0; background: transparent; color: var(--text-secondary); cursor: help; padding: 0 3px;
+  margin-left: 2px; font: inherit; font-size: 12px; line-height: 1; text-transform: none; letter-spacing: 0; vertical-align: 0; }
+.how:hover, .how:focus-visible { color: var(--accent); }
+.how:hover::after, .how:focus-visible::after { content: attr(data-tip); position: absolute; left: -8px; top: calc(100% + 6px); z-index: 30;
+  width: max-content; max-width: 300px; white-space: normal; text-align: left; font-size: 12px; font-weight: 400; line-height: 1.45;
+  color: var(--text-primary); background: var(--surface-1); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  box-shadow: var(--shadow); pointer-events: none; }
 .kpi.warn .value { color: var(--warn); }
 .grid2 { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
 .grid-even { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
@@ -181,6 +189,8 @@ tbody tr:hover { background: var(--grid); }
 tfoot th, tfoot td { border-bottom: 0; font-weight: 600; }
 td.wrap, th.wrap { white-space: normal; min-width: 140px; max-width: 320px; }
 .sub-line { font-size: 12px; color: var(--text-secondary); font-weight: 400; }
+.clamp2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.epic-desc { max-width: 80ch; margin: 8px 0 0; font-size: 14px; line-height: 1.5; color: var(--text-primary); white-space: pre-line; }
 .cell-bar { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
 .cell-bar .b { display: inline-block; height: 8px; border-radius: 0 4px 4px 0; background: var(--series-1); }
 .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--warn-bg); color: var(--warn); }
@@ -190,7 +200,9 @@ td.wrap, th.wrap { white-space: normal; min-width: 140px; max-width: 320px; }
 .state { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--surface-2); }
 .progress { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--grid); min-width: 140px; gap: 2px; }
 .progress span { display: block; height: 100%; }
-.progress .done { background: var(--good); } .progress .open { background: var(--series-1); } .progress .stopped { background: var(--other); }
+.progress .done { background: var(--good); } .progress .failed { background: var(--bad); }
+.progress .openOnly { background: var(--series-1); } .progress .stopped { background: var(--other); }
+.work-key { margin: 0 0 8px; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
 
@@ -253,7 +265,8 @@ svg .icon-g { stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linej
 .strip { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; padding: 0; margin: 6px 0 0; }
 .chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--node-line); background: var(--surface-1); color: var(--text-primary);
   border-radius: 8px; padding: 4px 10px; min-height: 30px; cursor: pointer; max-width: 320px; text-align: left; }
-.chip .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.chip strong { white-space: nowrap; flex-shrink: 0; }
+.chip .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); min-width: 0; }
 .chip[aria-expanded="true"] { box-shadow: 0 0 0 2px var(--focus); }
 .panel { background: var(--surface-1); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; align-self: start;
   position: sticky; top: 12px; max-height: 80vh; overflow: auto; }

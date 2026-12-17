@@ -80,6 +80,10 @@ class IsolatedTestCase(unittest.TestCase):
             FACTORY_CLAUDE_CREDENTIALS_FILE=None,
             ANTHROPIC_API_KEY=None,
             CLAUDE_CODE_OAUTH_TOKEN=None,
+            # Tests often run inside an agent session: never record it as Factory's orchestrator.
+            CLAUDE_CODE_SESSION_ID=None,
+            CODEX_THREAD_ID=None,
+            FACTORY_INVOCATION_ID=None,
             FACTORY_LAUNCHER="headless",
             FACTORY_COMPANIONS="off",  # never run npm or uv against the real machine in tests  # `--launcher auto` must never open real iTerm2 windows in tests
         )

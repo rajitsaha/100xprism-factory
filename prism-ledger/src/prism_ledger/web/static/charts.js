@@ -5,7 +5,7 @@
 const v = new URL(import.meta.url).search;
 const { html, raw, svg, setHTML } = await import(`./dom.js${v}`);
 const { niceMax, maxOf, fmtDay, isDay } = await import(`./format.js${v}`);
-const { showTip, hideTip, empty } = await import(`./ui.js${v}`);
+const { showTip, hideTip, empty, how } = await import(`./ui.js${v}`);
 
 // Bar with 4px rounded data-end and a square baseline.
 function barPath(x, y, w, h, r = 4) {
@@ -114,5 +114,6 @@ export function hbars(target, { rows, label, value, fmt, tip, ariaLabel, cls = (
   keyboard(root, rows.length, i => show(i), 0);
 }
 
-/** A legend: [{name, sw}] where sw is a swatch class (s1..s4, other, good). */
-export const legend = items => html`<div class="legend">${raw(items.map(i => html`<span><i class="sw ${i.sw}"></i>${i.name}</span>`))}</div>`;
+/** A legend: [{name, sw, how}] where sw is a swatch class (s1..s4, other, good) and how says what the colour counts. */
+export const legend = items => html`<div class="legend">${raw(items.map(i =>
+  html`<span><i class="sw ${i.sw}"></i>${i.name}${raw(how(i.how))}</span>`))}</div>`;

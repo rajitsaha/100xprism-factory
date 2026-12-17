@@ -28,7 +28,8 @@ function drawDaily(ctx, A, color) {
   priced.forEach(r => { const n = top.includes(r.model) ? r.model : "Other"; values[n][r.day] = (values[n][r.day] || 0) + r.cost_usd; });
   (A.by_day || []).forEach(r => (perDay[r.day] ||= []).push(r));
   const body = $("#ai-daily-body");
-  setHTML(body, html`${raw(charts.legend(names.map(n => ({ name: n, sw: n === "Other" ? "other" : color(n) }))))}
+  setHTML(body, html`${raw(charts.legend(names.map(n => ({ name: n, sw: n === "Other" ? "other" : color(n),
+    how: n === "Other" ? "Every model outside the top four by spend, added together." : `Spend on ${n}: its tokens at its API list prices. A model keeps its colour on every chart.` }))))}
     <div class="chart" id="ai-daily-chart"></div><details><summary>Show as table</summary><div id="ai-daily-table"></div></details>`);
   charts.dayBars($("#ai-daily-chart"), {
     days: f.dayRange(ctx.filters.days, A.by_day || []), label: "AI session spend per day, stacked by model",
@@ -136,12 +137,16 @@ export default {
     setHTML(sel, html`<option value="">All projects</option>${raw((A.projects || []).map(x => html`<option value="${x}">${x}</option>`))}`);
     sel.value = st.project || "";
     setHTML($("#ai-kpis"), html`${raw([
-      ["Estimated spend", f.usd(t.cost_usd), `In the date range · all time ${f.usd(p.lifetime)}`],
-      ["Today", f.usd(p.today), `7 days ${f.usd(p.week)} · 30 days ${f.usd(p.month)}`],
-      ["Tokens", f.compact(t.tokens), "Incl. cache reads/writes"],
-      ["Sessions", f.num(t.sessions), `${f.num(t.messages)} messages`],
-      ["Cache hit rate", f.pct(t.cache?.hit_ratio), `Saved about ${f.usd(t.cache?.saving_usd)}`],
-      ["Unpriced tokens", f.compact(t.unpriced_tokens), "Models without a listed price", t.unpriced_tokens > 0],
+      ["AI session spend", f.usd(t.cost_usd), `API list prices, in the date range · all time ${f.usd(p.lifetime)}`, false,
+        "Each session's input, output, cache-read and cache-write tokens times its model's API list price (per million tokens). Includes sessions that orchestrated Factory; the Overview counts those under Factory instead."],
+      ["Today", f.usd(p.today), `7 days ${f.usd(p.week)} · 30 days ${f.usd(p.month)}`, false,
+        "The same list-price estimate for today (UTC), the last 7 days and the last 30 days, whatever range is selected."],
+      ["Tokens", f.compact(t.tokens), "Incl. cache reads/writes", false, "Input + output + cache reads + cache writes across the sessions in the range."],
+      ["Sessions", f.num(t.sessions), `${f.num(t.messages)} messages`, false, "Distinct sessions with activity in the range, and the assistant messages they produced."],
+      ["Cache hit rate", f.pct(t.cache?.hit_ratio), `Saved about ${f.usd(t.cache?.saving_usd)}`, false,
+        "Cache reads ÷ (input + cache reads). Saved: cache-read tokens times the difference between the model's input price and its cache-read price."],
+      ["Unpriced tokens", f.compact(t.unpriced_tokens), "Models without a listed price", t.unpriced_tokens > 0,
+        "Tokens from models missing from the price table. They count in Tokens but in no spend figure; nothing is guessed."],
     ].map(ui.kpi))}`);
     const unpriced = (A.by_model || []).filter(m => m.cost_usd == null).map(m => m.model);
     $("#ai-coverage").textContent = `${c.priced_pct ?? 100}% of tokens priced (prices as of ${c.pricing_as_of || "—"})` +

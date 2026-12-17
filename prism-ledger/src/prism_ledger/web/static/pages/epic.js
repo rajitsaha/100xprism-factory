@@ -47,7 +47,7 @@ function panel(ctx, w, n, deps) {
 }
 
 function chips(list, selected, prefix) {
-  return html`<ul class="strip">${raw(list.map(n => html`<li><button class="chip" type="button" data-task="${n.task}" data-key="${prefix}-${n.task}"
+  return html`<ul class="strip">${raw(list.map(n => html`<li><button class="chip" type="button" data-task="${n.task}" data-key="${prefix}-${n.task}" title="${n.task}: ${n.title || ""}"
       aria-expanded="${selected === n.task ? "true" : "false"}" aria-controls="${PANEL}">${raw(G.statusIcon(n.label))}<strong>${n.task}</strong>
       <span class="t">${n.title || ""}</span><span class="sr-only">, ${n.label}</span></button></li>`))}</ul>`;
 }
@@ -148,7 +148,8 @@ function drawSpend(ctx) {
   if (!D || !w) return;
   const rows = (D.by_task || []).filter(r => r.epic === w.epic && (r.repo || null) === (w.repo || null));
   const total = rows.reduce((s, r) => s + (r.cost_usd || 0), 0);
-  setHTML($("#epic-spend-sub"), html`${f.usd(total)} across ${f.plural(rows.length, "task")} in the selected date range`);
+  const tasks = rows.filter(r => !r.orchestration).length, orchestrated = rows.filter(r => r.orchestration).reduce((x, r) => x + (r.cost_usd || 0), 0);
+  setHTML($("#epic-spend-sub"), html`${f.usd(total)} across ${f.plural(tasks, "task")}${orchestrated ? ` and ${f.usd(orchestrated)} of orchestration` : ""} in the selected date range${raw(ui.how(S.HOW.factory))}`);
   setHTML($("#epic-spend-body"), rows.length ? S.taskTable(rows, { sort: ctx.store.sorts.spend, name: "spend", showRepo: false }) : ui.empty("No spend for this epic in this range."));
   const runs = r => r.epic === w.epic && (r.repo || null) === (w.repo || null);
   const owner = ctx.scoped() ? ctx.ownerOfHost : null;
@@ -172,7 +173,8 @@ export default {
     const seg = (id, label, items, current) => html`<div class="seg" role="group" aria-label="${label}" id="${id}">${raw(items.map(([val, text]) =>
       html`<button type="button" data-value="${val}" aria-pressed="${String(val) === String(current) ? "true" : "false"}">${text}</button>`))}</div>`;
     setHTML(ctx.view, html`<p class="crumbs"><a href="${ctx.href("/work")}" data-nav>Work</a> / <span>${ctx.params.epic}</span></p>
-      <div class="page-head"><div><h1 id="epic-h">${ctx.params.epic}</h1><p class="sub" id="epic-sub"></p></div></div>
+      <div class="page-head"><div><h1 id="epic-h">${ctx.params.epic}</h1><p class="sub" id="epic-sub"></p>
+        <p class="epic-desc" id="epic-desc" hidden></p></div></div>
       ${raw(ui.card({ id: "epic-graph", title: "Task graph", tools: html`
         ${raw(seg("view-toggle", "View", [["graph", "Graph"], ["list", "List"]], st.view))}
         ${raw(seg("tool-filter", "Highlight tasks run with", TOOLS.map(t => [t, t === "all" ? "All tools" : t]), st.tool))}
@@ -239,7 +241,11 @@ export default {
     const w = found.w;
     if (w) {
       ctx.setTitle(`${w.epic} · Work`);
-      $("#epic-h").textContent = `${w.epic}${w.title ? " · " + String(w.title).slice(0, 120) : ""}`;
+      const head = f.headline(w.title);
+      $("#epic-h").textContent = `${w.epic}${head ? " · " + head : ""}`;
+      const desc = $("#epic-desc"), full = String(w.title || "").trim();
+      desc.textContent = full;  // the whole description, whenever the heading had to shorten it
+      desc.hidden = !full || full.replace(/\s+/g, " ") === head;
       setHTML($("#epic-sub"), html`<span class="state">${String(w.status || "—").replaceAll("_", " ")}</span>
         ${w.repo ? ` ${f.repoShort(w.repo)}` : ""} · ${f.plural(w.tasks || 0, "task")} · updated ${f.when(w.updated_at)}
         ${ctx.scoped() ? ` · owner ${ctx.ownerOfHost(w.host)}` : ""}${found.others > 0 ? ` · ${found.others} older copy hidden` : ""}`);

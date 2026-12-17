@@ -86,7 +86,7 @@ export default {
     setHTML(ctx.view, html`<div class="page-head"><div><h1>Spend</h1><p class="sub">Factory spend, session tokens and test runs in the selected range</p></div></div>
       <section class="kpis" id="sp-kpis" aria-label="Totals">${raw(ui.skeleton())}</section>
       <div class="grid2">
-        ${raw(ui.card({ id: "sp-daily", title: "Factory spend per day", sub: "Reported and estimated USD by session role" }))}
+        ${raw(ui.card({ id: "sp-daily", title: "Factory spend per day", sub: "Reported and estimated USD by agent role" }))}
         ${raw(ui.card({ id: "sp-models", title: "Spend by model", sub: "Reported and estimated USD" }))}
       </div>
       ${raw(ui.card({ id: "tok", title: "Session tokens per day", sub: " ", tools: html`<label class="inline"><span class="small muted">Source</span>

@@ -121,7 +121,10 @@ def merge_live(archive, live, h: str):
 def merge_sessions(archive, live):
     """A session on this machine replaces its stored day x model rows, as collection does."""
     current = {(r["host"], r["session_key"]) for r in live}
-    return [r for r in archive if (r["host"], r["session_key"]) not in current] + list(live)
+    # Live rows belong to whoever owns this machine's stored rows, as merge_live does for Factory rows.
+    owners = {r["host"]: r.get("owner") for r in archive if r.get("owner")}
+    live = [{**r, "owner": r.get("owner") or owners.get(r["host"])} for r in live]
+    return [r for r in archive if (r["host"], r["session_key"]) not in current] + live
 
 
 def scoped(rows):
@@ -180,7 +183,9 @@ def from_rows(factory, sessions, runs, days, repo, source: str) -> dict:
     factory = scoped(factory)
     _price_token_sessions(sessions, days)
     usage = model.usage_rows(factory)
-    data = model.summarize(usage, sessions, model.work_rows(factory, usage), runs, days, repo, source=source)
+    orchestration, claimed = model.orchestrator_rows(factory, sessions)
+    data = model.summarize(usage + orchestration, sessions, model.work_rows(factory, usage), runs, days, repo,
+                           source=source, claimed=claimed)
     data["test_runs"] = model.test_runs(factory, days, repo)
     return data
 

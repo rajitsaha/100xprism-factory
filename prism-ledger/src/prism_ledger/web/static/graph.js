@@ -82,8 +82,14 @@ export function drawGraph(host, opts) {
     L.wrapTitle(n.title, 32, 2).forEach((line, i) => {
       svg("text", { x: p.x + 13, y: p.y + 40 + i * 15, class: "title" }, g).textContent = line;
     });
-    const meta = [n.pr ? `PR #${n.pr}` : "", ran.join(" + "), n.attempts ? `${n.attempts} attempt${n.attempts === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+    // The card has room for about 40 characters: name the first tool and count the rest; the panel lists them all.
+    const tools = ran.length > 1 ? `${ran[0]} +${ran.length - 1}` : ran[0] || "";
+    const attempts = n.attempts ? `${n.attempts} attempt${n.attempts === 1 ? "" : "s"}` : "";
+    const meta = [n.pr ? `PR #${n.pr}` : "", tools, attempts].filter(Boolean).join(" · ");
     svg("text", { x: p.x + 13, y: p.y + H - 10, class: "meta" }, g).textContent = meta.length > 40 ? meta.slice(0, 39) + "…" : meta;
+    // Hover shows what the card had to shorten: the whole title and every tool.
+    svg("title", {}, g).textContent = [`${n.task}: ${n.title || "Untitled task"}`,
+      [n.pr ? `PR #${n.pr}` : "", ran.join(" + "), attempts].filter(Boolean).join(" · ")].filter(Boolean).join("\n");
     elements.set(task, g);
   }
   const focus = (task, scroll = true) => {

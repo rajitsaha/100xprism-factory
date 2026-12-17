@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from support import IsolatedTestCase, write_exe
+from test_orchestrator import RecordTests
 from test_plan import ORIGIN, REPO, DraftPersistenceTests, sample
 
 from prism_factory import pg, store
@@ -301,6 +302,16 @@ class PostgresDraftPersistenceTests(DraftPersistenceTests):
         IsolatedTestCase.setUp(self)
         _reset_schema(_STATE["url"])
         self.store = store.Store(_STATE["url"])
+
+
+
+@unittest.skipUnless(_image_present(), "needs psycopg, Docker, and the local postgres:16-alpine image")
+class PostgresOrchestratorRecordTests(RecordTests):
+    """The orchestrator recording tests, unchanged, against PostgreSQL (ON CONFLICT upsert included)."""
+
+    def open_store(self):
+        _reset_schema(_STATE["url"])
+        return store.Store(_STATE["url"])
 
 
 if __name__ == "__main__":
