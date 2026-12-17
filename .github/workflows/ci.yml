@@ -31,7 +31,12 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --ro-bind / / --dev /dev true && echo "bubblewrap ready"
       - name: Unit tests
-        run: PYTHONPATH=src python -m unittest discover -s tests -p 'test_*.py' -v
+        # A hung test once left macOS jobs cancelled with no log. After 10 minutes (a full run
+        # takes about 6), dump every thread's stack and fail, so the log names the test.
+        run: >-
+          PYTHONPATH=src python -c "import faulthandler, unittest;
+          faulthandler.dump_traceback_later(600, exit=True);
+          unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '-p', 'test_*.py', '-v'])"
 
   postgres:
     name: postgres backend
