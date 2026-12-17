@@ -3,13 +3,14 @@ const v = new URL(import.meta.url).search;
 const { html, raw, setHTML, $ } = await import(`../dom.js${v}`);
 const f = await import(`../format.js${v}`);
 const ui = await import(`../ui.js${v}`);
+const charts = await import(`../charts.js${v}`);
 
 // The bar's segments and the count columns use the same four states, so both add up to the epic's tasks.
 const STATES = [
-  { key: "done", name: "Done", sw: "good" },
-  { key: "failed", name: "Failed", sw: "bad" },
-  { key: "openOnly", name: "Open", sw: "s1" },
-  { key: "stopped", name: "Stopped", sw: "other" },
+  { key: "done", name: "Done", sw: "good", how: "Tasks verified, merged, released or closed." },
+  { key: "failed", name: "Failed", sw: "bad", how: "Tasks blocked on a failure that needs the owner (shown as Failed in the task graph)." },
+  { key: "openOnly", name: "Open", sw: "s1", how: "Every other task still in the plan: draft, queued, running, in review, waiting on CI or paused." },
+  { key: "stopped", name: "Stopped", sw: "other", how: "Tasks cancelled, abandoned or superseded by a newer plan." },
 ];
 
 function progress(w) {
@@ -20,8 +21,7 @@ function progress(w) {
     html`<span class="${s.key}" data-w="${pc(w[s.key])}"></span>`))}</div>`;
 }
 
-const key = () => html`<div class="legend work-key" aria-hidden="true">${raw(STATES.map(s =>
-  html`<span><i class="sw ${s.sw}"></i>${s.name}</span>`))}</div>`;
+const key = () => html`<div class="work-key">${raw(charts.legend(STATES))}</div>`;
 
 const failedCount = w => (w.graph?.nodes || []).filter(n => n.label === "Failed" && !n.removed).length;
 

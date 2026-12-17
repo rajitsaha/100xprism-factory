@@ -128,6 +128,14 @@ h3 { font-size: 14px; margin: 12px 0 4px; }
 .kpi .label { color: var(--text-secondary); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
 .kpi .value { font-size: 24px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .kpi .note { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
+/* "How it's calculated" toggletips: CSS only (the CSP allows no inline styles), shown on hover and focus. */
+.how { position: relative; border: 0; background: transparent; color: var(--text-secondary); cursor: help; padding: 0 3px;
+  margin-left: 2px; font: inherit; font-size: 12px; line-height: 1; text-transform: none; letter-spacing: 0; vertical-align: 0; }
+.how:hover, .how:focus-visible { color: var(--accent); }
+.how:hover::after, .how:focus-visible::after { content: attr(data-tip); position: absolute; left: -8px; top: calc(100% + 6px); z-index: 30;
+  width: max-content; max-width: 300px; white-space: normal; text-align: left; font-size: 12px; font-weight: 400; line-height: 1.45;
+  color: var(--text-primary); background: var(--surface-1); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  box-shadow: var(--shadow); pointer-events: none; }
 .kpi.warn .value { color: var(--warn); }
 .grid2 { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
 .grid-even { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }

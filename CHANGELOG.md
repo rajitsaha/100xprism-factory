@@ -4,6 +4,10 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Added
+
+- Factory records the Claude Code or Codex session that drives it. When a session runs a command that changes Factory's state (`run`, `task start`/`advance`/`retry`/`accept` and the like, `plan`, `release`), Factory notes the session, the day and the epic, using the `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` the agent sets. Read-only commands and Factory's own workers are never recorded, and recording never fails a command. Database migration: SQLite 0011, Postgres 0006.
+
 ### Fixed
 
 - A retry that starts from a commit its predecessor handed off but Factory never published now publishes that commit, instead of leaving the task in `reviewing` forever. Factory compares a head with the task's original base, not the retry's starting point. In pair-loop mode, such an inherited commit is reviewed first; a round that answers review findings with no change is still blocked. (#108)
@@ -17,6 +21,8 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ### Released separately
 
+- The dashboard shows orchestration: the session that drove Factory, priced at API list prices on the days it ran Factory commands, appears as each epic's Orchestration and as an Orchestrator series in Factory spend per day. It moves out of AI sessions, so nothing is counted twice.
+- The dashboard explains itself. Every figure and colour has an ⓘ that says how it is calculated. The Overview leads with Total spend, then Factory and AI sessions. The Work page has a key for its progress colours and a red segment for failed tasks, and its columns add up to each epic's tasks. Epic descriptions and task cards show their full text, and the header uses the 100xPrism logo.
 - prism-ledger collects from the database Factory is configured to use (SQLite or Postgres), never a file left behind by a backend switch.
 - prism-ledger keeps the Supabase ledger exact: rows from a rebuilt Factory database get their own lineage instead of overwriting history, each invocation is counted once, a stale copy cannot roll a row back, and token sessions replace their stale day rows. Existing ledgers migrate in place on the next `collect`; upgrade every machine that writes to the ledger.
 - The dashboard adds this machine's live data exactly as the next collection would store it.

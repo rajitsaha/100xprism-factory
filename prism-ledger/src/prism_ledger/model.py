@@ -337,24 +337,83 @@ def _usage_totals(rows):
             "unknown": sum(row["cost_usd"] is None for row in rows)}
 
 
+ORCHESTRATOR_TOOLS = {"claude-code": "claude", "codex": "codex"}  # Factory's tool name -> provider
+
+
+def orchestrator_rows(factory, sessions) -> tuple[list[dict], set]:
+    """Usage rows for the agent sessions that drove Factory, and the session-days they take from AI sessions.
+
+    Factory records the Claude Code or Codex session that ran each state-changing command, per day and
+    epic (``orchestrator_sessions``). That session's usage on that day is the epic's orchestration; a
+    session that drove several epics on one day is split between them by their share of its commands.
+    The whole session-day moves out of "AI sessions", so nothing is counted twice.
+    """
+    repos, epics = _index(factory, "repos"), _index(factory, "epics")
+    driven = {}  # (host, session key, day, repo, epic) -> commands; the newest copy of each row wins
+    for h, t, d in factory:
+        tool = ORCHESTRATOR_TOOLS.get(d.get("tool")) and d.get("tool")
+        if t != "orchestrator_sessions" or not tool or not d.get("session_id") or not d.get("day"):
+            continue
+        repo = repos.get((h, str(d.get("repo_id"))), {}).get("canonical")
+        epic = epics.get((h, str(d.get("epic_pk"))), {}).get("epic_id")
+        key = (host_of(h), f"{tool}:{d['session_id']}", str(d["day"])[:10], repo, epic)
+        driven[key] = max(driven.get(key, 0), _num(d.get("commands"), int) or 1)
+    shares = defaultdict(list)
+    for (host, key, day, repo, epic), commands in driven.items():
+        shares[(host, key, day)].append((repo, epic, commands))
+    rows, claimed = [], set()
+    for s in sessions:
+        day = str(s["day"])[:10]
+        targets = shares.get((s.get("host"), s["session_key"], day))
+        if not targets:
+            continue
+        claimed.add((s.get("host"), s["session_key"], day))
+        total = sum(c for _, _, c in targets)
+        tool = s["session_key"].split(":", 1)[0]
+        for repo, epic, commands in targets:
+            share = commands / total
+            price = s.get("estimated_usd")
+            row = {
+                "host": s.get("host"), "invocation_id": f"orchestrator:{s['session_key']}:{day}:{epic}:{s['model']}",
+                "repo": repo, "epic": epic, "task": None, "issue": None, "pr": None,
+                "provider": ORCHESTRATOR_TOOLS[tool], "role": "orchestrator", "model": s["model"],
+                "at": datetime.fromisoformat(day).replace(tzinfo=timezone.utc), "activity": "orchestration",
+                "activity_breakdown": {}, "status": "final", "cost_source": "estimated",
+                "cost_usd": None if price is None else price * share, "active_seconds": None,
+                "session_key": s["session_key"],
+            }
+            for k in TOKEN_FIELDS:
+                row[k] = round((s.get(k) or 0) * share)
+            rows.append(row)
+    return rows, claimed
+
+
 def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, now: datetime | None = None,
-              source: str = "postgres") -> dict:
+              source: str = "postgres", claimed: set | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days) if days else None
-    rows = [r for r in usage if (not since or (r["at"] and r["at"] >= since)) and (not repo or r["repo"] == repo)]
+    def in_range(r):  # orchestration is per day, like the AI sessions it comes from
+        if not since:
+            return True
+        return bool(r["at"]) and (r["at"].date() >= since.date() if r["role"] == "orchestrator" else r["at"] >= since)
+
+    rows = [r for r in usage if in_range(r) and (not repo or r["repo"] == repo)]
+    agents = [r for r in rows if r["role"] != "orchestrator"]  # Factory's own worker and reviewer runs
+    orchestration = [r for r in rows if r["role"] == "orchestrator"]
+    claimed = claimed or set()
 
     factory_tokens = defaultdict(int)
     by_day = defaultdict(list)
     for r in rows:
         if r["at"]:
-            role = r["role"] if r["role"] in ("worker", "reviewer") else "other"
+            role = r["role"] if r["role"] in ("worker", "reviewer", "orchestrator") else "other"
             by_day[(r["at"].date(), role)].append(r)
             provider = PROVIDER_NAMES.get(r.get("provider"))
             label = " · ".join(filter(None, (provider, r["model"], r["role"]))) or "Unknown"
             factory_tokens[(r["at"].date(), label)] += _tokens(r)
     by_task = defaultdict(list)
     for r in rows:
-        by_task[(r["repo"], r["epic"], r["task"], r["issue"], r["pr"])].append(r)
+        by_task[(r["repo"], r["epic"], r["task"], r["issue"], r["pr"], r["role"] == "orchestrator")].append(r)
     by_model = defaultdict(list)
     for r in rows:
         provider = PROVIDER_NAMES.get(r.get("provider"))
@@ -379,6 +438,8 @@ def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, n
         d = s["day"] if isinstance(s["day"], date) else date.fromisoformat(str(s["day"])[:10])
         if day_floor and d < day_floor:
             continue
+        if (s.get("host"), s["session_key"], d.isoformat()) in claimed:
+            continue  # this session drove Factory that day: counted as the epic's orchestration
         external[(s.get("host"), s["session_key"], s.get("tool"))].append({
             **s, "cost_usd": s.get("estimated_usd"), "cost_source": "estimated",
         })
@@ -394,10 +455,11 @@ def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, n
                            "estimated_usd": _estimated_cost(group), "invocations": len(group), "unknown": len(group) - len(known)})
 
     tasks_out = []
-    for (rp, ep, tk, iss, pr), g in by_task.items():
+    for (rp, ep, tk, iss, pr, orchestrating), g in by_task.items():
         ats = [r["at"] for r in g if r["at"]]
         tasks_out.append({
-            "repo": rp, "epic": ep, "task": tk, "issue": iss, "pr": pr, "invocations": len(g),
+            "repo": rp, "epic": ep, "task": tk, "issue": iss, "pr": pr, "orchestration": orchestrating,
+            "invocations": len({r.get("session_key") for r in g}) if orchestrating else len(g),
             "cost_usd": _sum(r["cost_usd"] for r in g), "estimated_usd": _estimated_cost(g),
             "unknown": sum(r["cost_usd"] is None for r in g),
             "tokens": sum(_tokens(r) for r in g), "active_seconds": _sum(r["active_seconds"] for r in g),
@@ -412,16 +474,20 @@ def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, n
             "known_cost_usd": sum(r["cost_usd"] or 0 for r in rows),
             "estimated_cost_usd": _estimated_cost(rows),
             "provider_cost_usd": sum(r["cost_usd"] or 0 for r in rows if r.get("cost_source") == "provider"),
-            "unknown_cost_invocations": sum(r["cost_usd"] is None for r in rows),
-            "invocations": len(rows), "tasks": len({r["task"] for r in rows if r["task"]}),
+            "unknown_cost_invocations": sum(r["cost_usd"] is None for r in agents),
+            "invocations": len(agents), "tasks": len({r["task"] for r in rows if r["task"]}),
+            "orchestrator_cost_usd": sum(r["cost_usd"] or 0 for r in orchestration),
+            "orchestrator_sessions": len({(r["host"], r.get("session_key")) for r in orchestration}),
+            "orchestrator_unpriced_tokens": sum(_tokens(r) for r in orchestration if r["cost_usd"] is None),
             "tokens": sum(_tokens(r) for r in rows), "active_seconds": sum(r["active_seconds"] or 0 for r in rows),
         },
-        "by_day": [{"day": d, "role": role, "cost_usd": sum(r["cost_usd"] or 0 for r in g), "invocations": len(g),
+        "by_day": [{"day": d, "role": role, "cost_usd": sum(r["cost_usd"] or 0 for r in g),
+                    "invocations": len({r.get("session_key") for r in g}) if role == "orchestrator" else len(g),
                     "unknown": sum(r["cost_usd"] is None for r in g)} for (d, role), g in sorted(by_day.items(), key=lambda kv: (kv[0][0], kv[0][1] or ""))],
         "by_pr": [{"repo": repo_name, "pr": pr, "sessions": len(group), **_usage_totals(group)}
                   for (repo_name, pr), group in sorted(by_pr.items(), key=lambda pair: (pair[0][0] or "", pair[0][1]))],
         "by_activity": [{"activity": activity, **_usage_totals(group)} for activity, group in sorted(by_activity.items())],
-        "invocation_usage": sorted(rows, key=lambda row: row["at"] or datetime.min.replace(tzinfo=timezone.utc),
+        "invocation_usage": sorted(agents, key=lambda row: row["at"] or datetime.min.replace(tzinfo=timezone.utc),
                                    reverse=True),
         "token_totals": _usage_totals(rows),
         "by_task": tasks_out,

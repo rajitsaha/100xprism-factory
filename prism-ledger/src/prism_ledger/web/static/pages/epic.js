@@ -148,7 +148,8 @@ function drawSpend(ctx) {
   if (!D || !w) return;
   const rows = (D.by_task || []).filter(r => r.epic === w.epic && (r.repo || null) === (w.repo || null));
   const total = rows.reduce((s, r) => s + (r.cost_usd || 0), 0);
-  setHTML($("#epic-spend-sub"), html`${f.usd(total)} across ${f.plural(rows.length, "task")} in the selected date range`);
+  const tasks = rows.filter(r => !r.orchestration).length, orchestrated = rows.filter(r => r.orchestration).reduce((x, r) => x + (r.cost_usd || 0), 0);
+  setHTML($("#epic-spend-sub"), html`${f.usd(total)} across ${f.plural(tasks, "task")}${orchestrated ? ` and ${f.usd(orchestrated)} of orchestration` : ""} in the selected date range${raw(ui.how(S.HOW.factory))}`);
   setHTML($("#epic-spend-body"), rows.length ? S.taskTable(rows, { sort: ctx.store.sorts.spend, name: "spend", showRepo: false }) : ui.empty("No spend for this epic in this range."));
   const runs = r => r.epic === w.epic && (r.repo || null) === (w.repo || null);
   const owner = ctx.scoped() ? ctx.ownerOfHost : null;

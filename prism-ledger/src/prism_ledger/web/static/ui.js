@@ -16,7 +16,7 @@ export const skeleton = () => html`<div class="skeleton" aria-hidden="true"></di
 export const empty = text => html`<p class="empty">${text}</p>`;
 
 const ERROR_TEXT = {
-  network: "The portal could not be reached.", database_unavailable: "The database is unavailable (it may be paused).",
+  network: "The dashboard server could not be reached; the page retries on its own.", database_unavailable: "The database is unavailable (it may be paused).",
   scope_mismatch: "The data did not match the selected scope.", admin_only: "Only admins can see this.",
   not_found: "Not found.", bad_days: "That date range is not allowed.", bad_scope: "That scope is not valid.",
 };
@@ -38,8 +38,12 @@ export function fill(id, value, draw, { what = "this", emptyText = null, isEmpty
   draw(body, value);
 }
 
-export const kpi = ([label, value, note, warn]) => html`<div class="card kpi${warn ? " warn" : ""}">
-  <div class="label">${label}</div><div class="value">${value}</div><div class="note">${note}</div></div>`;
+/** "How it's calculated": an ⓘ that shows `text` on hover and on keyboard focus, and reads it to screen readers. */
+export const how = text => text ? html`<button type="button" class="how" data-tip="${text}"
+  aria-label="How it's calculated: ${text}">ⓘ</button>` : html``;
+
+export const kpi = ([label, value, note, warn, explain]) => html`<div class="card kpi${warn ? " warn" : ""}">
+  <div class="label">${label}${raw(how(explain))}</div><div class="value">${value}</div><div class="note">${note}</div></div>`;
 
 // ---------------------------------------------------------------- tables
 /**

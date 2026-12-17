@@ -33,6 +33,7 @@ FACTORY_COLUMNS = {
     "evidence": ("id", "task_pk", "attempt_id", "kind", "check_id", "result", "sha", "created_at"),
     "github_check_runs": ("task_pk", "run_id", "pr_number", "name", "sha", "status", "conclusion", "url",
                           "started_at", "observed_at"),
+    "orchestrator_sessions": ("repo_id", "epic_pk", "tool", "session_id", "day", "commands", "first_at", "last_at"),
 }
 TOKEN_COLUMNS = {"session_summaries": ("session_key", "tool", "project", "summary_json", "updated_at")}
 # Keys of a scanner session summary that identify files or processes on the machine.

@@ -180,7 +180,9 @@ def from_rows(factory, sessions, runs, days, repo, source: str) -> dict:
     factory = scoped(factory)
     _price_token_sessions(sessions, days)
     usage = model.usage_rows(factory)
-    data = model.summarize(usage, sessions, model.work_rows(factory, usage), runs, days, repo, source=source)
+    orchestration, claimed = model.orchestrator_rows(factory, sessions)
+    data = model.summarize(usage + orchestration, sessions, model.work_rows(factory, usage), runs, days, repo,
+                           source=source, claimed=claimed)
     data["test_runs"] = model.test_runs(factory, days, repo)
     return data
 

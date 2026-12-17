@@ -51,6 +51,8 @@ FACTORY_TABLES = {
     "evidence": ["id"],
     "github_check_runs": ["task_pk", "run_id"],
     "external_actions": None,
+    # the agent session that drove Factory, per day and epic: priced as orchestration
+    "orchestrator_sessions": ["repo_id", "epic_pk", "tool", "session_id", "day"],
 }
 TOKEN_TABLES = {"session_summaries": ["session_key"], "session_contributions": ["contribution_key"]}
 
@@ -59,13 +61,13 @@ TOKEN_TABLES = {"session_summaries": ["session_key"], "session_contributions": [
 BIRTH_FIELDS = {
     "repos": ("created_at",), "epics": ("created_at",), "tasks": ("epic_pk", "task_id"),
     "attempts": ("created_at",), "invocations": ("started_at",), "usage": ("first_at",),
-    "evidence": ("created_at",), "plan_revisions": ("digest",),
+    "evidence": ("created_at",), "plan_revisions": ("digest",), "orchestrator_sessions": ("first_at",),
 }
 # Fields that only move forward as Factory updates a record. A source whose copy
 # is behind the ledger's (a stale file or backup) must not roll the ledger back.
 VERSION_FIELDS = {
     "usage": ("updated_at",), "usage_fields": ("rank_exit", "rank_seq"),
-    "epics": ("updated_at",), "tasks": ("state_changed_at",),
+    "epics": ("updated_at",), "tasks": ("state_changed_at",), "orchestrator_sessions": ("last_at",),
 }
 IDENTITY_COLUMNS = sorted({f for table in (BIRTH_FIELDS, VERSION_FIELDS) for fields in table.values() for f in fields})
 MANAGED_PG_PORT = 55432
