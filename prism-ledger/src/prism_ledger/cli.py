@@ -123,8 +123,9 @@ def main(argv=None) -> int:
             url = _url()
         elif a.source == "local":
             url = None
-        serve(url, a.port, fallback_local=a.source == "auto" and not a.wait_for_port, open_browser=a.open,
-              wait_for_port=a.wait_for_port)
+        # With --wait-for-port a busy port is waited for, never handed off, so auto mode keeps
+        # its live merge and local fallback in the service too.
+        serve(url, a.port, fallback_local=a.source == "auto", open_browser=a.open, wait_for_port=a.wait_for_port)
     elif a.cmd == "report":
         import psycopg
         with psycopg.connect(_url()) as pg:

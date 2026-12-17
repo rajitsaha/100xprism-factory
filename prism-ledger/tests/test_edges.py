@@ -103,9 +103,9 @@ def test_cli_dashboard_chooses_its_source(source, url, fallback, monkeypatch):
     assert cli.main(["dashboard", "--source", source, "--port", "9001", "--open"]) == 0
     assert calls == [((url, 9001), {"fallback_local": fallback, "open_browser": True, "wait_for_port": False})]
     calls.clear()
-    # The service waits for a busy port instead of handing off to whoever holds it.
+    # The service waits for a busy port, and auto mode still merges live data and falls back locally.
     assert cli.main(["dashboard", "--source", source, "--port", "9001", "--wait-for-port"]) == 0
-    assert calls == [((url, 9001), {"fallback_local": False, "open_browser": False, "wait_for_port": True})]
+    assert calls == [((url, 9001), {"fallback_local": fallback, "open_browser": False, "wait_for_port": True})]
 
 
 # ----------------------------------------------------------------- collector edges

@@ -6,7 +6,7 @@ import json
 import unittest
 from decimal import Decimal
 
-from support import IsolatedTestCase
+from support import REAL_PRICE_COMMANDS, IsolatedTestCase
 from test_plan import ORIGIN, REPO, sample
 
 from prism_factory import usage
@@ -351,6 +351,9 @@ class SharedPriceSourceTests(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"PATH": f"{self.bin}:/usr/bin:/bin"})
         patcher.start()
         self.addCleanup(patcher.stop)
+        commands = mock.patch.object(usage, "PRICE_COMMANDS", REAL_PRICE_COMMANDS)
+        commands.start()
+        self.addCleanup(commands.stop)
 
     def tool(self, name, script):
         import os

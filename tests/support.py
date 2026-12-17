@@ -17,6 +17,13 @@ ROOT = Path(__file__).resolve().parent.parent
 # Tests swap $HOME; keep the Docker CLI pointed at the operator's real context.
 REAL_DOCKER_CONFIG = os.environ.get("DOCKER_CONFIG") or str(Path.home() / ".docker")
 SRC = ROOT / "src"
+from prism_factory import usage as _usage  # noqa: E402
+
+# Never price through the prism-ledger or 100xprism installed on this machine: tests price with
+# Factory's own table, so results and coverage do not depend on what happens to be installed.
+# SharedPriceSourceTests restores the real order to test it.
+REAL_PRICE_COMMANDS = _usage.PRICE_COMMANDS
+_usage.PRICE_COMMANDS = ()
 
 FAKE_DOCKER_READY = "#!/bin/sh\necho 27.0.1\n"
 FAKE_DOCKER_DOWN = "#!/bin/sh\necho 'Cannot connect to the Docker daemon' >&2\nexit 1\n"
