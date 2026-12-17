@@ -146,7 +146,7 @@ def test_factory_source_follows_factory_backend(tmp_path, monkeypatch):
     (root / "backend.json").write_text(json.dumps({"backend": "postgres", "managed": True, "port": 55999}))
     (root / "postgres" / "credentials.json").write_text(json.dumps({"password": "pw"}))
     assert c.factory_source() == ("postgres", "postgresql://factory:pw@127.0.0.1:55999/factory")
-    assert "pw" not in c.describe_source(c.factory_source())
+    assert c.describe_source(c.factory_source()) == "postgres factory@127.0.0.1:55999/factory"
     (root / "backend.json").write_text(json.dumps({"backend": "postgres", "managed": False, "url": "postgresql://u:***@h/db"}))
     with pytest.raises(c.SourceError, match="FACTORY_DATABASE_URL"):
         c.factory_source()  # never falls back to the leftover SQLite file

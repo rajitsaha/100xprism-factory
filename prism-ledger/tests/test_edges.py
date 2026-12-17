@@ -129,6 +129,27 @@ def test_host_save_survives_an_unwritable_config(monkeypatch, tmp_path):
     assert c.host(save=True) == "mac"
 
 
+@pytest.mark.parametrize("url", [
+    "postgresql://user:p%40ss:w@db.example.com:5432/ledger?sslmode=require",
+    "postgresql://user:raw@pa@ss@db.example.com:5432/ledger",
+    "postgresql://user@db.example.com:5432/ledger?password=sekret&sslmode=require",
+    "host=db.example.com port=5432 user=user password=sekret dbname=ledger",
+])
+def test_described_sources_never_carry_a_password(url):
+    text = c.describe_source(("postgres", url))
+    assert not any(secret in text for secret in ("p%40ss", "ss:w", "raw", "pa@ss", "sekret", "password", "sslmode"))
+    assert text in ("postgres user@db.example.com:5432/ledger", "postgres (unparseable connection string)")
+    assert c.describe_source(("postgres", "postgresql://h/db")) == "postgres h/db"
+
+
+def test_managed_password_is_url_encoded():
+    root = c.factory_state_root()
+    (root / "postgres").mkdir(parents=True)
+    (root / "backend.json").write_text(json.dumps({"backend": "postgres", "managed": True}))
+    (root / "postgres" / "credentials.json").write_text(json.dumps({"password": "a@b/c:d"}))
+    assert c.factory_source() == ("postgres", "postgresql://factory:a%40b%2Fc%3Ad@127.0.0.1:55432/factory")
+
+
 def test_unparseable_summaries_are_skipped():
     rows = [("session_summaries", "k", {"session_key": "k", "summary_json": "{not json"}),
             ("session_summaries", "j", {"session_key": "j", "summary_json": None}),

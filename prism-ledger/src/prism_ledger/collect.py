@@ -109,7 +109,8 @@ def factory_source() -> tuple[str, object] | None:
                     raise SourceError("Factory uses its managed Postgres, but its credentials file "
                                       f"{root / 'postgres' / 'credentials.json'} could not be read.") from exc
                 port = int(conf.get("port") or MANAGED_PG_PORT)
-                return "postgres", f"postgresql://factory:{password}@127.0.0.1:{port}/factory"
+                from urllib.parse import quote
+                return "postgres", f"postgresql://factory:{quote(str(password), safe='')}@127.0.0.1:{port}/factory"
             url = os.environ.get("FACTORY_DATABASE_URL")
             if not url:  # backend.json keeps only a redacted URL
                 raise SourceError("Factory uses an external Postgres database, but FACTORY_DATABASE_URL is not set. "
@@ -121,14 +122,28 @@ def factory_source() -> tuple[str, object] | None:
 
 
 def describe_source(source) -> str | None:
-    """``source`` with any password removed, for messages."""
+    """``source`` for messages and ``ledger.runs``: user, host, port and database only.
+
+    Rebuilt from the parsed connection string, so no password or query parameter
+    (which may also carry one) can appear, whatever characters it contains.
+    """
     if source is None:
         return None
     kind, target = source
-    if kind == "postgres":
-        import re
-        return "postgres " + re.sub(r"://([^:/@]+):[^@]*@", r"://\1:***@", str(target))
-    return f"sqlite {target}"
+    if kind != "postgres":
+        return f"sqlite {target}"
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+        info = conninfo_to_dict(str(target))
+    except Exception:  # never echo a string we could not parse
+        return "postgres (unparseable connection string)"
+    host, port = str(info.get("host") or ""), str(info.get("port") or "")
+    if "@" in host or (port and not port.isdigit()):  # a raw "@" in the password splits early
+        return "postgres (unparseable connection string)"
+    where = str(info.get("host") or "localhost") + (f":{info['port']}" if info.get("port") else "")
+    user = f"{info['user']}@" if info.get("user") else ""
+    database = f"/{info['dbname']}" if info.get("dbname") else ""
+    return f"postgres {user}{where}{database}"
 
 
 def tokens_db() -> Path:
