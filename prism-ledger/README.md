@@ -107,15 +107,19 @@ The scanner used to run inside 100xprism (`com.100xprism.token-economics`). On i
 `prism-ledger dashboard [--port 8766] [--open] [--source auto|postgres|local]` serves one read-only page on `127.0.0.1` for Factory work, spend and session tokens. `100xprism-factory dashboard` with no epic opens the same page. It refreshes every minute.
 
 - **Where the data comes from:** with `auto` (the default) it reads the Postgres ledger when `PRISM_LEDGER_DATABASE_URL` is set, and adds this machine's live Factory and token data exactly as the next `collect` will store them, so the page is current between hourly runs without counting anything twice. Without a ledger URL it reads this machine's data only. If Postgres cannot be reached it falls back to the local data and says so on the page. `--source postgres` shows the ledger alone. Every source goes through the same code, so they show the same numbers.
-- **Factory work:** every epic with its tasks by state (done, open, stopped) and a progress bar. **Task graph** opens the epic's plan as a dependency graph: each task shows the same status as Factory's live epic page (Running, Waiting, Passed, Failed, Stopped, Retired, Draft), its PR, its attempts and whether Claude Code or Codex ran it; dashed edges are prerequisites not yet met. **Show as table** lists the same tasks. Only task ids and dependencies leave the machine; plan text, requirements and checks do not.
+- **Factory work:** every epic with its tasks by state (done, failed, open, stopped) and a progress bar. **Task graph** opens the epic's plan as a dependency graph: each task shows the same status as Factory's live epic page (Running, Waiting, Passed, Failed, Stopped, Retired, Draft), its PR, its attempts and whether Claude Code or Codex ran it; dashed edges are prerequisites not yet met. **Show as table** lists the same tasks. Only task ids and dependencies leave the machine; plan text, requirements and checks do not.
 - **All AI sessions:** what used to be 100xprism's dashboard on port 8787: spend and tokens per day by model, cache hit rate, unpriced tokens, purpose, main vs sub-agents, models, projects, sessions, skills, context size, recommendations, and transcript search when it is enabled. Models without a listed price stay unpriced instead of being guessed.
 
-- **Totals:** known spend, sessions with unknown cost, sessions and tasks, tokens, agent time, and cost per task.
-- **Factory spend per day:** stacked by worker and reviewer, with a hover breakdown and a table view.
-- **Session usage** by invocation, PR, activity, and 100xprism session. The table shows input, output, cache reads, cache writes, and reported or estimated cost.
-- **Spend by model**, and **Session tokens per day**. Switch between Factory sessions (including Claude and Codex workers and reviewers) and 100xprism token economics. The chart keeps these sources separate to avoid counting the same session twice.
-- **Spend by task:** sortable and searchable, with links to each GitHub issue and PR.
-- Filters for 7, 30 or 90 days or all time, and by repository. Light and dark themes.
+Four pages, each with an ⓘ beside every figure and colour that says how it is calculated:
+
+- **Overview:** Total spend, then its two parts, which never overlap: **Factory spend** (agent runs plus orchestration) and **AI sessions** (your own Claude Code, Codex, Cursor, Pi and Antigravity sessions). Then what needs attention (failed tasks, runs with unknown cost, unpriced models), data freshness, Factory spend per day and spend by epic.
+- **Work:** each epic with a progress bar and a key: done, failed, open and stopped tasks, whose columns add up to the epic's tasks. Epic pages show the full description, the task graph and spend per task.
+- **Spend:** Factory spend, provider-reported and estimated, orchestration, unknown-cost runs, agent runs, tokens, agent time and cost per task. **Factory spend per day** is stacked by worker, reviewer, orchestrator and other, with a hover breakdown and a table view. **Spend by model**, **spend by task** (sortable and searchable, with links to each GitHub issue and PR) and **session usage** by invocation, PR and activity.
+- **AI sessions:** the views listed under All AI sessions above.
+
+**Orchestration** is the Claude Code or Codex session that drove Factory. Factory records the session, day and epic whenever a session runs a command that changes Factory's state; `100xprism-factory usage orchestration` fills in earlier days from the transcripts. On those days the session's usage is priced at API list prices, split between epics by their share of its commands, and shown as each epic's Orchestration. It is taken out of AI sessions, so nothing is counted twice.
+
+Every page filters by 7, 30 or 90 days or all time, and by repository, in light and dark themes.
 
 ## Commands
 

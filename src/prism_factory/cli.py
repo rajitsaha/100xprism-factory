@@ -461,6 +461,32 @@ def _usage_breakdown(ctx: Context, args) -> dict:
     return envelope(ctx, "ok", "usage_activities_updated", repo=repo.canonical, usage=result)
 
 
+@command("usage.orchestration", capability=LOCAL_DRAFT)
+def _usage_orchestration(ctx: Context, args) -> dict:
+    """Fill in past orchestration from this machine's Claude Code and Codex transcripts."""
+    from pathlib import Path
+
+    from . import orchestrator_history as history
+
+    claude, codex = history.default_roots()
+    claude = Path(args.claude_dir).expanduser() if args.claude_dir else claude
+    codex = Path(args.codex_dir).expanduser() if args.codex_dir else codex
+    found = history.commands([*history.claude_calls(claude), *history.codex_calls(codex)])
+    with _open_store(ctx) as store:
+        result = history.backfill(store, found, since=args.since, dry_run=args.dry_run)
+    return envelope(ctx, "ok", "orchestration_previewed" if args.dry_run else "orchestration_backfilled",
+                    orchestration=result)
+
+
+def _day(value: str) -> str:
+    import datetime as dt
+
+    try:
+        return dt.date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise InvalidInput("invalid_input", f"{value!r} is not a day (YYYY-MM-DD).") from None
+
+
 @command("dashboard")
 def _dashboard(ctx: Context, args) -> dict:
     from .dashboard import DashboardServer
@@ -814,6 +840,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".")
     p.add_argument("--stdin", action="store_true")
     p.set_defaults(handler="usage.breakdown")
+    p = usage_commands.add_parser(
+        "orchestration", help="Fill in past orchestration from this machine's Claude Code and Codex transcripts")
+    p.add_argument("--since", type=_day, default=None, help="Only days from this one (YYYY-MM-DD)")
+    p.add_argument("--dry-run", action="store_true", help="Show what would be recorded; write nothing")
+    p.add_argument("--claude-dir", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--codex-dir", default=None, help=argparse.SUPPRESS)
+    p.set_defaults(handler="usage.orchestration")
 
     p = sub.add_parser("intake", help="Classify /factory input read from stdin")
     p.add_argument("--repo", default=".")
