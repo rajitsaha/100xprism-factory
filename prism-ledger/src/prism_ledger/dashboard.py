@@ -35,17 +35,17 @@ FACTORY_TABLES = ("repos", "epics", "plan_revisions", "tasks", "attempts", "invo
 
 
 def load_postgres(pg_url: str):
-    """Raw factory rows ``(host, lineage, table, pk, data)``, session rows and the last run from the ledger."""
+    """Raw factory rows ``(owner, host, lineage, table, pk, data)``, session rows and the last run from the ledger."""
     import psycopg
 
     from .collect import CONNECT_TIMEOUT
 
-    with psycopg.connect(pg_url, connect_timeout=CONNECT_TIMEOUT) as pg, pg.cursor() as cur:
+    with psycopg.connect(pg_url, connect_timeout=CONNECT_TIMEOUT, prepare_threshold=None) as pg, pg.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")  # one consistent picture
-        cur.execute("""SELECT host, lineage, tbl, pk, data FROM ledger.raw_rows
+        cur.execute("""SELECT owner_id::text, host, lineage, tbl, pk, data FROM ledger.raw_rows
                        WHERE source = 'factory' AND tbl = ANY(%s)""", (list(FACTORY_TABLES),))
         factory = [tuple(r) for r in cur.fetchall()]
-        cur.execute("""SELECT host, session_key, tool, project, day, model, input_tokens, output_tokens,
+        cur.execute("""SELECT owner_id::text AS owner, host, session_key, tool, project, day, model, input_tokens, output_tokens,
                               cache_read_tokens, cache_creation_tokens FROM ledger.session_usage""")
         cols = [d.name for d in cur.description]
         sessions = [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -78,7 +78,7 @@ def load_local():
     from . import collect as c
 
     h = c.host()
-    return [(h, "", t, pk, d) for t, pk, d in _local_factory()], _local_sessions(h), []
+    return [("", h, "", t, pk, d) for t, pk, d in _local_factory()], _local_sessions(h), []
 
 
 def merge_live(archive, live, h: str):
@@ -86,16 +86,17 @@ def merge_live(archive, live, h: str):
     replace their stored copies in the lineage they continue (see ``collect.match_lineage``)."""
     from . import collect as c
 
-    births = defaultdict(dict)
-    for host, lineage, table, pk, data in archive:
+    births, owner = defaultdict(dict), ""
+    for row_owner, host, lineage, table, pk, data in archive:
         if host == h:
+            owner = owner or row_owner
             known = births[lineage]
             if (b := c.birth(table, data)) is not None:
                 known[(table, pk)] = b
     lineage = c.choose_lineage(births, live)
     fresh = {(table, pk) for table, pk, _ in live}
-    kept = [r for r in archive if not (r[0] == h and r[1] == lineage and (r[2], r[3]) in fresh)]
-    return kept + [(h, lineage, table, pk, data) for table, pk, data in live]
+    kept = [r for r in archive if not (r[1] == h and r[2] == lineage and (r[3], r[4]) in fresh)]
+    return kept + [(owner, h, lineage, table, pk, data) for table, pk, data in live]
 
 
 def merge_sessions(archive, live):
@@ -105,8 +106,8 @@ def merge_sessions(archive, live):
 
 
 def scoped(rows):
-    """``(host, lineage, table, pk, data)`` to the model's ``(scope, table, data)``."""
-    return [(f"{h}#{lineage}" if lineage else h, t, d) for h, lineage, t, _, d in rows]
+    """``(owner, host, lineage, table, pk, data)`` to the model's ``(scope, table, data)``."""
+    return [(model.scope_of(owner, h, lineage), t, d) for owner, h, lineage, t, _, d in rows]
 
 
 def _price_token_sessions(sessions, days):
