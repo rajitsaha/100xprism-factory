@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="/static/logo.svg">
+<link rel="stylesheet" href="/static/app.css?v={{version}}">
+<title>Reset your password · 100xPrism</title>
+<script src="/static/captcha.js?v={{version}}" defer></script>
+</head>
+<body class="viz-root auth" data-captcha="{{captcha}}">
+<main id="main">
+  <a class="brand" href="/"><img src="/static/logo.svg" alt=""> 100xPrism</a>
+  <div class="card">
+    <h1>Reset your password</h1>
+    <p class="sub">Enter your email. If an account exists for it, we send a link to choose a new password.</p>
+    <p class="banner notice" role="status">{{message}}</p>
+    <form method="post" action="/auth/reset">
+      <input type="hidden" name="form" value="{{form}}">
+      <div class="field"><label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="email" required maxlength="254"></div>
+      <div class="captcha" id="captcha"><div class="cf-turnstile" data-sitekey="{{site_key}}"></div></div>
+      <button class="btn primary wide" type="submit">Send reset link</button>
+    </form>
+    <div class="links-row"><a href="/sign-in">Back to sign in</a></div>
+  </div>
+</main>
+</body>
+</html>

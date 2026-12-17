@@ -61,8 +61,11 @@ jobs:
         working-directory: prism-ledger
         run: |
           docker pull -q postgres:16-alpine
-          python -m pip install pytest '.'
+          python -m pip install pytest httpx '.[portal]'
           python -m pytest -q tests
+      - name: Front-end tests (node)
+        working-directory: prism-ledger
+        run: node --test tests/js/
 
   package:
     name: package smoke

@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS ledger.device_requests (
   os             TEXT,
   cli_version    TEXT,
   ip             TEXT,
+  port           INTEGER CHECK (port BETWEEN 1024 AND 65535),
   requested_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
   expires_at     TIMESTAMPTZ NOT NULL,
   decision       TEXT CHECK (decision IN ('approved', 'denied')),
@@ -150,10 +151,24 @@ CREATE OR REPLACE FUNCTION ledger.is_admin() RETURNS boolean
     SELECT 1 FROM ledger.members WHERE user_id = ledger.uid() AND status = 'active' AND role = 'admin')
 $$;
 
+-- Internal: called only by the definer functions below (members cannot execute it).
 CREATE OR REPLACE FUNCTION ledger.audit_write(p_action text, p_target text, p_detail jsonb)
   RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = '' AS $$
   INSERT INTO ledger.audit (actor, action, target, detail) VALUES (ledger.uid(), p_action, p_target, p_detail)
 $$;
+
+-- An admin looking at someone else's data ('all' or a member id) is recorded before the read.
+CREATE OR REPLACE FUNCTION ledger.audit_admin_view(p_scope text)
+  RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+BEGIN
+  IF NOT ledger.is_admin() THEN
+    RAISE EXCEPTION 'admin only' USING ERRCODE = '42501';
+  END IF;
+  IF p_scope <> 'all' AND NOT EXISTS (SELECT 1 FROM ledger.members WHERE user_id::text = p_scope) THEN
+    RAISE EXCEPTION 'no such member' USING ERRCODE = 'P0002';
+  END IF;
+  PERFORM ledger.audit_write('admin.view', p_scope, NULL);
+END $$;
 
 -- ------------------------------------------------------------------ members
 -- Called by the portal after Supabase Auth has verified the sign-in. p_verified is true
@@ -278,32 +293,39 @@ $$;
 
 -- ------------------------------------------------------------------ machines
 CREATE OR REPLACE FUNCTION ledger.device_request_create(p_id text, p_mode text, p_verifier_hash text,
-    p_user_code text, p_machine text, p_os text, p_cli text, p_ip text, p_ttl interval)
+    p_user_code text, p_machine text, p_os text, p_cli text, p_ip text, p_port integer, p_ttl interval)
   RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 BEGIN
   DELETE FROM ledger.device_requests WHERE expires_at < now() - interval '1 day';
   IF (SELECT count(*) FROM ledger.device_requests WHERE ip = p_ip AND requested_at > now() - interval '10 minutes') >= 10 THEN
     RAISE EXCEPTION 'too many requests' USING ERRCODE = '53400';
   END IF;
-  INSERT INTO ledger.device_requests (id, mode, verifier_hash, user_code, machine, os, cli_version, ip, expires_at)
+  IF (p_mode = 'loopback') <> (p_port IS NOT NULL) THEN
+    RAISE EXCEPTION 'a loopback request needs its port, a device-code request none' USING ERRCODE = '22023';
+  END IF;
+  INSERT INTO ledger.device_requests (id, mode, verifier_hash, user_code, machine, os, cli_version, ip, port, expires_at)
     VALUES (p_id, p_mode, p_verifier_hash, p_user_code, left(p_machine, 100), left(p_os, 60), left(p_cli, 40),
-            left(p_ip, 64), now() + p_ttl);
+            left(p_ip, 64), p_port, now() + p_ttl);
 END $$;
 
 -- What the approval page shows. A loopback request is found by its id; a device-code
 -- request only by the code the person typed.
 CREATE OR REPLACE FUNCTION ledger.device_request_show(p_id text, p_user_code text)
   RETURNS TABLE (id text, mode text, user_code text, machine text, os text, cli_version text, ip text,
-                 requested_at timestamptz, expires_at timestamptz, decision text)
+                 requested_at timestamptz, expires_at timestamptz, decision text, port integer)
   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
-  SELECT r.id, r.mode, r.user_code, r.machine, r.os, r.cli_version, r.ip, r.requested_at, r.expires_at, r.decision
+  SELECT r.id, r.mode, r.user_code, r.machine, r.os, r.cli_version, r.ip, r.requested_at, r.expires_at, r.decision,
+         r.port
   FROM ledger.device_requests r
   WHERE ledger.is_active() AND r.consumed_at IS NULL
     AND ((p_id IS NOT NULL AND r.id = p_id AND r.mode = 'loopback')
       OR (p_user_code IS NOT NULL AND r.user_code = upper(p_user_code)))
 $$;
 
-CREATE OR REPLACE FUNCTION ledger.device_request_decide(p_id text, p_approve boolean, p_grant_hash text)
+-- Decided by the same rule the page looks it up by: a loopback request by its id, a
+-- device-code request only together with the code the person typed.
+CREATE OR REPLACE FUNCTION ledger.device_request_decide(p_id text, p_user_code text, p_approve boolean,
+                                                        p_grant_hash text)
   RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE
   v ledger.device_requests;
@@ -311,7 +333,8 @@ BEGIN
   IF NOT ledger.is_active() THEN
     RAISE EXCEPTION 'active members only' USING ERRCODE = '42501';
   END IF;
-  SELECT * INTO v FROM ledger.device_requests WHERE id = p_id FOR UPDATE;
+  SELECT * INTO v FROM ledger.device_requests r WHERE r.id = p_id
+    AND (r.mode = 'loopback' OR r.user_code = upper(COALESCE(p_user_code, ''))) FOR UPDATE;
   IF NOT FOUND OR v.consumed_at IS NOT NULL THEN
     RETURN 'missing';
   ELSIF v.expires_at < now() THEN
@@ -417,7 +440,8 @@ CREATE POLICY devices_read ON ledger.devices FOR SELECT TO ledger_user
   USING ((SELECT ledger.is_active()) AND (user_id = (SELECT ledger.uid()) OR (SELECT ledger.is_admin())));
 DROP POLICY IF EXISTS audit_read ON ledger.audit;
 CREATE POLICY audit_read ON ledger.audit FOR SELECT TO ledger_user
-  USING ((SELECT ledger.is_admin()) OR ((SELECT ledger.is_active()) AND target = (SELECT ledger.uid())::text));
+  USING ((SELECT ledger.is_admin()) OR ((SELECT ledger.is_active())
+    AND (target = (SELECT ledger.uid())::text OR (action = 'admin.view' AND target = 'all'))));
 
 GRANT SELECT ON ledger.members, ledger.allowed_emails, ledger.devices, ledger.audit TO ledger_user;
 
@@ -425,15 +449,15 @@ GRANT SELECT ON ledger.members, ledger.allowed_emails, ledger.devices, ledger.au
 -- few it needs before it knows who is calling (sign-in, sessions, machine sign-in).
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ledger FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ledger.claims(), ledger.uid(), ledger.scope(), ledger.is_active(), ledger.is_admin(),
-  ledger.audit_write(text, text, jsonb), ledger.admin_set_member(uuid, text, text),
+  ledger.audit_admin_view(text), ledger.admin_set_member(uuid, text, text),
   ledger.admin_allow(text, text, boolean), ledger.device_request_show(text, text),
-  ledger.device_request_decide(text, boolean, text), ledger.device_update(text, text, boolean)
+  ledger.device_request_decide(text, text, boolean, text), ledger.device_update(text, text, boolean)
   TO ledger_user;
 GRANT EXECUTE ON FUNCTION ledger.claims(), ledger.uid(),
   ledger.ensure_member(uuid, text, boolean, text, text),
   ledger.session_create(text, uuid, text, text, text, text, interval), ledger.session_get(text, interval),
   ledger.session_tokens(text), ledger.session_update(text, text, text, text), ledger.session_delete(text),
-  ledger.device_request_create(text, text, text, text, text, text, text, text, interval),
+  ledger.device_request_create(text, text, text, text, text, text, text, text, integer, interval),
   ledger.device_redeem(text, text, text, text, text), ledger.device_lookup(text, interval),
   ledger.device_touch(text, text)
   TO portal_login;

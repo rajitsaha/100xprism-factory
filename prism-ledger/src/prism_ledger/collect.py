@@ -28,7 +28,7 @@ import sys
 import time
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 FACTORY_TABLES = {
@@ -377,6 +377,15 @@ def row_hash(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _plausible_day(day) -> bool:
+    """``YYYY-MM-DD`` between 2020 and two days from now."""
+    try:
+        parsed = datetime.strptime(str(day), "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return parsed.year >= 2020 and parsed <= (datetime.now(timezone.utc) + timedelta(days=2)).date() and len(str(day)) == 10
+
+
 def flatten_sessions(rows) -> list[dict]:
     """Turn session_summaries.summary_json into day x model token rows."""
     out = []
@@ -388,8 +397,8 @@ def flatten_sessions(rows) -> list[dict]:
         except (TypeError, ValueError):
             continue
         for day, models in (s.get("by_day_model") or {}).items():
-            if day == "unknown":
-                continue
+            if not _plausible_day(day) or not isinstance(models, dict):
+                continue  # "unknown", or a malformed or forged date
             for model, t in models.items():
                 out.append({
                     "session_key": data["session_key"], "tool": data["tool"], "project": data.get("project"),

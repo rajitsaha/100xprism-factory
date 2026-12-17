@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="/static/logo.svg">
+<link rel="stylesheet" href="/static/app.css?v={{version}}">
+<title>No access · 100xPrism</title>
+</head>
+<body class="viz-root auth" data-status="{{status}}">
+<main id="main">
+  <a class="brand" href="/"><img src="/static/logo.svg" alt=""> 100xPrism</a>
+  <div class="card">
+    <h1>You don't have access</h1>
+    <p class="banner notice" role="status">{{message}}</p>
+    <p>You are signed in as <strong>{{email}}</strong>. This account's status is <strong>{{status}}</strong>.</p>
+    <ul>
+      <li><strong>Declined</strong> means an admin did not approve this account.</li>
+      <li><strong>Suspended</strong> means an admin turned off access. Data already uploaded stays, but you can't see it and your machines can't upload.</li>
+    </ul>
+    <p>If you think this is a mistake, contact the person who runs this portal.</p>
+    <form method="post" action="/auth/logout">
+      <input type="hidden" name="csrf" value="{{csrf}}">
+      <button class="btn wide" type="submit">Use a different Google account</button>
+    </form>
+  </div>
+</main>
+</body>
+</html>
