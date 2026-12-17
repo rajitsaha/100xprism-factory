@@ -1,4 +1,4 @@
-"""prism-ledger CLI: collect | snapshot | report."""
+"""prism-ledger CLI: scan, collect, push, login, migrate, dashboard, portal, service and reports."""
 
 from __future__ import annotations
 
@@ -50,6 +50,11 @@ def main(argv=None) -> int:
     sub.add_parser("price", help="Price token usage read as JSON from stdin (list prices)", add_help=False)
     sub.add_parser("scan", help="Scan local AI tool logs (Claude Code, Codex, Cursor, Pi) into the token database",
                    add_help=False)
+    m = sub.add_parser("migrate", help="Apply pending ledger schema changes (needs the database owner's URL)")
+    m.add_argument("--admin-email", help="The portal's first admin: their first verified sign-in becomes admin "
+                                         "and owns the rows already in the ledger")
+    m.add_argument("--portal-password-stdin", action="store_true",
+                   help="Read a password for the portal's database login (portal_login) from stdin and set it")
     s = sub.add_parser("snapshot", help="Write dated read-only copies of both SQLite sources")
     s.add_argument("--dest", default=str(Path.home() / ".local" / "share" / "prism-ledger" / "backups"))
     s.add_argument("--keep", type=int, default=60, help="Daily snapshots to keep per source")
@@ -111,10 +116,21 @@ def main(argv=None) -> int:
             old = sorted(dest.glob(f"{prefix}*.sqlite3"))[:-a.keep]
             for f in old:
                 f.unlink()
+    elif a.cmd == "migrate":
+        from . import migrate
+        try:
+            if a.portal_password_stdin:
+                migrate.set_portal_password(_url(), sys.stdin.readline().strip())
+            out = migrate.apply(_url(), bootstrap_admin_email=a.admin_email)
+        except migrate.MigrationError as exc:
+            sys.exit(f"prism-ledger: {exc}")
+        print(json.dumps(out, indent=2))
+        return 0 if "waiting" not in out else 3
     elif a.cmd == "collect":
+        from .migrate import MigrationError
         try:
             print(json.dumps(c.collect_with_retry(_url())))
-        except c.SourceError as exc:
+        except (c.SourceError, MigrationError) as exc:
             sys.exit(f"prism-ledger: {exc}")
     elif a.cmd == "dashboard":
         from .dashboard import serve

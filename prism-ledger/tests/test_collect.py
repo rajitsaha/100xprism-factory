@@ -50,6 +50,8 @@ def pg_url():
             psycopg.connect(url).close(); break
         except Exception:
             time.sleep(0.5)
+    from prism_ledger import migrate
+    migrate.apply(url, bootstrap_owner="00000000-0000-4000-8000-000000000001")
     yield url
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 

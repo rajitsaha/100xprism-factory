@@ -171,7 +171,7 @@ def test_failed_collection_is_recorded_and_rolled_back(env, ledger, monkeypatch)
     with pytest.raises(RuntimeError):
         c.collect(ledger)
     with psycopg.connect(ledger) as pg:
-        assert pg.execute("SELECT status, detail FROM ledger.runs").fetchone() == ("failed", "bad token data")
+        assert pg.execute("SELECT status, detail FROM ledger.runs").fetchone() == ("failed", "failed: RuntimeError")  # never the error text
         assert pg.execute("SELECT count(*) FROM ledger.raw_rows").fetchone()[0] == 0
 
 

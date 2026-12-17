@@ -2,9 +2,10 @@
 
 Sources are opened read-only. The Factory source is the database Factory is
 configured to use (``backend.json`` in its state root: SQLite or Postgres),
-never a file left behind by a backend switch. Every run is idempotent:
-unchanged rows only bump ``last_seen``; new or changed rows also append to
-``raw_history``.
+never a file left behind by a backend switch. Only the columns in
+:mod:`prism_ledger.minimize` leave the machine. Every run is idempotent:
+unchanged rows are not sent again; new or changed rows also append to
+``raw_history``. Every row belongs to an owner (a portal member).
 
 Row identity. Factory's integer ids restart in a rebuilt database, so
 ``(host, table, id)`` alone can name two different records. Every stored row
@@ -317,21 +318,22 @@ def version(table: str, data: dict) -> tuple | None:
     return tuple(int(v) if isinstance(v, int) or str(v).lstrip("-").isdigit() else str(v) for v in values)
 
 
-def match_lineage(stored: dict, snapshot) -> str | None:
-    """The lineage that ``snapshot`` continues, or ``None`` when it starts a new one.
+def match_births(stored: dict, births) -> str | None:
+    """The lineage that a snapshot continues, or ``None`` when it starts a new one.
 
-    ``stored`` maps each lineage to ``{(table, pk): birth}``. A lineage qualifies
-    when no row it shares with the snapshot has a different birth; the one sharing
-    the most rows wins, and ties go to the newest.
+    ``stored`` maps each lineage to ``{(table, pk): birth}``; ``births`` lists the
+    snapshot's ``(table, pk, birth)``. A lineage qualifies when no row it shares with
+    the snapshot has a different birth; the one sharing the most rows wins, and ties
+    go to the newest.
     """
     best, best_overlap = None, -1
     for lineage in sorted(stored, reverse=True):  # ids are creation timestamps; "" is the oldest
         known, overlap = stored[lineage], 0
-        for table, pk, data in snapshot:
+        for table, pk, born in births:
             seen = known.get((table, pk))
             if seen is None:
                 continue
-            if seen != birth(table, data):
+            if seen != born:
                 break
             overlap += 1
         else:
@@ -340,12 +342,22 @@ def match_lineage(stored: dict, snapshot) -> str | None:
     return best
 
 
-def choose_lineage(stored: dict, snapshot) -> str:
-    """:func:`match_lineage`, or a new lineage id (``""`` for a host's first)."""
-    found = match_lineage(stored, snapshot)
+def match_lineage(stored: dict, snapshot) -> str | None:
+    """:func:`match_births` for ``(table, pk, data)`` rows."""
+    return match_births(stored, [(table, pk, birth(table, data)) for table, pk, data in snapshot])
+
+
+def choose_births(stored: dict, births) -> str:
+    """:func:`match_births`, or a new lineage id (``""`` for a host's first)."""
+    found = match_births(stored, births)
     if found is not None:
         return found
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") if stored else ""
+
+
+def choose_lineage(stored: dict, snapshot) -> str:
+    """:func:`match_lineage`, or a new lineage id (``""`` for a host's first)."""
+    return choose_births(stored, [(table, pk, birth(table, data)) for table, pk, data in snapshot])
 
 
 def session_keys(rows) -> set[str]:
@@ -439,34 +451,63 @@ def collect_with_retry(pg_url: str, delays=RETRY_DELAYS, sleep=time.sleep) -> di
     raise AssertionError("unreachable")
 
 
-UPSERT = """INSERT INTO ledger.raw_rows (source, host, lineage, tbl, pk, data, row_hash)
-  VALUES (%s,%s,%s,%s,%s,%s,%s)
-  ON CONFLICT (source, host, lineage, tbl, pk) DO UPDATE
+UPSERT = """INSERT INTO ledger.raw_rows (owner_id, source, host, lineage, tbl, pk, data, row_hash)
+  VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+  ON CONFLICT (owner_id, source, host, lineage, tbl, pk) DO UPDATE
     SET last_seen = now(), data = EXCLUDED.data, row_hash = EXCLUDED.row_hash"""
-HISTORY = """INSERT INTO ledger.raw_history (source, host, lineage, tbl, pk, data, row_hash)
-  VALUES (%s,%s,%s,%s,%s,%s,%s)"""
-SESSION_UPSERT = """INSERT INTO ledger.session_usage (host, session_key, tool, project, day, model,
+HISTORY = """INSERT INTO ledger.raw_history (owner_id, source, host, lineage, tbl, pk, data, row_hash)
+  VALUES (%s,%s,%s,%s,%s,%s,%s,%s)"""
+SESSION_UPSERT = """INSERT INTO ledger.session_usage (owner_id, host, session_key, tool, project, day, model,
     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
-  VALUES (%(host)s,%(session_key)s,%(tool)s,%(project)s,%(day)s,%(model)s,
+  VALUES (%(owner_id)s,%(host)s,%(session_key)s,%(tool)s,%(project)s,%(day)s,%(model)s,
     %(input_tokens)s,%(output_tokens)s,%(cache_read_tokens)s,%(cache_creation_tokens)s)
-  ON CONFLICT (host, session_key, day, model) DO UPDATE SET
+  ON CONFLICT (owner_id, host, session_key, day, model) DO UPDATE SET
     tool=EXCLUDED.tool, project=EXCLUDED.project,
     input_tokens=EXCLUDED.input_tokens, output_tokens=EXCLUDED.output_tokens,
     cache_read_tokens=EXCLUDED.cache_read_tokens,
     cache_creation_tokens=EXCLUDED.cache_creation_tokens, collected_at=now()"""
-# A session still in the source is complete there: drop day x model rows it no longer has.
+# A session whose summary was just written is complete: drop day x model rows it no longer has.
 SESSION_PRUNE = """DELETE FROM ledger.session_usage s
-  WHERE s.host = %s AND s.session_key = ANY(%s)
+  WHERE s.owner_id = %s AND s.host = %s AND s.session_key = ANY(%s)
     AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[], %s::date[], %s::text[]) AS k(session_key, day, model)
                     WHERE k.session_key = s.session_key AND k.day = s.day AND k.model = s.model)"""
+SEEN = """INSERT INTO ledger.sources_seen (owner_id, host, source, lineage) VALUES (%s, %s, %s, %s)
+  ON CONFLICT (owner_id, host, source, lineage) DO UPDATE SET last_seen = now()"""
+BUMP = """INSERT INTO ledger.owner_versions (owner_id, version) VALUES (%s, 1)
+  ON CONFLICT (owner_id) DO UPDATE SET version = ledger.owner_versions.version + 1, changed_at = now()"""
 
 
-def _stored(pg, h: str):
-    """Row hashes, factory births per lineage, and versions for this host's stored rows."""
+def gather(source=None) -> list[tuple[str, list]]:
+    """This machine's uploadable rows, per source: read read-only, then minimized."""
+    from . import minimize
+
+    sources = []
+    source = factory_source() if source is None else source
+    if source is not None:
+        sources.append(("factory", minimize.rows("factory", read_factory(source))))
+    if tokens_db().exists():
+        with closing(open_ro(tokens_db())) as c:
+            sources.append(("tokens", minimize.rows("tokens", read_rows(c, TOKEN_TABLES))))
+    return sources
+
+
+def manifest(sources) -> dict:
+    """What a machine holds, without the rows: ``{source: [[table, pk, hash, birth, version]]}``."""
+    out = {}
+    for name, rows in sources:
+        out[name] = [[table, pk, row_hash(data), birth(table, data) if name == "factory" else None,
+                      list(v) if name == "factory" and (v := version(table, data)) is not None else None]
+                     for table, pk, data in rows]
+    return out
+
+
+def _stored(pg, owner: str, h: str):
+    """Row hashes, factory births per lineage, and versions for one owner's host."""
     fields = ", ".join(f"data->>'{f}'" for f in IDENTITY_COLUMNS)
     hashes, births, versions = {}, defaultdict(dict), {}
     for source, lineage, table, pk, digest, *values in pg.execute(
-            f"SELECT source, lineage, tbl, pk, row_hash, {fields} FROM ledger.raw_rows WHERE host = %s", (h,)):
+            f"SELECT source, lineage, tbl, pk, row_hash, {fields} FROM ledger.raw_rows"
+            " WHERE owner_id = %s AND host = %s", (owner, h)):
         hashes[(source, lineage, table, pk)] = digest
         if source != "factory":
             continue
@@ -479,83 +520,128 @@ def _stored(pg, h: str):
     return hashes, births, versions
 
 
-def collect(pg_url: str) -> dict:
-    import psycopg
+def plan(pg, owner: str, h: str, held: dict) -> dict:
+    """Which of a machine's rows the ledger needs, and which Factory lineage they continue.
+
+    A row is needed when its hash differs from the stored copy, unless it is an older
+    version of a record the ledger already holds (a stale file or backup).
+    """
+    hashes, births, versions = _stored(pg, owner, h)
+    lineage = ""
+    if "factory" in held:
+        lineage = choose_births(births, [(t, pk, b) for t, pk, _, b, _ in held["factory"]])
+    need, stale = [], 0
+    for name, entries in held.items():
+        row_lineage = lineage if name == "factory" else ""
+        for table, pk, digest, _, ver in entries:
+            if hashes.get((name, row_lineage, table, pk)) == digest:
+                continue
+            stored_version = versions.get((row_lineage, table, pk)) if name == "factory" else None
+            if stored_version is not None and ver is not None and tuple(ver) < stored_version:
+                stale += 1  # an older copy never replaces a newer one
+                continue
+            need.append((name, table, pk))
+    return {"lineage": lineage, "need": need, "stale": stale}
+
+
+def write(pg, owner: str, h: str, lineage: str, rows, present) -> int:
+    """Store ``rows`` ``[(source, table, pk, data)]`` for one owner's host, in the caller's transaction.
+
+    ``present`` names the sources the machine reported, so their last-seen time moves on.
+    Returns the number of rows written.
+    """
     from psycopg.types.json import Jsonb
 
-    sources = []
-    source = factory_source()
-    if source is not None:
-        sources.append(("factory", read_factory(source)))
-    if tokens_db().exists():
-        with closing(open_ro(tokens_db())) as c:
-            sources.append(("tokens", read_rows(c, TOKEN_TABLES)))
+    upserts = []
+    for name, table, pk, data in rows:
+        row_lineage = lineage if name == "factory" else ""
+        upserts.append((owner, name, h, row_lineage, table, pk, Jsonb(data), row_hash(data)))
+    with pg.cursor() as cur:
+        cur.executemany(UPSERT, upserts)
+        cur.executemany(HISTORY, upserts)
+        cur.executemany(SEEN, [(owner, h, name, lineage if name == "factory" else "") for name in present])
+    token_rows = [(table, pk, data) for name, table, pk, data in rows if name == "tokens"]
+    sessions = [{**r, "host": h, "owner_id": owner} for r in flatten_sessions(token_rows)]
+    current = session_keys(token_rows)
+    with pg.cursor() as cur:
+        cur.executemany(SESSION_UPSERT, sessions)
+        if current:
+            cur.execute(SESSION_PRUNE, (owner, h, sorted(current), [r["session_key"] for r in sessions],
+                                        [r["day"] for r in sessions], [r["model"] for r in sessions]))
+    if upserts:
+        pg.execute(BUMP, (owner,))
+    return len(upserts)
 
+
+def lock(pg, owner: str, h: str) -> None:
+    """One collection per owner's host at a time (transaction-scoped)."""
+    pg.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (str(owner), h))
+
+
+def direct_owner(pg) -> str:
+    """Whose rows a collection with the database owner's URL writes (self-hosted ledgers)."""
+    owner = os.environ.get("PRISM_LEDGER_OWNER_ID")
+    if not owner:
+        row = pg.execute("SELECT value FROM ledger.settings WHERE key = 'bootstrap_owner'").fetchone()
+        owner = row[0] if row else None
+    if not owner:
+        raise SourceError("The ledger has no owner yet: run `prism-ledger migrate` (see its message).")
+    return owner
+
+
+def run_detail(source, lineage: str, stale: int) -> str:
+    """What ``ledger.runs`` records: the kind of Factory source, never its path or URL."""
+    detail = f"factory: {source[0] if source else 'none'}; lineage: {lineage or 'first'}"
+    if stale:
+        detail += f"; {stale} rows older than the ledger's copy were skipped"
+    return detail
+
+
+def collect(pg_url: str) -> dict:
+    """Collect this machine into a ledger reached with its owner's URL (self-hosted, single owner).
+
+    Machines connected to the portal upload with ``prism-ledger push`` instead; both go
+    through :func:`plan` and :func:`write`.
+    """
+    import psycopg
+
+    from . import migrate
+
+    source = factory_source()
+    sources = gather(source)
+    held = manifest(sources)
     h = host(save=True)
-    schema = (Path(__file__).parent / "schema.sql").read_text()
-    seen = changed = stale = 0
-    lineage = ""
-    with psycopg.connect(pg_url, connect_timeout=CONNECT_TIMEOUT) as pg:
-        pg.execute("SELECT pg_advisory_xact_lock(hashtext('prism-ledger schema'))")  # one migrator at a time
-        pg.execute(schema)
-        pg.commit()
-        run_id = pg.execute("INSERT INTO ledger.runs (host) VALUES (%s) RETURNING id", (h,)).fetchone()[0]
+    with psycopg.connect(pg_url, connect_timeout=CONNECT_TIMEOUT, prepare_threshold=None) as pg:
+        migrate.require(pg)
+        owner = direct_owner(pg)
+        run_id = pg.execute("INSERT INTO ledger.runs (owner_id, host) VALUES (%s, %s) RETURNING id",
+                            (owner, h)).fetchone()[0]
         pg.commit()
         try:
             with pg.transaction():
-                # One collection per host at a time; then close runs that died without reporting.
-                pg.execute("SELECT pg_advisory_xact_lock(hashtext('prism-ledger collect'), hashtext(%s))", (h,))
+                lock(pg, owner, h)
                 pg.execute("""UPDATE ledger.runs SET status = 'interrupted', finished_at = now()
-                              WHERE host = %s AND status = 'running' AND id <> %s
-                                AND started_at < now() - interval '1 hour'""", (h, run_id))
-                hashes, births, versions = _stored(pg, h)
-                upserts, history = [], []
-                for name, rows in sources:
-                    if name == "factory":
-                        lineage = choose_lineage(births, rows)
-                    row_lineage = lineage if name == "factory" else ""
-                    for table, pk, data in rows:
-                        seen += 1
-                        digest = row_hash(data)
-                        if hashes.get((name, row_lineage, table, pk)) == digest:
-                            continue
-                        stored_version = versions.get((row_lineage, table, pk)) if name == "factory" else None
-                        incoming = version(table, data) if stored_version is not None else None
-                        if incoming is not None and incoming < stored_version:
-                            stale += 1  # an older copy (e.g. a stale backup) never replaces a newer one
-                            continue
-                        changed += 1
-                        values = (name, h, row_lineage, table, pk, Jsonb(data), digest)
-                        upserts.append(values)
-                        history.append(values)
-                with pg.cursor() as cur:
-                    cur.executemany(UPSERT, upserts)
-                    cur.executemany(HISTORY, history)
-                for name, _ in sources:
-                    pg.execute("UPDATE ledger.raw_rows SET last_seen = now() WHERE host = %s AND source = %s AND lineage = %s",
-                               (h, name, lineage if name == "factory" else ""))
-                token_rows = [r for name, rows in sources if name == "tokens" for r in rows]
-                sessions = [{**r, "host": h} for r in flatten_sessions(token_rows)]
-                current = session_keys(token_rows)
-                with pg.cursor() as cur:
-                    cur.executemany(SESSION_UPSERT, sessions)
-                    if current:
-                        cur.execute(SESSION_PRUNE, (h, sorted(current), [r["session_key"] for r in sessions],
-                                                    [r["day"] for r in sessions], [r["model"] for r in sessions]))
-                detail = f"factory: {describe_source(source) or 'none'}; lineage: {lineage or 'first'}"
-                if stale:
-                    detail += f"; {stale} rows older than the ledger's copy were skipped"
+                              WHERE owner_id = %s AND host = %s AND status = 'running' AND id <> %s
+                                AND started_at < now() - interval '1 hour'""", (owner, h, run_id))
+                p = plan(pg, owner, h, held)
+                wanted = set(p["need"])
+                rows = [(name, table, pk, data) for name, items in sources for table, pk, data in items
+                        if (name, table, pk) in wanted]
+                changed = write(pg, owner, h, p["lineage"], rows, [name for name, _ in sources])
                 pg.execute("""UPDATE ledger.runs SET finished_at = now(), status = 'ok', rows_seen = %s,
-                              rows_changed = %s, detail = %s WHERE id = %s""", (seen, changed, detail, run_id))
+                              rows_changed = %s, detail = %s WHERE id = %s""",
+                           (sum(len(r) for _, r in sources), changed, run_detail(source, p["lineage"], p["stale"]),
+                            run_id))
         except Exception as exc:
             pg.rollback()
             pg.execute("UPDATE ledger.runs SET finished_at=now(), status='failed', detail=%s WHERE id=%s",
-                       (str(exc)[:2000], run_id))
+                       (f"failed: {type(exc).__name__}", run_id))
             pg.commit()
             raise
         pg.commit()
-    if stale:
-        print(f"prism-ledger: skipped {stale} rows older than the ledger's copy; is the Factory source current?",
+    if p["stale"]:
+        print(f"prism-ledger: skipped {p['stale']} rows older than the ledger's copy; is the Factory source current?",
               file=sys.stderr)
     return {"host": h, "sources": [s for s, _ in sources], "factory": describe_source(source),
-            "lineage": lineage, "rows_seen": seen, "rows_changed": changed, "rows_stale": stale}
+            "lineage": p["lineage"], "rows_seen": sum(len(r) for _, r in sources), "rows_changed": changed,
+            "rows_stale": p["stale"]}

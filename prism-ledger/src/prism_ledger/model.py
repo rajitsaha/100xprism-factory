@@ -2,7 +2,8 @@
 
 Both sources yield the same raw material: factory rows as ``(scope, table, data)``
 and token sessions as day x model rows. ``scope`` is the host, or
-``host#lineage`` for a later Factory database on that host, so joins on
+``host#lineage`` for a later Factory database on that host, with ``@owner``
+when the rows come from the shared ledger (see :func:`scope_of`), so joins on
 Factory's integer ids never cross from one database history into another. Everything the dashboard shows is
 computed here in Python, so the two sources can never disagree.
 
@@ -55,12 +56,23 @@ def _at(value) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def scope_of(owner: str | None, host: str, lineage: str = "") -> str:
+    """``host``, ``host#lineage``, and ``…@owner`` when rows carry their member."""
+    scope = f"{host}#{lineage}" if lineage else host
+    return f"{scope}@{owner}" if owner else scope
+
+
 def host_of(scope: str) -> str:
-    return str(scope).split("#", 1)[0]
+    return str(scope).split("@", 1)[0].split("#", 1)[0]
+
+
+def owner_of(scope: str) -> str | None:
+    return str(scope).split("@", 1)[1] if "@" in str(scope) else None
 
 
 def _lineage_of(scope: str) -> str:
-    return str(scope).split("#", 1)[1] if "#" in str(scope) else ""
+    base = str(scope).split("@", 1)[0]
+    return base.split("#", 1)[1] if "#" in base else ""
 
 
 def _index(factory, table):
