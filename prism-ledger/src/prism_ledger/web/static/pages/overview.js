@@ -45,7 +45,7 @@ function attention(ctx, d) {
       }
     }
     if (s.kpi?.unknown_cost_invocations > 0) {
-      items.push(html`<li><span class="pill">Cost</span><span>${f.plural(s.kpi.unknown_cost_invocations, "Factory session")} without a reported or estimated cost. <a href="${ctx.href("/spend")}" data-nav>See spend</a></span></li>`);
+      items.push(html`<li><span class="pill">Cost</span><span>${f.plural(s.kpi.unknown_cost_invocations, "Factory agent run")} without a reported or estimated cost. <a href="${ctx.href("/spend")}" data-nav>See spend</a></span></li>`);
     }
   }
   if (!(d.sessions instanceof Error) && d.sessions.totals?.unpriced_tokens > 0) {
@@ -102,14 +102,14 @@ export default {
   poll: true,
   mount(ctx) {
     setHTML(ctx.view, html`<div class="page-head"><div><h1>Overview</h1>
-      <p class="sub">Factory work, spend and AI sessions${ctx.local ? " on this machine" : ""}</p></div></div>
+      <p class="sub" id="ov-sub">Factory work, spend and AI sessions</p></div></div>
       <div id="ov-start"></div>
       <section class="kpis" id="ov-kpis" aria-label="Totals">${raw(ui.skeleton())}</section>
       <div class="grid2">
         ${raw(ui.card({ id: "ov-attention", title: "Needs attention", sub: "Failed tasks, epics waiting for approval, missing prices and stale machines" }))}
         ${raw(ui.card({ id: "ov-fresh", title: ctx.local ? "Data freshness" : "Machine freshness", sub: ctx.local ? "Where this page reads from" : "Last upload from each machine" }))}
       </div>
-      ${raw(ui.card({ id: "ov-trend", title: "Factory spend per day", sub: "Reported and estimated USD by session role" }))}
+      ${raw(ui.card({ id: "ov-trend", title: "Factory spend per day", sub: "Reported and estimated USD by agent role" }))}
       <div id="ov-members"></div>`);
   },
   load(ctx, signal) {
@@ -124,7 +124,11 @@ export default {
     const s = d.summary;
     if (!(s instanceof Error)) ctx.setRepos(s.repos);
     setHTML($("#ov-start"), hasNoData(d) ? checklist(ctx, d) : html``);
-    setHTML($("#ov-kpis"), s instanceof Error ? ui.failed(s, "totals") : html`${raw(S.factoryKpis(s.kpi || {}))}`);
+    // Local mode reads Factory data from the shared ledger when one is configured, and AI sessions from this machine.
+    $("#ov-sub").textContent = !ctx.local ? "Factory work, spend and AI sessions"
+      : s instanceof Error || s.source !== "postgres" ? "Factory work, spend and AI sessions on this machine"
+      : "Factory work from the shared ledger, and AI sessions on this machine";
+    setHTML($("#ov-kpis"), s instanceof Error ? ui.failed(s, "totals") : html`${raw(S.overviewKpis(s.kpi || {}, d.sessions))}`);
     const items = attention(ctx, d);
     setHTML($("#ov-attention-body"), items.length ? html`<ul class="attention">${raw(items.slice(0, 15))}</ul>${items.length > 15 ? raw(html`<p class="sub">and ${items.length - 15} more</p>`) : null}`
       : html`<p class="empty"><span class="pill good">All clear</span> Nothing needs attention.</p>`);

@@ -11,19 +11,38 @@ export const ghNumber = (repo, kind, n) => {
   return ghLink(safeGithubUrl(repo, kind, n), kind === "pull" ? `PR #${n}` : `#${n}`);
 };
 
+// Factory's own agent runs (workers, reviewers, fixers). AI sessions you run yourself are counted separately.
 export function factoryKpis(k) {
   return [
-    ["Reported spend", f.usd(k.provider_cost_usd), "Provider-reported"],
-    ["Estimated spend", f.usd(k.estimated_cost_usd), "API list prices"],
-    ["Unknown cost", f.num(k.unknown_cost_invocations), "Sessions without reported or estimated cost", k.unknown_cost_invocations > 0],
-    ["Sessions", f.num(k.invocations), `${f.num(k.tasks)} tasks`],
+    ["Factory spend", f.usd(k.known_cost_usd), "Reported by the provider, else estimated"],
+    ["Provider-reported", f.usd(k.provider_cost_usd), "Cost the agent CLI reported"],
+    ["Estimated", f.usd(k.estimated_cost_usd), "API list prices, for runs with no reported cost"],
+    ["Unknown cost", f.num(k.unknown_cost_invocations), "Agent runs with no reported or estimated cost", k.unknown_cost_invocations > 0],
+    ["Agent runs", f.num(k.invocations), `${f.num(k.tasks)} tasks`],
     ["Tokens", f.compact(k.tokens), "Incl. cache reads/writes"],
-    ["Agent time", f.dur(k.active_seconds), "Active session time"],
-    ["Cost per task", k.tasks ? f.usd(k.known_cost_usd / k.tasks) : "—", "Reported and estimated spend ÷ tasks"],
+    ["Agent time", f.dur(k.active_seconds), "Active run time"],
+    ["Cost per task", k.tasks ? f.usd(k.known_cost_usd / k.tasks) : "—", "Factory spend ÷ tasks"],
   ].map(ui.kpi);
 }
 
-/** Factory spend per day, stacked by session role, with its table view. */
+// The Overview's headline: everything spent, then its two parts, which never overlap (Factory runs its
+// agents with their own config folders, so the log scanner never sees them).
+export function overviewKpis(k, ai) {
+  const factory = k.known_cost_usd || 0;
+  const aiCost = ai && !(ai instanceof Error) ? ai.totals?.cost_usd : null;
+  return [
+    ["Total spend", aiCost == null ? f.usd(factory) : f.usd(factory + aiCost),
+      aiCost == null ? "Factory only: AI sessions unavailable" : "Factory agent runs + your AI sessions"],
+    ["Factory spend", f.usd(factory), `${f.plural(k.invocations || 0, "agent run")} · ${f.plural(k.tasks || 0, "task")}`],
+    ["AI sessions", aiCost == null ? "—" : f.usd(aiCost),
+      aiCost == null ? "Unavailable" : `${f.plural(ai.totals?.sessions || 0, "session")} · API list prices`],
+    ["Unknown cost", f.num(k.unknown_cost_invocations), "Factory agent runs with no reported or estimated cost", k.unknown_cost_invocations > 0],
+    ["Tokens", f.compact(k.tokens), "Factory, incl. cache reads/writes"],
+    ["Cost per task", k.tasks ? f.usd(factory / k.tasks) : "—", "Factory spend ÷ tasks"],
+  ].map(ui.kpi);
+}
+
+/** Factory spend per day, stacked by agent role, with its table view. */
 export function drawDailySpend(body, D, days, name = "daily") {
   const rows = (D.by_day || []).filter(r => f.isDay(r.day));
   const range = f.dayRange(days, rows);

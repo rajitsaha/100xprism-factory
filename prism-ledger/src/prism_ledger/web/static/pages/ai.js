@@ -136,7 +136,7 @@ export default {
     setHTML(sel, html`<option value="">All projects</option>${raw((A.projects || []).map(x => html`<option value="${x}">${x}</option>`))}`);
     sel.value = st.project || "";
     setHTML($("#ai-kpis"), html`${raw([
-      ["Estimated spend", f.usd(t.cost_usd), `In the date range · all time ${f.usd(p.lifetime)}`],
+      ["AI session spend", f.usd(t.cost_usd), `API list prices, in the date range · all time ${f.usd(p.lifetime)}`],
       ["Today", f.usd(p.today), `7 days ${f.usd(p.week)} · 30 days ${f.usd(p.month)}`],
       ["Tokens", f.compact(t.tokens), "Incl. cache reads/writes"],
       ["Sessions", f.num(t.sessions), `${f.num(t.messages)} messages`],
