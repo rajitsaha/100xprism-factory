@@ -192,7 +192,9 @@ td.wrap, th.wrap { white-space: normal; min-width: 140px; max-width: 320px; }
 .state { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--surface-2); }
 .progress { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--grid); min-width: 140px; gap: 2px; }
 .progress span { display: block; height: 100%; }
-.progress .done { background: var(--good); } .progress .open { background: var(--series-1); } .progress .stopped { background: var(--other); }
+.progress .done { background: var(--good); } .progress .failed { background: var(--bad); }
+.progress .openOnly { background: var(--series-1); } .progress .stopped { background: var(--other); }
+.work-key { margin: 0 0 8px; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
 

@@ -4,12 +4,24 @@ const { html, raw, setHTML, $ } = await import(`../dom.js${v}`);
 const f = await import(`../format.js${v}`);
 const ui = await import(`../ui.js${v}`);
 
+// The bar's segments and the count columns use the same four states, so both add up to the epic's tasks.
+const STATES = [
+  { key: "done", name: "Done", sw: "good" },
+  { key: "failed", name: "Failed", sw: "bad" },
+  { key: "openOnly", name: "Open", sw: "s1" },
+  { key: "stopped", name: "Stopped", sw: "other" },
+];
+
 function progress(w) {
   const t = w.tasks || 0;
   const pc = n => t ? `${(100 * (n || 0) / t).toFixed(1)}%` : "0%";
-  return html`<div class="progress" role="img" aria-label="${w.done} done, ${w.open} open, ${w.stopped} stopped of ${w.tasks} tasks">
-    <span class="done" data-w="${pc(w.done)}"></span><span class="open" data-w="${pc(w.open)}"></span><span class="stopped" data-w="${pc(w.stopped)}"></span></div>`;
+  const said = `${STATES.map(s => `${f.num(w[s.key] || 0)} ${s.name.toLowerCase()}`).join(", ")} of ${f.plural(t, "task")}`;
+  return html`<div class="progress" role="img" aria-label="${said}" title="${said}">${raw(STATES.map(s =>
+    html`<span class="${s.key}" data-w="${pc(w[s.key])}"></span>`))}</div>`;
 }
+
+const key = () => html`<div class="legend work-key" aria-hidden="true">${raw(STATES.map(s =>
+  html`<span><i class="sw ${s.sw}"></i>${s.name}</span>`))}</div>`;
 
 const failedCount = w => (w.graph?.nodes || []).filter(n => n.label === "Failed" && !n.removed).length;
 
@@ -17,14 +29,14 @@ function draw(ctx) {
   const D = ctx.store.data;
   if (!D) return;
   const q = ctx.store.q || "";
-  const rows = (D.work || []).filter(w => f.matches(q, w.epic, w.title, w.repo, w.status, w.host)).map(w => ({ ...w, failed: failedCount(w) }));
+  const rows = (D.work || []).filter(w => f.matches(q, w.epic, w.title, w.repo, w.status, w.host)).map(w => { const failed = failedCount(w); return { ...w, failed, openOnly: Math.max(0, (w.open || 0) - failed) }; });
   const columns = [
     { key: "epic", label: "Epic", wrap: true, render: w => html`<a href="${ctx.href(ctx.epicPath(w.repo, w.epic))}" data-nav>${w.epic || "—"}</a>
       <div class="sub-line clamp2" title="${w.title || ""}">${f.headline(w.title)}</div>${!ctx.filters.repo && w.repo ? raw(html`<div class="sub-line">${f.repoShort(w.repo)}</div>`) : null}` },
     { key: "status", label: "Status", render: w => html`<span class="state">${String(w.status || "—").replaceAll("_", " ")}</span>` },
     { key: "progress", label: "Progress", sortValue: w => (w.tasks ? w.done / w.tasks : 0), render: progress },
     { key: "done", label: "Done", num: true, render: w => f.num(w.done) },
-    { key: "open", label: "Open", num: true, render: w => f.num(w.open) },
+    { key: "openOnly", label: "Open", num: true, render: w => f.num(w.openOnly) },
     { key: "failed", label: "Failed", num: true, render: w => w.failed ? html`<span class="pill bad">${w.failed}</span>` : "0" },
     { key: "stopped", label: "Stopped", num: true, render: w => f.num(w.stopped) },
     { key: "updated_at", label: "Updated", render: w => f.when(w.updated_at) }];
@@ -32,7 +44,7 @@ function draw(ctx) {
   const body = $("#work-list-body");
   setHTML(body, !(D.work || []).length ? ui.empty("No Factory epics yet.")
     : !rows.length ? ui.empty("No epics match.")
-    : ui.table({ name: "work", caption: "Epics", rows, sort: ctx.store.sorts.work, columns }));
+    : html`${raw(key())}${raw(ui.table({ name: "work", caption: "Epics", rows, sort: ctx.store.sorts.work, columns }))}`);
   $("#work-count").textContent = `${f.plural(rows.length, "epic")}${q ? " match" + (rows.length === 1 ? "es" : "") : ""}`;
 }
 
