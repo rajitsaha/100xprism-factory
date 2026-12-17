@@ -389,6 +389,7 @@ def test_machine_login_push_and_revoke(env, portal, monkeypatch, tmp_path):
         rid = parse_qs(urlparse(url).query)["request"][0]
         shown = admin.get(f"/api/devices/show?request={rid}").json()
         assert shown["machine"] == "mac" and shown["mode"] == "loopback" and shown["expired"] is False
+        assert shown["same_network"] is True  # the test client: the same address asked and approves
         out = api(admin, "/api/devices/decide", {"id": rid, "approve": True}, csrf).json()
         assert out["decision"] == "approved" and out["redirect"].startswith("http://127.0.0.1:")
         approve.grant = parse_qs(urlparse(out["redirect"]).query)["grant"][0]
@@ -432,6 +433,10 @@ def test_device_code_login_and_outcomes(env, portal, monkeypatch, capsys):
     out = connect.login(BASE, device_code=True, sleep=sleep)
     assert out["machine"] == "mac" and polls == [5]
     assert admin.get("/api/devices/show?code=NOPE-NOPE").status_code == 404
+    with DB(ledger).login() as pg:  # a request from somewhere else is flagged for the approver
+        pg.execute("SELECT ledger.device_request_create('far', 'device', %s, 'FARR-AWAY', 'their-box', '', '', "
+                   "'203.0.113.9', NULL, '10 minutes')", ("0" * 64,))
+    assert admin.get("/api/devices/show?code=FARR-AWAY").json()["same_network"] is False
     assert api(admin, "/api/devices/decide", {"id": "nope", "approve": False}, csrf).status_code == 404
 
     def deny(seconds):
