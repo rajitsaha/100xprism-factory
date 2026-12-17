@@ -47,6 +47,7 @@ async function show(ctx) {
   const done = r.decision && r.decision !== "pending";
   setHTML($("#connect-body"), html`
     <p><strong>A machine wants to upload to your account.</strong> Approve it only if you just started <code>prism-ledger login</code> on it.</p>
+    ${r.same_network === false ? raw(html`<p class="banner bad" role="alert" id="connect-network"><strong>This request came from a different network than this browser</strong> (${r.ip || "unknown IP"}). If someone sent you this code or link, deny it: approving lets their machine upload into your account. Approve only a machine you are setting up yourself, such as a server you are logged in to.</p>`) : null}
     <p class="banner notice" id="connect-account">You are signed in as <strong>${ctx.me?.user?.email || "this account"}</strong>. If that is not your account, <a href="/account">sign out</a> instead of approving.</p>
     <dl class="facts">
       <dt>Machine</dt><dd>${r.machine || "—"}</dd><dt>System</dt><dd>${r.os || "—"}</dd>

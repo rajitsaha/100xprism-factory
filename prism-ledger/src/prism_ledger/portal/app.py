@@ -782,6 +782,9 @@ def build(cfg: _config.Config | None = None, db: DB | None = None, auth: supabas
             out = dict(zip(cols, row, strict=True))
             out.pop("port")
             out["expired"] = out["expires_at"] < datetime.now(timezone.utc)
+            # A request from another network may be someone else's machine asking to upload into this
+            # account (a code sent to you to type in): the page warns before you approve.
+            out["same_network"] = bool(out["ip"]) and out["ip"] == P.ip(request)
             return out
 
         shown = await run(show)
