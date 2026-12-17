@@ -4,6 +4,16 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Fixed
+
+- `100xprism-factory dashboard` passes Factory's Postgres URL to prism-ledger when Factory uses Postgres, so the integrated dashboard shows current Factory data.
+
+### Released separately
+
+- prism-ledger collects from the database Factory is configured to use (SQLite or Postgres), never a file left behind by a backend switch.
+- prism-ledger keeps the Supabase ledger exact: rows from a rebuilt Factory database get their own lineage instead of overwriting history, each invocation is counted once, a stale copy cannot roll a row back, and token sessions replace their stale day rows. Existing ledgers migrate in place on the next `collect`; upgrade every machine that writes to the ledger.
+- `prism-ledger schedule` turns on hourly collection for installed copies. The dashboard adds this machine's live data exactly as the next collection would store it.
+
 ## [0.4.1] - 2026-12-16
 
 ### Fixed

@@ -1,0 +1,323 @@
+"""The CLI, error paths, scheduling and the HTTP server."""
+
+import json
+import sqlite3
+import subprocess
+import threading
+import time
+from datetime import date, datetime
+from decimal import Decimal
+
+import pytest
+from test_lineage import env, factory, ledger, server, write_sqlite  # noqa: F401  (fixtures)
+
+from prism_ledger import cli
+from prism_ledger import collect as c
+from prism_ledger import dashboard, model, schedule
+
+# ----------------------------------------------------------------- CLI
+
+
+def run(argv, capsys):
+    code = cli.main(argv)
+    return code, capsys.readouterr()
+
+
+def test_cli_sources_reports_the_factory_database_or_why_not(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("FACTORY_SQLITE_PATH", str(write_sqlite(tmp_path / "f.db", factory())))
+    monkeypatch.setenv("PRISM_LEDGER_HOST", "mac")
+    out = json.loads(run(["sources"], capsys)[1].out)
+    assert out["factory"] == f"sqlite {tmp_path / 'f.db'}" and out["factory_error"] is None and out["host"] == "mac"
+    monkeypatch.delenv("FACTORY_SQLITE_PATH")
+    root = c.factory_state_root()
+    root.mkdir(parents=True)
+    (root / "backend.json").write_text(json.dumps({"backend": "postgres", "managed": True}))
+    out = json.loads(run(["sources"], capsys)[1].out)
+    assert out["factory"] is None and "credentials" in out["factory_error"]
+
+
+def test_cli_collect_and_its_errors(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_load_env", lambda: None)
+    with pytest.raises(SystemExit, match="PRISM_LEDGER_DATABASE_URL is not set"):
+        cli.main(["collect"])
+    monkeypatch.setenv("PRISM_LEDGER_DATABASE_URL", "postgresql://x/y")
+    monkeypatch.setattr(c, "collect_with_retry", lambda url: {"url": url})
+    assert json.loads(run(["collect"], capsys)[1].out) == {"url": "postgresql://x/y"}
+
+    def no_source(url):
+        raise c.SourceError("Factory uses an external Postgres database")
+    monkeypatch.setattr(c, "collect_with_retry", no_source)
+    with pytest.raises(SystemExit, match="prism-ledger: Factory uses an external Postgres"):
+        cli.main(["collect"])
+
+
+def test_cli_reads_its_env_file(tmp_path, monkeypatch):
+    path = tmp_path / ".env"
+    path.write_text("# comment\n\nPRISM_LEDGER_DATABASE_URL = postgresql://from/file\nNOT_A_PAIR\n")
+    monkeypatch.setenv("PRISM_LEDGER_ENV", str(path))
+    monkeypatch.delenv("PRISM_LEDGER_DATABASE_URL", raising=False)
+    cli._load_env()
+    assert cli._url() == "postgresql://from/file"
+    assert cli._version()
+
+
+def test_cli_schedule(monkeypatch, capsys):
+    monkeypatch.setattr(schedule, "install", lambda: {"scheduled": True})
+    monkeypatch.setattr(schedule, "remove", lambda: {"removed": True})
+    assert json.loads(run(["schedule"], capsys)[1].out) == {"scheduled": True}
+    assert json.loads(run(["schedule", "--remove"], capsys)[1].out) == {"removed": True}
+
+
+def test_cli_snapshot_once_a_day_and_keeps_the_newest(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("FACTORY_SQLITE_PATH", str(write_sqlite(tmp_path / "f.db", factory())))
+    tokens = tmp_path / "t.db"
+    sqlite3.connect(tokens).execute("CREATE TABLE session_summaries (session_key TEXT PRIMARY KEY)").connection.close()
+    monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tokens))
+    dest = tmp_path / "backups"
+    first = run(["snapshot", "--dest", str(dest)], capsys)[1].out.split()
+    assert len(first) == 2 and all(p.endswith(".sqlite3") for p in first)
+    assert "already exists" in run(["snapshot", "--dest", str(dest)], capsys)[1].out
+    time.sleep(1.1)  # a new stamp
+    run(["snapshot", "--dest", str(dest), "--force", "--keep", "1"], capsys)
+    assert len(list(dest.glob("factory-*.sqlite3"))) == 1 and len(list(dest.glob("tokens-*.sqlite3"))) == 1
+
+
+def test_snapshot_skips_a_postgres_factory(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRISM_LEDGER_FACTORY_DATABASE_URL", "postgresql://x/y")
+    monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tmp_path / "missing.db"))
+    assert c.snapshot(tmp_path / "out") == []
+
+
+def test_cli_report(env, ledger, monkeypatch, capsys):
+    env(factory(), "f")
+    c.collect(ledger)
+    monkeypatch.setattr(cli, "_load_env", lambda: None)
+    monkeypatch.setenv("PRISM_LEDGER_DATABASE_URL", ledger)
+    out = run(["report", "--limit", "5"], capsys)[1].out.splitlines()
+    assert out[0].startswith("repo | epic") and "github.com/o/r | EPIC-1 | TASK-1" in out[1]
+
+
+@pytest.mark.parametrize(("source", "url", "fallback"), [("auto", "postgresql://set", True),
+                                                         ("local", None, False), ("postgres", "postgresql://set", False)])
+def test_cli_dashboard_chooses_its_source(source, url, fallback, monkeypatch):
+    monkeypatch.setattr(cli, "_load_env", lambda: None)
+    monkeypatch.setenv("PRISM_LEDGER_DATABASE_URL", "postgresql://set")
+    calls = []
+    monkeypatch.setattr(dashboard, "serve", lambda *a, **k: calls.append((a, k)))
+    assert cli.main(["dashboard", "--source", source, "--port", "9001", "--open"]) == 0
+    assert calls == [((url, 9001), {"fallback_local": fallback, "open_browser": True})]
+
+
+# ----------------------------------------------------------------- collector edges
+
+
+def test_host_falls_back_to_the_network_name(monkeypatch):
+    def no_scutil(*a, **k):
+        raise OSError("no scutil")
+    monkeypatch.setattr(subprocess, "run", no_scutil)
+    monkeypatch.setattr(c.socket, "gethostname", lambda: "box.local")
+    assert c._detect_host() == "box"
+    monkeypatch.setattr(c.socket, "gethostname", lambda: "10.0.0.5")
+    assert c._detect_host() == "10.0.0.5"
+
+
+def test_host_save_survives_an_unwritable_config(monkeypatch, tmp_path):
+    monkeypatch.setattr(c, "_detect_host", lambda: "mac")
+    blocker = tmp_path / "file"
+    blocker.write_text("")
+    monkeypatch.setattr(c, "host_file", lambda: blocker / "host")
+    assert c.host(save=True) == "mac"
+
+
+def test_unparseable_summaries_are_skipped():
+    rows = [("session_summaries", "k", {"session_key": "k", "summary_json": "{not json"}),
+            ("session_summaries", "j", {"session_key": "j", "summary_json": None}),
+            ("other", "x", {})]
+    assert c.session_keys(rows) == set() and c.flatten_sessions(rows) == []
+    assert c.read_factory() == []  # no Factory installed in the isolated home
+    assert c.describe_source(None) is None
+
+
+def test_failed_collection_is_recorded_and_rolled_back(env, ledger, monkeypatch):
+    import psycopg
+    env(factory(), "f")
+
+    def boom(rows):
+        raise RuntimeError("bad token data")
+    monkeypatch.setattr(c, "flatten_sessions", boom)
+    with pytest.raises(RuntimeError):
+        c.collect(ledger)
+    with psycopg.connect(ledger) as pg:
+        assert pg.execute("SELECT status, detail FROM ledger.runs").fetchone() == ("failed", "bad token data")
+        assert pg.execute("SELECT count(*) FROM ledger.raw_rows").fetchone()[0] == 0
+
+
+def test_postgres_source_errors_and_primary_key_discovery(server):
+    import psycopg
+    name = "src_edges"
+    with psycopg.connect(f"{server}/postgres", autocommit=True) as pg:
+        pg.execute(f"DROP DATABASE IF EXISTS {name}")
+        pg.execute(f"CREATE DATABASE {name}")
+    url = f"{server}/{name}"
+    with pytest.raises(c.SourceError, match="no Factory tables"):
+        c.read_rows_pg(url, c.FACTORY_TABLES)
+    with psycopg.connect(url) as pg:
+        pg.execute("""CREATE TABLE repos (id BIGINT PRIMARY KEY, canonical TEXT);
+                      CREATE TABLE events (seq BIGINT PRIMARY KEY, type TEXT);
+                      CREATE TABLE evidence (id BIGINT PRIMARY KEY, task_pk BIGINT, kind TEXT, check_id TEXT,
+                                             result TEXT, sha TEXT, created_at TEXT, detail TEXT);
+                      INSERT INTO repos VALUES (1, 'r'); INSERT INTO events VALUES (7, 't');
+                      INSERT INTO evidence VALUES (1, 1, 'local_check', 'unit', 'pass', 's', 'x', '{}'),
+                                                  (2, 1, 'review', 'r', 'pass', 's', 'x', '{}');""")
+    rows = c.read_rows_pg(url, c.FACTORY_TABLES)
+    assert ("events", "7") in {(t, pk) for t, pk, _ in rows}
+    assert [d for t, _, d in rows if t == "evidence"] == [
+        {"id": 1, "task_pk": 1, "kind": "local_check", "check_id": "unit", "result": "pass", "sha": "s", "created_at": "x"}]
+    with psycopg.connect(url) as pg:
+        pg.execute("CREATE TABLE releases (id BIGINT)")
+    with pytest.raises(c.SourceError, match="releases has no primary key"):
+        c.read_rows_pg(url, c.FACTORY_TABLES)
+
+
+# ----------------------------------------------------------------- dashboard
+
+
+def test_json_encoder():
+    assert dashboard._json(Decimal("1.5")) == 1.5
+    assert dashboard._json(date(2026, 12, 17)) == "2026-12-17"
+    assert dashboard._json(datetime(2026, 12, 17, 1, 2)) == "2026-12-17T01:02:00"
+    with pytest.raises(TypeError):
+        dashboard._json(object())
+
+
+def test_local_sessions_and_estimated_prices(tmp_path, monkeypatch):
+    tokens = tmp_path / "t.db"
+    db = sqlite3.connect(tokens)
+    db.execute("CREATE TABLE session_summaries (session_key TEXT PRIMARY KEY, tool TEXT, project TEXT, summary_json TEXT)")
+    db.execute("INSERT INTO session_summaries VALUES ('s','codex','p',?)",
+               (json.dumps({"by_day_model": {"2026-12-17": {"gpt": {"input": 3}}}}),))
+    db.commit()
+    db.close()
+    monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tokens))
+    sessions = dashboard._local_sessions("mac")
+    assert [(s["host"], s["input_tokens"]) for s in sessions] == [("mac", 3)]
+
+    companion = tmp_path / "100xprism"
+    companion.write_text("#!/bin/sh\ncat >/dev/null; echo '[0.25]'\n")
+    companion.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    dashboard._price_token_sessions(sessions, None)
+    assert sessions[0]["estimated_usd"] == 0.25
+    companion.write_text("#!/bin/sh\nexit 3\n")  # an older companion without the command
+    dashboard._price_token_sessions(sessions, 7)
+    assert sessions[0]["estimated_usd"] == 0.25
+
+
+def test_live_data_failure_is_a_note_not_an_error(env, ledger, monkeypatch):
+    env(factory(), "f")
+    c.collect(ledger)
+
+    def down():
+        raise ConnectionError("factory postgres stopped")
+    monkeypatch.setattr(dashboard, "_local_factory", down)
+    data = dashboard.summary(ledger, None, None, live=True)
+    assert data["live_factory"] is False and "ConnectionError" in data["fallback"]
+    assert data["kpi"]["invocations"] == 2
+
+
+def test_server_routes(tmp_path, monkeypatch):
+    import http.client
+    import socket
+    monkeypatch.setenv("FACTORY_SQLITE_PATH", str(write_sqlite(tmp_path / "f.db", factory())))
+    monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tmp_path / "missing.db"))
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    threading.Thread(target=dashboard.serve, args=(None, port), daemon=True).start()
+    for _ in range(50):
+        if dashboard._dashboard_running(port):
+            break
+        time.sleep(0.05)
+
+    def get(path):
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        return response.status, response.read()
+    status, body = get("/api/summary?days=all")
+    assert status == 200 and json.loads(body)["kpi"]["invocations"] == 2
+    assert get("/api/summary?days=nope")[0] == 500
+    assert get("/missing")[0] == 404
+    assert dashboard._dashboard_running(port)
+
+
+def test_dashboard_detection_rejects_other_pages_and_closed_ports():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    assert dashboard._dashboard_running(port) is False
+
+
+def test_serve_reports_other_bind_errors(monkeypatch):
+    import errno
+
+    def refuse(*a, **k):
+        raise OSError(errno.EACCES, "denied")
+    monkeypatch.setattr(dashboard, "ThreadingHTTPServer", refuse)
+    with pytest.raises(OSError, match="denied"):
+        dashboard.serve(None, 1)
+
+
+def test_serve_opens_the_browser_and_stops_on_ctrl_c(monkeypatch, capsys):
+    import webbrowser
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+
+    class Server:
+        def __init__(self, *a):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+    monkeypatch.setattr(dashboard, "ThreadingHTTPServer", Server)
+    dashboard.serve("postgresql://x", 9002, open_browser=True)
+    assert opened == ["http://127.0.0.1:9002/"] and "from Postgres" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------- model
+
+
+def test_model_tolerates_malformed_values():
+    assert model._num("abc") is None and model._num(None) is None
+    assert model._at(datetime(2026, 1, 1)).tzinfo is not None
+    assert model._at("not a date") is None and model._at(None) is None
+    assert model._object("{broken") == {} and model._object("[1]") == {}
+    rows = [("h", "evidence", {"kind": "review"}), ("h", "evidence", {"kind": "local_check", "created_at": "x"})]
+    assert model.test_runs(rows, 7, None) == {"local": [], "github": []}
+
+
+# ----------------------------------------------------------------- schedule
+
+
+def test_schedule_edges(monkeypatch):
+    monkeypatch.setattr(schedule.shutil, "which", lambda name: None)
+    monkeypatch.setattr(schedule.sys, "argv", ["/opt/bin/prism-ledger"])
+    assert schedule._binary().endswith("/opt/bin/prism-ledger")
+    calls = []
+    monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **k: calls.append(argv)
+                        or subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed: 5"))
+    out = schedule.install("darwin")
+    assert out == {"scheduled": False, "plist": str(schedule.plist_path()), "error": "Bootstrap failed: 5"}
+    assert calls[-1][:2] == ["launchctl", "bootstrap"]
+    schedule.plist_path().unlink()
+    assert schedule.remove("darwin")["detail"] == "not scheduled"
+    assert "crontab" in schedule.remove("linux")["hint"]

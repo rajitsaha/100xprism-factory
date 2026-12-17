@@ -84,6 +84,34 @@ class ExternalReceiptTests(UsageTestCase):
         self.assertEqual(rollup["pr"]["42"]["invocations"], [session["invocation_id"]])
         self.assertEqual(Decimal(rollup["pr"]["42"]["estimated_usd"]), Decimal("0.00192"))
 
+    def test_invalid_receipts_are_rejected_and_unpriced_models_stay_unknown(self):
+        from prism_factory.context import Context
+        from support import make_repo
+
+        repo = make_repo(self.tmp / "checkout", ORIGIN)
+        ctx = Context(state_dir=self.tmp)
+        base = ["usage", "record", "--repo", str(repo), "--stdin", "--provider", "codex", "--activity", "design"]
+        good = json.dumps({"usage": {"input_tokens": 10, "output_tokens": 5}})
+        cases = [
+            (["--session-id", "  "], good, "invalid_arguments"),
+            (["--session-id", "s", "--pr", "0"], good, "invalid_arguments"),
+            (["--session-id", "s"], "[1]", "invalid_usage"),
+            (["--session-id", "s"], "{not json", "invalid_json"),
+            (["--session-id", "s"], json.dumps({"usage": {}}), "invalid_usage"),
+            (["--session-id", "s", "--epic", "EPIC-99"], good, "invalid_usage"),
+        ]
+        for extra, stdin, expected in cases:
+            with self.subTest(extra=extra, stdin=stdin):
+                code, out, _ = self.cli(base + extra, stdin=stdin, ctx=ctx)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(out["code"], expected)
+        code, out, _ = self.cli(base + ["--session-id", "unpriced", "--model", "no-such-model"], stdin=good, ctx=ctx)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["usage"]["cost_source"], "unknown")
+        self.assertIsNone(out["usage"]["fields"]["cost_usd"])  # unknown, never $0
+        code, out, _ = self.cli(["usage", "breakdown", "EXT-x", "--repo", str(repo)], ctx=ctx)
+        self.assertEqual((code != 0, out["code"]), (True, "invalid_arguments"))
+
 
 class MeteringTests(UsageTestCase):
     def test_checkpoint_handoff_exit_is_250_after_replays(self):

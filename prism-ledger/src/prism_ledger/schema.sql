@@ -6,13 +6,14 @@ CREATE SCHEMA IF NOT EXISTS ledger;
 CREATE TABLE IF NOT EXISTS ledger.raw_rows (
   source       TEXT NOT NULL,          -- factory | tokens
   host         TEXT NOT NULL,          -- machine the row came from
+  lineage      TEXT NOT NULL DEFAULT '', -- which Factory database history (ids restart in a rebuilt one)
   tbl          TEXT NOT NULL,
   pk           TEXT NOT NULL,
   data         JSONB NOT NULL,
   row_hash     TEXT NOT NULL,
   first_seen   TIMESTAMPTZ NOT NULL DEFAULT now(),
   last_seen    TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (source, host, tbl, pk)
+  PRIMARY KEY (source, host, lineage, tbl, pk)
 );
 
 -- Append-only audit trail: one row each time a source row is first seen or changes.
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS ledger.raw_history (
   id           BIGSERIAL PRIMARY KEY,
   source       TEXT NOT NULL,
   host         TEXT NOT NULL,
+  lineage      TEXT NOT NULL DEFAULT '',
   tbl          TEXT NOT NULL,
   pk           TEXT NOT NULL,
   data         JSONB NOT NULL,
@@ -27,6 +29,21 @@ CREATE TABLE IF NOT EXISTS ledger.raw_history (
   observed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS raw_history_key ON ledger.raw_history (source, host, tbl, pk);
+
+-- Ledgers created before lineages: existing rows become the first lineage ('').
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'ledger' AND table_name = 'raw_rows' AND column_name = 'lineage') THEN
+    ALTER TABLE ledger.raw_rows ADD COLUMN lineage TEXT NOT NULL DEFAULT '';
+    ALTER TABLE ledger.raw_rows DROP CONSTRAINT raw_rows_pkey;
+    ALTER TABLE ledger.raw_rows ADD PRIMARY KEY (source, host, lineage, tbl, pk);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'ledger' AND table_name = 'raw_history' AND column_name = 'lineage') THEN
+    ALTER TABLE ledger.raw_history ADD COLUMN lineage TEXT NOT NULL DEFAULT '';
+  END IF;
+END $$;
 
 -- Claude session usage flattened to day x model (from token-economics summaries).
 CREATE TABLE IF NOT EXISTS ledger.session_usage (
@@ -57,12 +74,19 @@ CREATE TABLE IF NOT EXISTS ledger.runs (
 
 -- Factory invocations with tokens, cost and their repo / epic / task.
 -- cost_usd stays NULL when cost_source is 'unknown': never reported as zero.
+-- Factory invocations with tokens, cost and their repo / epic / task.
+-- Joins stay inside one lineage, and an invocation id (INV-<random>) is unique,
+-- so each invocation is counted once, from its newest copy.
 CREATE OR REPLACE VIEW ledger.factory_usage AS
 WITH f AS (
-  SELECT host, data->>'invocation_id' AS inv,
+  SELECT host, lineage, data->>'invocation_id' AS inv,
          jsonb_object_agg(data->>'field', data->>'value') AS v
   FROM ledger.raw_rows WHERE source='factory' AND tbl='usage_fields'
-  GROUP BY host, data->>'invocation_id'
+  GROUP BY host, lineage, data->>'invocation_id'
+), u AS (
+  SELECT DISTINCT ON (data->>'invocation_id') host, lineage, data
+  FROM ledger.raw_rows WHERE source='factory' AND tbl='usage'
+  ORDER BY data->>'invocation_id', data->>'updated_at' DESC NULLS LAST, lineage DESC, last_seen DESC
 )
 SELECT u.host,
        u.data->>'invocation_id' AS invocation_id,
@@ -83,14 +107,13 @@ SELECT u.host,
        CASE WHEN u.data->>'cost_source' = 'unknown' THEN NULL
             ELSE (f.v->>'cost_usd')::numeric END            AS cost_usd,
        (f.v->>'active_seconds')::numeric                    AS active_seconds
-FROM ledger.raw_rows u
-LEFT JOIN f ON f.host=u.host AND f.inv=u.data->>'invocation_id'
-LEFT JOIN ledger.raw_rows i ON i.source='factory' AND i.host=u.host AND i.tbl='invocations' AND i.pk=u.data->>'invocation_id'
-LEFT JOIN ledger.raw_rows a ON a.source='factory' AND a.host=u.host AND a.tbl='attempts' AND a.pk=i.data->>'attempt_id'
-LEFT JOIN ledger.raw_rows t ON t.source='factory' AND t.host=u.host AND t.tbl='tasks' AND t.pk=a.data->>'task_pk'
-LEFT JOIN ledger.raw_rows e ON e.source='factory' AND e.host=u.host AND e.tbl='epics' AND e.pk=COALESCE(t.data->>'epic_pk','')
-LEFT JOIN ledger.raw_rows r ON r.source='factory' AND r.host=u.host AND r.tbl='repos' AND r.pk=u.data->>'repo_id'
-WHERE u.source='factory' AND u.tbl='usage';
+FROM u
+LEFT JOIN f ON f.host=u.host AND f.lineage=u.lineage AND f.inv=u.data->>'invocation_id'
+LEFT JOIN ledger.raw_rows i ON i.source='factory' AND i.host=u.host AND i.lineage=u.lineage AND i.tbl='invocations' AND i.pk=u.data->>'invocation_id'
+LEFT JOIN ledger.raw_rows a ON a.source='factory' AND a.host=u.host AND a.lineage=u.lineage AND a.tbl='attempts' AND a.pk=i.data->>'attempt_id'
+LEFT JOIN ledger.raw_rows t ON t.source='factory' AND t.host=u.host AND t.lineage=u.lineage AND t.tbl='tasks' AND t.pk=a.data->>'task_pk'
+LEFT JOIN ledger.raw_rows e ON e.source='factory' AND e.host=u.host AND e.lineage=u.lineage AND e.tbl='epics' AND e.pk=COALESCE(t.data->>'epic_pk','')
+LEFT JOIN ledger.raw_rows r ON r.source='factory' AND r.host=u.host AND r.lineage=u.lineage AND r.tbl='repos' AND r.pk=u.data->>'repo_id';
 
 CREATE OR REPLACE VIEW ledger.factory_infra_costs AS
 SELECT c.host, r.data->>'canonical' AS repo, c.data->>'kind' AS kind,
@@ -98,7 +121,7 @@ SELECT c.host, r.data->>'canonical' AS repo, c.data->>'kind' AS kind,
        (c.data->>'amount_usd')::numeric AS amount_usd, c.data->>'source' AS cost_source,
        (c.data->>'at')::timestamptz AS at
 FROM ledger.raw_rows c
-LEFT JOIN ledger.raw_rows r ON r.source='factory' AND r.host=c.host AND r.tbl='repos' AND r.pk=c.data->>'repo_id'
+LEFT JOIN ledger.raw_rows r ON r.source='factory' AND r.host=c.host AND r.lineage=c.lineage AND r.tbl='repos' AND r.pk=c.data->>'repo_id'
 WHERE c.source='factory' AND c.tbl='infra_costs';
 
 CREATE OR REPLACE VIEW ledger.spend_by_task AS

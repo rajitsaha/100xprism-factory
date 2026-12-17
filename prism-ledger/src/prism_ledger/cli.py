@@ -54,6 +54,8 @@ def main(argv=None) -> int:
     r = sub.add_parser("report", help="Spend per task from Postgres")
     r.add_argument("--limit", type=int, default=20)
     sub.add_parser("sources", help="Show which source databases were found")
+    sc = sub.add_parser("schedule", help="Collect every hour in the background (macOS launchd; prints a cron line elsewhere)")
+    sc.add_argument("--remove", action="store_true", help="Stop the hourly collection")
     d = sub.add_parser("dashboard", help="Serve the interactive dashboard on 127.0.0.1")
     d.add_argument("--port", type=int, default=8766)
     d.add_argument("--source", choices=("auto", "postgres", "local"), default="auto",
@@ -62,9 +64,16 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
 
     if a.cmd == "sources":
-        print(json.dumps({"factory": str(c.factory_db()), "factory_exists": c.factory_db().exists(),
+        try:
+            factory, error = c.describe_source(c.factory_source()), None
+        except c.SourceError as exc:
+            factory, error = None, str(exc)
+        print(json.dumps({"factory": factory, "factory_error": error,
                           "tokens": str(c.tokens_db()), "tokens_exists": c.tokens_db().exists(),
                           "host": c.host()}, indent=2))
+    elif a.cmd == "schedule":
+        from .schedule import install, remove
+        print(json.dumps(remove() if a.remove else install(), indent=2))
     elif a.cmd == "snapshot":
         dest = Path(a.dest)
         from datetime import datetime, timezone
@@ -79,7 +88,10 @@ def main(argv=None) -> int:
             for f in old:
                 f.unlink()
     elif a.cmd == "collect":
-        print(json.dumps(c.collect_with_retry(_url())))
+        try:
+            print(json.dumps(c.collect_with_retry(_url())))
+        except c.SourceError as exc:
+            sys.exit(f"prism-ledger: {exc}")
     elif a.cmd == "dashboard":
         from .dashboard import serve
         url = os.environ.get("PRISM_LEDGER_DATABASE_URL")

@@ -334,7 +334,8 @@ function render() {
   renderTestRuns("#github-ci-runs", D.test_runs?.github || []);
 
   const run = D.runs[0];
-  const src = D.source === "local" ? "Local data on this machine" : "Postgres ledger";
+  const src = (D.source === "local" ? "Local data on this machine" : "Postgres ledger") +
+    (D.live_factory ? " + live data from this machine" : "");
   $("#status").innerHTML = `${src} · ` + (run ? `<span class="dot" style="background:${run.status === "ok" ? "var(--good)" : "var(--bad)"}"></span>Last collection ${new Date(run.finished_at || run.started_at).toLocaleString()} · ${esc(run.host)} · ${run.status}` : (D.source === "local" ? "live, read-only" : "No collections yet"));
   $("#fallback").hidden = !D.fallback; $("#fallback").textContent = D.fallback || "";
 }
