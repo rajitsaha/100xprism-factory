@@ -241,7 +241,7 @@ Each release is published under the same version to three registries. Use one.
 |---|---|---|
 | PyPI | `pipx install 100xprism-factory` or `uv tool install 100xprism-factory` | The CLI in its own environment. This is the direct install. Both put the command in `~/.local/bin`; if that is not on `PATH`, run `uv tool update-shell` or `pipx ensurepath` and open a new terminal. `npx` installs nothing, so the skill cannot find the CLI after `npx 100xprism-factory install`: use `npm install -g` instead. With `pip install --user`, add the folder that `python3 -m site --user-base` prints, plus `/bin`, to `PATH`. `100xprism-factory install` reports the right fix in `tools` when the CLI is not on `PATH`. |
 | npm | `npm install -g 100xprism-factory` | A launcher that runs the matching PyPI version through `uvx`, or through `pipx run` when uv is absent. It needs Node 18 or later and one of uv or pipx on `PATH`. |
-| GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:0.3.0 --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, so it cannot run workers. Run epics from a PyPI or npm install. |
+| GHCR | `docker run --rm ghcr.io/rajitsaha/100xprism-factory:0.5.0 --version` | The CLI with Git, for scripted checks. The image has no Claude Code, GitHub CLI, or Docker Engine, so it cannot run workers. Run epics from a PyPI or npm install. |
 
 The [runbook](docs/RUNBOOK.md#1--install) covers installing from a checkout and the optional PostgreSQL backend.
 

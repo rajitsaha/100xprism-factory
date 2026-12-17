@@ -4,6 +4,8 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
 ### Added
 
 - Factory records the Claude Code or Codex session that drives it. When a session runs a command that changes Factory's state (`run`, `task start`/`advance`/`retry`/`accept` and the like, `plan`, `release`), Factory notes the session, the day and the epic, using the `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` the agent sets. Read-only commands and Factory's own workers are never recorded, and recording never fails a command. Database migration: SQLite 0011, Postgres 0006.
@@ -20,7 +22,7 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 - `100xprism-factory install` runs `prism-ledger service install` after updating prism-ledger, so the scanner and dashboard run in the background, restart on the new code, and start again at login. Set `FACTORY_LEDGER_SERVICE=off` to skip it.
 - Factory prices usage with `prism-ledger price`, and falls back to `100xprism usage-economics` and then its own price table.
 
-### Released separately
+### Released separately (prism-ledger 0.4.0)
 
 - The dashboard shows orchestration: the session that drove Factory, priced at API list prices on the days it ran Factory commands, appears as each epic's Orchestration and as an Orchestrator series in Factory spend per day. It moves out of AI sessions, so nothing is counted twice.
 - The dashboard explains itself. Every figure and colour has an ⓘ that says how it is calculated. The Overview leads with Total spend, then Factory and AI sessions. The Work page has a key for its progress colours and a red segment for failed tasks, and its columns add up to each epic's tasks. Epic descriptions and task cards show their full text, and the header uses the 100xPrism logo.
