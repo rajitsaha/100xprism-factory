@@ -62,7 +62,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/prism-ledger" --version
           # The dashboard's pages, scripts and the ledger's migrations ship in the wheel.
           "$RUNNER_TEMP/venv/bin/python" -c "from importlib.resources import files; p = files('prism_ledger'); missing = [n for n in ('web/app.html', 'web/static/ui.js', 'web/static/logo.svg', 'migrations/0003_ownership.sql') if not p.joinpath(n).is_file()]; assert not missing, missing"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ledger-dist
           path: prism-ledger/dist/
