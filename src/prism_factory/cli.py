@@ -934,6 +934,31 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _record_orchestrator(ctx: Context, args, payload: dict) -> None:
+    """Note the agent session that ran a state-changing command (see orchestrator.py). Never fails the command."""
+    from . import orchestrator
+
+    if args.handler not in orchestrator.ORCHESTRATING or not isinstance(payload, dict):
+        return
+    session = orchestrator.calling_session()
+    if session is None:
+        return
+    try:
+        repo = payload.get("repo")
+        if not repo:  # release commands report the epic, not the repo
+            from .repo import discover_repo
+
+            repo = discover_repo(getattr(args, "repo", ".")).canonical
+        with _open_store(ctx) as store:
+            orchestrator.record(store, repo=repo, session=session,
+                                epic_id=payload.get("epic_id") or getattr(args, "epic_id", None),
+                                task_id=payload.get("task_id") or getattr(args, "task_id", None))
+    except FactoryError:
+        return  # no ready database (tests, a first install): nothing to record into
+    except Exception as exc:  # noqa: BLE001 - recording is best effort
+        diag(f"factory: could not record the orchestrating session ({type(exc).__name__}).")
+
+
 def run(argv: list[str] | None = None, ctx: Context | None = None) -> int:
     ctx = ctx or installed_context()
     argv = sys.argv[1:] if argv is None else list(argv)
@@ -942,6 +967,7 @@ def run(argv: list[str] | None = None, ctx: Context | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
         payload = _HANDLERS[args.handler](ctx, args)
+        _record_orchestrator(ctx, args, payload)
         emit(payload)
         return EXIT_OK
     except FactoryError as exc:
