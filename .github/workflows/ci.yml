@@ -65,7 +65,7 @@ jobs:
           python -m pytest -q tests
       - name: Front-end tests (node)
         working-directory: prism-ledger
-        run: node --test tests/js/
+        run: node --test tests/js/*.test.mjs
 
   package:
     name: package smoke
