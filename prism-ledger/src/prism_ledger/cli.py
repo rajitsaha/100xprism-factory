@@ -1,4 +1,4 @@
-"""prism-ledger CLI: collect | snapshot | report."""
+"""prism-ledger CLI: scan, collect, push, login, migrate, dashboard, portal, service and reports."""
 
 from __future__ import annotations
 
@@ -50,6 +50,20 @@ def main(argv=None) -> int:
     sub.add_parser("price", help="Price token usage read as JSON from stdin (list prices)", add_help=False)
     sub.add_parser("scan", help="Scan local AI tool logs (Claude Code, Codex, Cursor, Pi) into the token database",
                    add_help=False)
+    lg = sub.add_parser("login", help="Connect this machine to the hosted portal (upload-only token, approved in the browser)")
+    lg.add_argument("--portal", required=True, help="The portal's address, e.g. https://example.vercel.app")
+    lg.add_argument("--device-code", action="store_true",
+                    help="For a machine without a browser: type the printed code at the portal's /connect page")
+    sub.add_parser("logout", help="Forget this machine's portal token (also revoke it on the Machines page)")
+    sub.add_parser("push", help="Upload this machine's changes to the portal it is connected to")
+    sub.add_parser("sync", help="push when connected to a portal, else collect when a ledger URL is set (scheduled job)")
+    pt = sub.add_parser("portal", help="Run the hosted portal locally (needs prism-ledger[portal] and PORTAL_* settings)")
+    pt.add_argument("--port", type=int, default=8800)
+    m = sub.add_parser("migrate", help="Apply pending ledger schema changes (needs the database owner's URL)")
+    m.add_argument("--admin-email", help="The portal's first admin: their first verified sign-in becomes admin "
+                                         "and owns the rows already in the ledger")
+    m.add_argument("--portal-password-stdin", action="store_true",
+                   help="Read a password for the portal's database login (portal_login) from stdin and set it")
     s = sub.add_parser("snapshot", help="Write dated read-only copies of both SQLite sources")
     s.add_argument("--dest", default=str(Path.home() / ".local" / "share" / "prism-ledger" / "backups"))
     s.add_argument("--keep", type=int, default=60, help="Daily snapshots to keep per source")
@@ -111,10 +125,53 @@ def main(argv=None) -> int:
             old = sorted(dest.glob(f"{prefix}*.sqlite3"))[:-a.keep]
             for f in old:
                 f.unlink()
+    elif a.cmd in ("login", "logout", "push", "sync"):
+        from . import connect
+        from .migrate import MigrationError
+        try:
+            if a.cmd == "login":
+                out = connect.login(a.portal, device_code=a.device_code)
+            elif a.cmd == "logout":
+                out = connect.logout()
+            elif a.cmd == "push" or connect.load_device():
+                out = connect.push()
+            elif os.environ.get("PRISM_LEDGER_DATABASE_URL"):
+                out = c.collect_with_retry(_url())
+            else:
+                print("prism-ledger: not connected to a portal or a ledger; nothing to upload "
+                      "(run `prism-ledger login --portal URL`)", file=sys.stderr)
+                return 0
+        except (connect.ConnectError, c.SourceError, MigrationError) as exc:
+            sys.exit(f"prism-ledger: {exc}")
+        print(json.dumps(out))
+    elif a.cmd == "portal":
+        try:
+            import uvicorn
+
+            from .portal.app import build
+        except ImportError:
+            sys.exit("prism-ledger portal needs the portal extra: pip install 'prism-ledger[portal]'")
+        from .portal.config import ConfigError
+        try:
+            app = build()
+        except ConfigError as exc:
+            sys.exit(f"prism-ledger: {exc}")
+        uvicorn.run(app, host="127.0.0.1", port=a.port, log_level="warning")
+    elif a.cmd == "migrate":
+        from . import migrate
+        try:
+            if a.portal_password_stdin:
+                migrate.set_portal_password(_url(), sys.stdin.readline().strip())
+            out = migrate.apply(_url(), bootstrap_admin_email=a.admin_email)
+        except migrate.MigrationError as exc:
+            sys.exit(f"prism-ledger: {exc}")
+        print(json.dumps(out, indent=2))
+        return 0 if "waiting" not in out else 3
     elif a.cmd == "collect":
+        from .migrate import MigrationError
         try:
             print(json.dumps(c.collect_with_retry(_url())))
-        except c.SourceError as exc:
+        except (c.SourceError, MigrationError) as exc:
             sys.exit(f"prism-ledger: {exc}")
     elif a.cmd == "dashboard":
         from .dashboard import serve

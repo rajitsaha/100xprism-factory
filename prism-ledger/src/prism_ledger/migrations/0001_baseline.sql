@@ -1,4 +1,4 @@
--- prism-ledger schema. Idempotent: safe to run on every collection.
+-- 0001: the ledger as it was before the portal (raw rows, history, session usage, runs, views).
 CREATE SCHEMA IF NOT EXISTS ledger;
 
 -- Latest copy of every source row, stored verbatim so schema drift in the

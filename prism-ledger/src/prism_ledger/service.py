@@ -8,7 +8,7 @@ dashboard on this machine:
 * ``com.100xprism.prism-ledger.dashboard`` serves the dashboard on 127.0.0.1.
   It starts at login and launchd restarts it if it stops. When another
   dashboard holds the port it waits for the port rather than failing.
-* ``com.100xprism.prism-ledger`` runs ``snapshot`` then ``collect`` at login
+* ``com.100xprism.prism-ledger`` runs ``snapshot`` then ``sync`` (upload or collect) at login
   and every hour. It is installed only once the ledger URL is configured, so
   an unconfigured machine does not log a failure every hour. It shares its
   label with the source-checkout job in ``launchd/``; installing one replaces
@@ -61,7 +61,7 @@ def _environment() -> dict:
 
 
 def collect_plist(exe: str, log: Path) -> bytes:
-    command = f"{shlex.quote(exe)} snapshot; {shlex.quote(exe)} collect"
+    command = f"{shlex.quote(exe)} snapshot; {shlex.quote(exe)} sync"
     return plistlib.dumps({
         "Label": COLLECT_LABEL,
         "ProgramArguments": ["/bin/sh", "-c", command],
@@ -183,7 +183,7 @@ def _unsupported(platform: str) -> dict:
     exe = shlex.quote(_binary())
     log = shlex.quote(str(_logs() / "collect.log"))
     return {"installed": False, "platform": platform,
-            "cron": [f"* * * * * {exe} scan", f"17 * * * * {exe} snapshot; {exe} collect >> {log} 2>&1"],
+            "cron": [f"* * * * * {exe} scan", f"17 * * * * {exe} snapshot; {exe} sync >> {log} 2>&1"],
             "dashboard": f"{exe} dashboard --port {DEFAULT_PORT} --wait-for-port",
             "hint": "Add the cron lines with `crontab -e`, and run the dashboard command under your "
                     "service manager (for example a systemd user unit with Restart=always)."}
@@ -203,12 +203,13 @@ def install(port: int | None = None, platform: str | None = None) -> dict:
     result["dashboard"] = {"plist": str(plist_path(DASHBOARD_LABEL)), "replaced": stopped, "error": error}
     error = _load(SCANNER_LABEL, scanner_plist(exe, logs / "scanner-job.log"))
     result["scanner"] = {"plist": str(plist_path(SCANNER_LABEL)), "every_seconds": 60, "error": error}
-    if os.environ.get("PRISM_LEDGER_DATABASE_URL"):
+    from .connect import device_file
+    if os.environ.get("PRISM_LEDGER_DATABASE_URL") or device_file().exists():
         error = _load(COLLECT_LABEL, collect_plist(exe, logs / "collect.log"))
         result["collect"] = {"plist": str(plist_path(COLLECT_LABEL)), "every_seconds": 3600, "error": error}
     else:
-        result["collect"] = {"skipped": "PRISM_LEDGER_DATABASE_URL is not set",
-                             "hint": "Add it to ~/.config/prism-ledger/.env, then run `prism-ledger service install`."}
+        result["collect"] = {"skipped": "this machine is not connected to a portal or a ledger",
+                             "hint": "Run `prism-ledger login --portal URL`, then `prism-ledger service install`."}
     result["installed"] = not any(result[job].get("error") for job in ("dashboard", "scanner", "collect"))
     return result
 

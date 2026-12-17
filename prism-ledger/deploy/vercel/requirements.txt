@@ -1,0 +1,2 @@
+# The portal runs the released package, so a deployment is exactly a published version.
+prism-ledger[portal]==0.4.0

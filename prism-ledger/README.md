@@ -44,7 +44,8 @@ prism-ledger dashboard --open     # or run the dashboard in the foreground; no d
 3. Run it once, then turn on the background jobs:
    ```sh
    prism-ledger sources            # confirm which Factory database and token file are read
-   prism-ledger collect            # creates schema `ledger` on first run
+   prism-ledger migrate            # creates or upgrades schema `ledger` (collect never changes the schema)
+   prism-ledger collect
    prism-ledger service install    # scanner, dashboard and hourly collection (see Background services)
    ```
    From a source checkout, `./launchd/install.sh` installs the hourly collection using `uv run` instead; `prism-ledger service remove` stops every job.
@@ -71,7 +72,7 @@ commit. Failed runs are recorded in `ledger.runs` with `status = 'failed'`, and 
 |---|---|---|
 | `com.100xprism.prism-ledger.scanner` | at login, then every minute | `prism-ledger scan`: parses only new log bytes |
 | `com.100xprism.prism-ledger.dashboard` | at login, kept alive | `prism-ledger dashboard --port 8766 --wait-for-port` |
-| `com.100xprism.prism-ledger` | at login, then hourly | `snapshot`, then `collect` to Postgres; only when `PRISM_LEDGER_DATABASE_URL` is set |
+| `com.100xprism.prism-ledger` | at login, then hourly | `snapshot`, then `sync`: uploads to the portal when this machine is connected (`login`), else `collect` to Postgres when `PRISM_LEDGER_DATABASE_URL` is set; installed only when one of them is |
 
 - `prism-ledger service restart` stops **only** prism-ledger dashboards on the dashboard port (the service and any `prism-ledger dashboard` started by hand or by `100xprism-factory dashboard`), starts the dashboard on the installed code, and runs a scan and a collection now. A scan or collection already in progress finishes first. Other programs, including other servers, are never touched.
 - `install` does the same after rewriting the jobs, so run it (or `100xprism-factory install`, which runs it) after upgrading. It keeps the port you installed with; `--port` changes it.
@@ -106,7 +107,8 @@ The scanner used to run inside 100xprism (`com.100xprism.token-economics`). On i
 `prism-ledger dashboard [--port 8766] [--open] [--source auto|postgres|local]` serves one read-only page on `127.0.0.1` for Factory work, spend and session tokens. `100xprism-factory dashboard` with no epic opens the same page. It refreshes every minute.
 
 - **Where the data comes from:** with `auto` (the default) it reads the Postgres ledger when `PRISM_LEDGER_DATABASE_URL` is set, and adds this machine's live Factory and token data exactly as the next `collect` will store them, so the page is current between hourly runs without counting anything twice. Without a ledger URL it reads this machine's data only. If Postgres cannot be reached it falls back to the local data and says so on the page. `--source postgres` shows the ledger alone. Every source goes through the same code, so they show the same numbers.
-- **Factory work:** every epic with its tasks by state (done, open, stopped) and a progress bar.
+- **Factory work:** every epic with its tasks by state (done, open, stopped) and a progress bar. **Task graph** opens the epic's plan as a dependency graph: each task shows the same status as Factory's live epic page (Running, Waiting, Passed, Failed, Stopped, Retired, Draft), its PR, its attempts and whether Claude Code or Codex ran it; dashed edges are prerequisites not yet met. **Show as table** lists the same tasks. Only task ids and dependencies leave the machine; plan text, requirements and checks do not.
+- **All AI sessions:** what used to be 100xprism's dashboard on port 8787: spend and tokens per day by model, cache hit rate, unpriced tokens, purpose, main vs sub-agents, models, projects, sessions, skills, context size, recommendations, and transcript search when it is enabled. Models without a listed price stay unpriced instead of being guessed.
 
 - **Totals:** known spend, sessions with unknown cost, sessions and tasks, tokens, agent time, and cost per task.
 - **Factory spend per day:** stacked by worker and reviewer, with a hover breakdown and a table view.
@@ -122,11 +124,29 @@ The scanner used to run inside 100xprism (`com.100xprism.token-economics`). On i
 | `sources` | Shows which Factory database and token file are read, and the host name |
 | `scan` | Scans AI tool logs into the scanner database (see Scanner) |
 | `collect` | Copies new and changed rows to Postgres (batched; about 5 s for 900 rows over the network) |
+| `migrate [--admin-email E] [--portal-password-stdin]` | Creates or upgrades schema `ledger`, including the portal's roles and row-level security (see Hosted portal) |
+| `login --portal URL [--device-code]` | Connects this machine to the hosted portal with an upload-only token, approved in the browser |
+| `push` | Uploads this machine's new and changed rows to the portal |
+| `sync` | `push` when connected to a portal, else `collect` (what the hourly job runs) |
+| `logout` | Forgets this machine's portal token (revoke it on the portal's Machines page too) |
+| `portal [--port 8800]` | Runs the hosted portal locally (needs `prism-ledger[portal]`) |
 | `service install\|restart\|status\|remove` | Manages the background jobs (see Background services) |
 | `price` | Prices token usage read as JSON from stdin (see Pricing) |
 | `snapshot [--keep 60] [--force]` | Saves a daily copy of both SQLite files |
 | `report [--limit 20]` | Prints spend per task |
 | `dashboard [--port 8766] [--wait-for-port]` | Serves the interactive dashboard |
+
+## Hosted portal
+
+The portal is the same dashboard as a shared site: members sign in with Google or email and password, each
+member's machines upload with `prism-ledger login` and `push`, and Postgres row-level security shows each member
+only their own data. Admins approve members and, after two-factor sign-in, can view everyone; each such view is
+recorded and shown to the member on their Account page. Machines never hold a database password: their token can
+only upload. Only spend, tokens, task status and dependencies are uploaded; prompts, transcripts, plan text and
+file paths stay on the machine.
+
+Deploying it (Supabase Free + Vercel Hobby): [docs/portal-deploy.md](../docs/portal-deploy.md). Design and
+security model: [docs/hosted-portal-prd.md](../docs/hosted-portal-prd.md).
 
 ## Data model (schema `ledger`)
 
