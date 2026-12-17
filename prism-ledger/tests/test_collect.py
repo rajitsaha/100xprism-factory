@@ -50,6 +50,8 @@ def pg_url():
             psycopg.connect(url).close(); break
         except Exception:
             time.sleep(0.5)
+    from prism_ledger import migrate
+    migrate.apply(url, bootstrap_owner="00000000-0000-4000-8000-000000000001")
     yield url
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
@@ -97,8 +99,12 @@ def test_dashboard_rejects_foreign_host():
     assert get(f"evil.example:{port}") == 403
 
 
-@pytest.mark.parametrize("existing_dashboard", [True, False])
-def test_dashboard_port_collision(existing_dashboard, monkeypatch):
+OLD_PAGE = (b'<!doctype html><title>100xPrism dashboard</title><div id="work"></div>'
+            b'<div id="usage-detail"></div>')  # what releases before /healthz served on "/"
+
+
+@pytest.mark.parametrize("existing", ["current", "older", "other"])
+def test_dashboard_port_collision(existing, monkeypatch):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
     import webbrowser
@@ -106,19 +112,26 @@ def test_dashboard_port_collision(existing_dashboard, monkeypatch):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if existing == "current" and self.path == "/healthz":
+                body, kind = b'{"service": "prism-ledger-dashboard", "ok": true}', "application/json"
+            else:
+                body, kind = (OLD_PAGE if existing == "older" else b"other app"), "text/html; charset=utf-8"
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", kind)
             self.end_headers()
-            self.wfile.write(dashboard.PAGE.read_bytes() if existing_dashboard else b"other app")
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
 
     opened = []
     monkeypatch.setattr(webbrowser, "open", opened.append)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as existing:
-        thread = Thread(target=existing.serve_forever)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as holder:
+        thread = Thread(target=holder.serve_forever)
         thread.start()
         try:
-            port = existing.server_port
-            if existing_dashboard:
+            port = holder.server_port
+            if existing != "other":
                 dashboard.serve(None, port, fallback_local=True, open_browser=True)
                 assert opened == [f"http://127.0.0.1:{port}/"]
                 with pytest.raises(SystemExit, match="already in use"):
@@ -129,7 +142,7 @@ def test_dashboard_port_collision(existing_dashboard, monkeypatch):
                     dashboard.serve(None, port, fallback_local=True, open_browser=True)
                 assert opened == []
         finally:
-            existing.shutdown()
+            holder.shutdown()
             thread.join()
 
 

@@ -16,6 +16,7 @@ import pytest
 
 from prism_ledger import collect as c
 
+OWNER = "00000000-0000-4000-8000-000000000001"  # the test ledger's first admin
 PKS = {"repos": ["id"], "epics": ["id"], "tasks": ["id"], "attempts": ["id"], "invocations": ["id"],
        "usage": ["invocation_id"], "usage_fields": ["invocation_id", "field"]}
 
@@ -90,6 +91,8 @@ def ledger(server):
     name = f"l_{uuid.uuid4().hex[:8]}"
     with psycopg.connect(f"{server}/postgres", autocommit=True) as pg:
         pg.execute(f"CREATE DATABASE {name}")
+    from prism_ledger import migrate
+    migrate.apply(f"{server}/{name}", bootstrap_owner=OWNER)
     return f"{server}/{name}"
 
 
@@ -216,9 +219,14 @@ def test_stale_copy_never_rolls_the_ledger_back(env, ledger):
     assert set(usage(ledger).values()) == {("github.com/o/r", Decimal(2))}
 
 
-def test_ledger_from_before_lineages_is_migrated_in_place(env, ledger):
+def test_ledger_from_before_lineages_is_migrated_in_place(env, server):
     import psycopg
+
+    from prism_ledger import migrate
     env(factory(), "sqlite")
+    ledger = f"{server}/l_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(f"{server}/postgres", autocommit=True) as pg:
+        pg.execute(f"CREATE DATABASE {ledger.rsplit('/', 1)[1]}")
     with psycopg.connect(ledger) as pg:  # the 0.3 layout, with rows already collected
         pg.execute("""CREATE SCHEMA ledger;
             CREATE TABLE ledger.raw_rows (source TEXT NOT NULL, host TEXT NOT NULL, tbl TEXT NOT NULL, pk TEXT NOT NULL,
@@ -231,7 +239,13 @@ def test_ledger_from_before_lineages_is_migrated_in_place(env, ledger):
         for table, pk, data in c.read_factory():
             pg.execute("INSERT INTO ledger.raw_rows (source, host, tbl, pk, data, row_hash) VALUES ('factory','mac',%s,%s,%s,%s)",
                        (table, pk, Jsonb(data), c.row_hash(data)))
-    out = c.collect(ledger)
+    with pytest.raises(migrate.MigrationError):
+        c.collect(ledger)  # never against a ledger that is behind
+    waiting = migrate.apply(ledger, bootstrap_admin_email="Admin@Example.com")
+    assert waiting["version"] == 2 and "admin@example.com" in waiting["waiting"]
+    done = migrate.apply(ledger, bootstrap_owner=OWNER)
+    assert done["version"] == migrate.LATEST and [m["version"] for m in done["applied"]] == [3, 4]
+    out = c.collect(ledger)  # the scrubbed rows hash like a minimized upload: nothing to send
     assert out["rows_changed"] == 0 and lineages(ledger) == {""}
     assert len(usage(ledger)) == 2
 
