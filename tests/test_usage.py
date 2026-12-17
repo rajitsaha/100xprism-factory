@@ -6,7 +6,7 @@ import json
 import unittest
 from decimal import Decimal
 
-from support import IsolatedTestCase
+from support import REAL_PRICE_COMMANDS, IsolatedTestCase
 from test_plan import ORIGIN, REPO, sample
 
 from prism_factory import usage
@@ -336,6 +336,46 @@ class HostileTelemetryTests(UsageTestCase):
         self.assertIsNone(usage.parse_claude_result('{"type": "result", "usage": "nope"}') and None)
         parsed = usage.parse_claude_result('{"type": "result", "usage": "nope", "total_cost_usd": 1}')
         self.assertEqual(parsed["fields"], {"total_cost_usd": 1})
+
+
+
+class SharedPriceSourceTests(unittest.TestCase):
+    """Factory prices through prism-ledger, then an older 100xprism, then its own snapshot."""
+
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        self.bin = tempfile.mkdtemp()
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{self.bin}:/usr/bin:/bin"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        commands = mock.patch.object(usage, "PRICE_COMMANDS", REAL_PRICE_COMMANDS)
+        commands.start()
+        self.addCleanup(commands.stop)
+
+    def tool(self, name, script):
+        import os
+
+        path = f"{self.bin}/{name}"
+        with open(path, "w") as fh:
+            fh.write("#!/bin/sh\n" + script + "\n")
+        os.chmod(path, 0o755)
+
+    def test_prefers_prism_ledger_then_100xprism_then_the_snapshot(self):
+        fallback = lambda: "snapshot"  # noqa: E731
+        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), "snapshot")
+        self.tool("100xprism", 'cat >/dev/null; [ "$1" = usage-economics ] && echo \'["from-100xprism"]\'')
+        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), ["from-100xprism"])
+        # An older prism-ledger without the command exits non-zero: the next source answers.
+        self.tool("prism-ledger", "cat >/dev/null; exit 2")
+        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), ["from-100xprism"])
+        self.tool("prism-ledger", 'cat >/dev/null; [ "$1" = price ] && echo \'["from-ledger"]\'')
+        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), ["from-ledger"])
+        self.tool("prism-ledger", "cat >/dev/null; echo not-json")
+        self.tool("100xprism", "cat >/dev/null; exit 1")
+        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), "snapshot")
 
 
 if __name__ == "__main__":

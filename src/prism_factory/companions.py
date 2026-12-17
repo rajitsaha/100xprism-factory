@@ -92,7 +92,21 @@ def install_ledger(which=shutil.which, run=_run) -> dict:
     if not binary:
         row.update(ok=False, hint="prism-ledger installed but is not on PATH: run `uv tool update-shell` "
                                   "or `pipx ensurepath`, then open a new terminal.")
+        return row
+    if services_enabled():
+        # Rewrites the background jobs for the just-installed code, replaces any running
+        # dashboard (and only dashboards), and starts a scan and collection now.
+        ok, detail = run([binary, "service", "install"])
+        row["service"] = "installed" if ok else "failed"
+        if not ok:
+            row.update(detail=detail, hint="Run `prism-ledger service install` yourself to see the error.")
     return row
+
+
+def services_enabled(env=None) -> bool:
+    """Background scanning and the dashboard daemon run unless FACTORY_LEDGER_SERVICE is off."""
+    env = os.environ if env is None else env
+    return env.get("FACTORY_LEDGER_SERVICE", "on").lower() not in ("off", "0", "false", "no")
 
 
 def enabled(env=None) -> bool:
