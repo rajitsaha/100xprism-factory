@@ -158,6 +158,13 @@ uv run prism-ledger collect        # first copy; safe to repeat
 uv run prism-ledger dashboard      # http://127.0.0.1:8766/
 ```
 
+To count the sessions that drove Factory before it recorded them, preview and then record them from this machine's Claude Code and Codex transcripts. It is safe to repeat, and the next collection carries the rows to the ledger:
+
+```bash
+100xprism-factory usage orchestration --dry-run   # what would be recorded
+100xprism-factory usage orchestration             # record it (--since YYYY-MM-DD to limit)
+```
+
 Check `ledger.runs` for the last collection's status. Daily SQLite snapshots are kept in `~/.local/share/prism-ledger/backups/`.
 
 ## Development mode

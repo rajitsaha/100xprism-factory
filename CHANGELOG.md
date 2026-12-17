@@ -7,6 +7,7 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 ### Added
 
 - Factory records the Claude Code or Codex session that drives it. When a session runs a command that changes Factory's state (`run`, `task start`/`advance`/`retry`/`accept` and the like, `plan`, `release`), Factory notes the session, the day and the epic, using the `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` the agent sets. Read-only commands and Factory's own workers are never recorded, and recording never fails a command. Database migration: SQLite 0011, Postgres 0006.
+- `100xprism-factory usage orchestration` fills in orchestration from before Factory recorded it, using this machine's Claude Code and Codex transcripts. Only commands Factory answered with success count, for repos it knows; `--dry-run` previews and `--since` limits the days. Repeating it changes nothing, and it never lowers a recorded count.
 
 ### Fixed
 

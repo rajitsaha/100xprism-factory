@@ -100,6 +100,8 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 
 **Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
 
+**Orchestration counts too.** Factory's controller is code and spends nothing, but the Claude Code or Codex session you drive it from does. Factory records that session, the day and the epic whenever it runs a command that changes Factory's state (`run`, `task retry`, `plan publish` and the like), and `100xprism-factory usage orchestration` fills in earlier days from the transcripts on your machine. The dashboard prices those session-days at API list prices as each epic's orchestration, next to its workers and reviewers.
+
 **Keep the history beyond this laptop.** Factory's database and the AI tool logs live on one machine, and Claude Code deletes its transcripts after 30 days. [prism-ledger](prism-ledger/README.md) is the one place for all of it: it scans Claude Code, Codex, Cursor, Pi and Antigravity logs every minute, and copies Factory's data and those sessions into an external Postgres database (Supabase or Neon) every hour, with an append-only audit trail and daily local snapshots. `prism-ledger dashboard` shows spend by day, model and task, linked to each issue and PR. Unknown costs stay unknown, never $0.
 
 ## Setup and first run
