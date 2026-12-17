@@ -196,12 +196,28 @@ def test_admin_actions_are_guarded_and_audited(ledger, portal):
         assert pg.execute("SELECT count(*) FROM ledger.audit").fetchone()[0] == 0
 
 
+def test_audit_cannot_be_forged_and_admin_views_are_visible(ledger, portal):
+    import psycopg
+    add_member(ledger, B, "b@example.com")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), member(portal, B) as pg:
+        pg.execute("SELECT ledger.audit_write('member.set', 'x', NULL)")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), member(portal, B, aal="aal2") as pg:
+        pg.execute("SELECT ledger.audit_admin_view('all')")
+    with pytest.raises(psycopg.errors.NoDataFound), member(portal, OWNER, aal="aal2") as pg:
+        pg.execute("SELECT ledger.audit_admin_view(%s)", (C,))
+    with member(portal, OWNER, aal="aal2") as pg:
+        pg.execute("SELECT ledger.audit_admin_view('all')")
+        pg.execute("SELECT ledger.audit_admin_view(%s)", (B,))
+    with member(portal, B) as pg:  # who viewed my data: views of everyone, and of me
+        assert sorted(r[0] for r in pg.execute("SELECT target FROM ledger.audit WHERE action = 'admin.view'")) == [B, "all"]
+
+
 def device_request(portal, mode, code="ABCD-EFGH", rid=None, ttl="10 minutes", ip="1.2.3.4"):
     import psycopg
     rid = rid or uuid.uuid4().hex
     with psycopg.connect(portal) as pg:
-        pg.execute("SELECT ledger.device_request_create(%s, %s, 'vh', %s, 'mac', 'macOS', '0.4', %s, %s::interval)",
-                   (rid, mode, code, ip, ttl))
+        pg.execute("SELECT ledger.device_request_create(%s, %s, 'vh', %s, 'mac', 'macOS', '0.4', %s, %s, %s::interval)",
+                   (rid, mode, code, ip, 4321 if mode == "loopback" else None, ttl))
     return rid
 
 
@@ -220,8 +236,8 @@ def test_machine_sign_in(ledger, portal):
     with member(portal, B) as pg:
         shown = pg.execute("SELECT id, machine FROM ledger.device_request_show(%s, NULL)", (loop,)).fetchone()
         assert shown == (loop, "mac")
-        assert pg.execute("SELECT ledger.device_request_decide(%s, true, 'g')", (loop,)).fetchone()[0] == "approved"
-        assert pg.execute("SELECT ledger.device_request_decide(%s, false, NULL)", (loop,)).fetchone()[0] == "approved"
+        assert pg.execute("SELECT ledger.device_request_decide(%s, NULL, true, 'g')", (loop,)).fetchone()[0] == "approved"
+        assert pg.execute("SELECT ledger.device_request_decide(%s, NULL, false, NULL)", (loop,)).fetchone()[0] == "approved"
     assert redeem(portal, loop)[0] == "missing"  # loopback needs the grant sent to the machine's own listener
     assert redeem(portal, loop, verifier="wrong", grant="g")[0] == "missing"
     outcome, uid, machine = redeem(portal, loop, grant="g", device="dev1")
@@ -232,18 +248,21 @@ def test_machine_sign_in(ledger, portal):
     with member(portal, B) as pg:  # a device code is found only by typing it, never by id
         assert pg.execute("SELECT count(*) FROM ledger.device_request_show(%s, NULL)", (code,)).fetchone()[0] == 0
         rid = pg.execute("SELECT id FROM ledger.device_request_show(NULL, 'type-0002')").fetchone()[0]
-        pg.execute("SELECT ledger.device_request_decide(%s, false, NULL)", (rid,))
+        # Knowing the id is not enough: a device-code request is decided only with its typed code.
+        assert pg.execute("SELECT ledger.device_request_decide(%s, NULL, true, NULL)", (rid,)).fetchone()[0] == "missing"
+        assert pg.execute("SELECT ledger.device_request_decide(%s, 'LOOP-0001', true, NULL)", (rid,)).fetchone()[0] == "missing"
+        pg.execute("SELECT ledger.device_request_decide(%s, 'type-0002', false, NULL)", (rid,))
     assert redeem(portal, code)[0] == "denied"
 
     late = device_request(portal, "device", code="LATE-0003", ttl="-1 minute")
     with member(portal, B) as pg:
-        assert pg.execute("SELECT ledger.device_request_decide(%s, true, NULL)", (late,)).fetchone()[0] == "expired"
-        assert pg.execute("SELECT ledger.device_request_decide('nope', true, NULL)").fetchone()[0] == "missing"
+        assert pg.execute("SELECT ledger.device_request_decide(%s, 'LATE-0003', true, NULL)", (late,)).fetchone()[0] == "expired"
+        assert pg.execute("SELECT ledger.device_request_decide('nope', NULL, true, NULL)").fetchone()[0] == "missing"
     assert redeem(portal, late)[0] == "expired"
 
     held = device_request(portal, "device", code="HELD-0004")
     with member(portal, B) as pg:
-        pg.execute("SELECT ledger.device_request_decide(%s, true, NULL)", (held,))
+        pg.execute("SELECT ledger.device_request_decide(%s, 'HELD-0004', true, NULL)", (held,))
     with owner_db(ledger) as pg:
         pg.execute("UPDATE ledger.members SET status = 'suspended' WHERE user_id = %s", (B,))
     assert redeem(portal, held)[0] == "account_pending"
@@ -268,6 +287,9 @@ def test_machine_sign_in(ledger, portal):
         device_request(portal, "device", code=f"RATE-{n:04}", ip="9.9.9.9")
     with pytest.raises(psycopg.errors.ConfigurationLimitExceeded):
         device_request(portal, "device", code="RATE-9999", ip="9.9.9.9")
+    with pytest.raises(psycopg.errors.InvalidParameterValue), psycopg.connect(portal) as pg:
+        pg.execute("SELECT ledger.device_request_create('x', 'device', 'vh', 'PORT-0001', 'mac', NULL, NULL, '1.1.1.1',"
+                   " 5000, '1 minute')")
 
 
 def test_browser_sessions(ledger, portal):

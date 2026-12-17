@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>100xPrism</title>
+<link rel="icon" href="/static/logo.svg">
+<link rel="stylesheet" href="/static/app.css?v={{version}}">
+<script type="module" src="/static/app.js?v={{version}}"></script>
+</head>
+<body class="viz-root" data-version="{{version}}">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="top-inner">
+    <a class="brand" href="/" data-nav><img src="/static/logo.svg" alt=""> 100xPrism <span class="mode" id="mode"></span></a>
+    <nav class="primary" aria-label="Main" id="nav"></nav>
+    <div class="top-actions">
+      <button class="icon-btn" type="button" id="theme" aria-pressed="false" title="Dark theme">
+        <span aria-hidden="true">◐</span><span class="sr-only">Dark theme</span></button>
+      <span class="small muted" id="who"></span>
+    </div>
+  </div>
+</header>
+<div class="band" id="band" hidden></div>
+<div class="filterbar" id="filterbar" role="group" aria-label="Filters">
+  <div class="seg" id="range" role="group" aria-label="Date range">
+    <button type="button" data-days="7" aria-pressed="false">7 days</button><button type="button" data-days="30" aria-pressed="true">30 days</button><button type="button" data-days="90" aria-pressed="false">90 days</button><button type="button" data-days="all" aria-pressed="false">All</button>
+  </div>
+  <label class="inline" id="repo-wrap"><span class="small muted">Repository</span>
+    <select id="repo"><option value="">All repositories</option></select></label>
+  <label class="inline" id="scope-wrap" hidden><span class="small muted">Showing</span>
+    <select id="scope"><option value="me">Me</option><option value="all">Everyone</option></select></label>
+  <span class="grow"></span>
+  <span class="refresh-status" id="refreshed"></span>
+  <button class="btn small" type="button" id="pause" aria-pressed="false">Pause auto-refresh</button>
+</div>
+<main id="main" tabindex="-1">
+  <p class="banner notice" role="status">{{message}}</p>
+  <div id="banners"></div>
+  <div id="view"><p class="muted">Loading…</p></div>
+  <noscript><p class="banner bad">This page needs JavaScript.</p></noscript>
+</main>
+<footer class="foot"><span id="foot-mode"></span> · version {{version}}</footer>
+<div id="live" class="sr-only" aria-live="polite"></div>
+<div id="tip" role="tooltip" hidden></div>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+</body>
+</html>

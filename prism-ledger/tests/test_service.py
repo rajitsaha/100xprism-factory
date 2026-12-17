@@ -69,7 +69,7 @@ def test_install_writes_three_jobs_and_loads_them(launchd, monkeypatch):
     assert scan["ProgramArguments"] == ["/opt/my tools/prism-ledger", "scan"] and scan["StartInterval"] == 60
     collect = plistlib.loads(service.plist_path(service.COLLECT_LABEL).read_bytes())
     assert collect["ProgramArguments"][-1] == ("'/opt/my tools/prism-ledger' snapshot; "
-                                               "'/opt/my tools/prism-ledger' collect")
+                                               "'/opt/my tools/prism-ledger' sync")
     assert collect["StartInterval"] == 3600
     assert launchd.verbs(service.SCANNER_LABEL) == ["bootout", "bootstrap"]
     # The port stays as installed when install runs again without --port (Factory's install does that).
@@ -79,7 +79,7 @@ def test_install_writes_three_jobs_and_loads_them(launchd, monkeypatch):
 
 def test_install_without_a_ledger_skips_only_collection(launchd):
     out = service.install(platform="darwin")
-    assert out["installed"] and "PRISM_LEDGER_DATABASE_URL" in out["collect"]["skipped"]
+    assert out["installed"] and "not connected" in out["collect"]["skipped"]
     assert launchd.loaded == {service.DASHBOARD_LABEL, service.SCANNER_LABEL}
     assert not service.plist_path(service.COLLECT_LABEL).exists()
 

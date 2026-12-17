@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="/static/logo.svg">
+<link rel="stylesheet" href="/static/app.css?v={{version}}">
+<title>Create an account · 100xPrism</title>
+<script src="/static/captcha.js?v={{version}}" defer></script>
+</head>
+<body class="viz-root auth" data-captcha="{{captcha}}">
+<main id="main">
+  <a class="brand" href="/"><img src="/static/logo.svg" alt=""> 100xPrism</a>
+  <div class="card">
+    <h1>Create an account</h1>
+    <p class="sub">An admin approves new accounts. Until this portal sends its own email, people outside its team should use <a href="/auth/google">Continue with Google</a>.</p>
+    <p class="banner notice" role="status">{{message}}</p>
+    <form method="post" action="/auth/sign-up">
+      <input type="hidden" name="form" value="{{form}}">
+      <div class="field"><label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="email" required maxlength="254"></div>
+      <div class="field"><label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"
+          pattern="(?=.*[A-Za-z])(?=.*[0-9]).{12,}" aria-describedby="password-hint">
+        <span class="hint" id="password-hint">At least 12 characters, with both letters and numbers.</span></div>
+      <div class="captcha" id="captcha"><div class="cf-turnstile" data-sitekey="{{site_key}}"></div></div>
+      <button class="btn primary wide" type="submit">Create account</button>
+    </form>
+    <p class="sub">We email you a link to confirm your address.</p>
+    <div class="links-row"><a href="/sign-in">Already have an account? Sign in</a></div>
+    <p class="privacy" id="privacy">Your data is visible to you and to this portal's admins. Uploaded: spend, tokens, task status and dependencies. Never uploaded: prompts, transcripts, plan text, file paths.</p>
+  </div>
+</main>
+</body>
+</html>
