@@ -75,3 +75,15 @@ test("relative times", () => {
   assert.equal(f.ownerLabel("1234567890", {}), "12345678");
   assert.equal(f.ownerLabel("u", { u: "a@b" }), "a@b");
 });
+
+test("headline keeps whole sentences and words", () => {
+  assert.equal(f.headline(null), "");
+  assert.equal(f.headline("  Short   title "), "Short title");
+  const long = "#501 / #502 Canada web private candidate. A consenting Toronto or Vancouver tester, admitted by invitation behind a default-deny gate, can use the site.";
+  assert.equal(f.headline(long), "#501 / #502 Canada web private candidate.");
+  const noStop = "word ".repeat(60).trim();
+  const h = f.headline(noStop, 50);
+  assert.ok(h.endsWith("…") && h.length <= 51 && !h.includes("wor…"), h);
+  assert.equal(f.headline("a".repeat(200), 10), "a".repeat(10) + "…");  // one huge word: cut, but marked
+  assert.equal(f.headline("Hi. " + "x ".repeat(100), 40).endsWith("…"), true);  // a 3-character sentence is too short
+});

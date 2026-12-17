@@ -20,7 +20,7 @@ function draw(ctx) {
   const rows = (D.work || []).filter(w => f.matches(q, w.epic, w.title, w.repo, w.status, w.host)).map(w => ({ ...w, failed: failedCount(w) }));
   const columns = [
     { key: "epic", label: "Epic", wrap: true, render: w => html`<a href="${ctx.href(ctx.epicPath(w.repo, w.epic))}" data-nav>${w.epic || "—"}</a>
-      <div class="sub-line">${String(w.title || "").slice(0, 120)}</div>${!ctx.filters.repo && w.repo ? raw(html`<div class="sub-line">${f.repoShort(w.repo)}</div>`) : null}` },
+      <div class="sub-line clamp2" title="${w.title || ""}">${f.headline(w.title)}</div>${!ctx.filters.repo && w.repo ? raw(html`<div class="sub-line">${f.repoShort(w.repo)}</div>`) : null}` },
     { key: "status", label: "Status", render: w => html`<span class="state">${String(w.status || "—").replaceAll("_", " ")}</span>` },
     { key: "progress", label: "Progress", sortValue: w => (w.tasks ? w.done / w.tasks : 0), render: progress },
     { key: "done", label: "Done", num: true, render: w => f.num(w.done) },

@@ -14,6 +14,17 @@ export const dur = s => {
 };
 export const pct = v => !Number.isFinite(Number(v)) ? "—" : (100 * v).toFixed(v > 0 && v < 0.001 ? 2 : 1) + "%";
 export const plural = (n, one, many = one + "s") => `${num(n)} ${n === 1 ? one : many}`;
+// A short headline for a long description: its first sentence when that is short enough, else whole words
+// up to max characters and an ellipsis. Never cuts inside a word.
+export const headline = (text, max = 140) => {
+  const t = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (t.length <= max) return t;
+  const end = t.slice(0, max + 1).search(/[.!?](\s|$)/);
+  if (end >= 20) return t.slice(0, end + 1);
+  const cut = t.slice(0, max);
+  const space = cut.lastIndexOf(" ");
+  return (space > max / 2 ? cut.slice(0, space) : cut).replace(/[\s,;:–—-]+$/, "") + "…";
+};
 
 export const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 export const MAX_DAYS = 3660;
