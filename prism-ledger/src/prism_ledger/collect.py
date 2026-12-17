@@ -34,6 +34,7 @@ FACTORY_TABLES = {
     # table -> primary-key columns
     "repos": ["id"],
     "epics": ["id"],
+    "plan_revisions": ["id"],  # immutable plan documents: each epic's task graph
     "tasks": ["id"],
     "attempts": ["id"],
     "invocations": ["id"],
@@ -57,7 +58,7 @@ TOKEN_TABLES = {"session_summaries": ["session_key"], "session_contributions": [
 BIRTH_FIELDS = {
     "repos": ("created_at",), "epics": ("created_at",), "tasks": ("epic_pk", "task_id"),
     "attempts": ("created_at",), "invocations": ("started_at",), "usage": ("first_at",),
-    "evidence": ("created_at",),
+    "evidence": ("created_at",), "plan_revisions": ("digest",),
 }
 # Fields that only move forward as Factory updates a record. A source whose copy
 # is behind the ledger's (a stale file or backup) must not roll the ledger back.
@@ -276,9 +277,27 @@ def read_factory(source=None, tables: dict | None = None) -> list[tuple[str, str
     kind, target = source
     tables = FACTORY_TABLES if tables is None else tables
     if kind == "postgres":
-        return read_rows_pg(str(target), tables)
-    with closing(open_ro(Path(target))) as conn:
-        return read_rows(conn, tables)
+        rows = read_rows_pg(str(target), tables)
+    else:
+        with closing(open_ro(Path(target))) as conn:
+            rows = read_rows(conn, tables)
+    return [(t, pk, plan_graph(d) if t == "plan_revisions" else d) for t, pk, d in rows]
+
+
+def plan_graph(row: dict) -> dict:
+    """Only the task graph of a plan revision: each task's id and prerequisites, the target
+    branch and the parallelism limit. The plan's goal, scope, requirements and checks never
+    leave this machine; ``digest`` still identifies the exact revision."""
+    try:
+        doc = json.loads(row.get("document") or "{}")
+    except (TypeError, ValueError):
+        doc = {}
+    doc = doc if isinstance(doc, dict) else {}
+    tasks = [{"id": t.get("id"), "depends_on": [d for d in t.get("depends_on") or [] if isinstance(d, str)]}
+             for t in doc.get("tasks") or [] if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    graph = {"tasks": tasks, "target_branch": doc.get("target_branch"),
+             "policy": {"max_parallel": (doc.get("policy") or {}).get("max_parallel")}}
+    return {**{k: v for k, v in row.items() if k != "document"}, "document": json.dumps(graph, sort_keys=True)}
 
 
 def birth(table: str, data: dict) -> str | None:

@@ -18,6 +18,7 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 - prism-ledger collects from the database Factory is configured to use (SQLite or Postgres), never a file left behind by a backend switch.
 - prism-ledger keeps the Supabase ledger exact: rows from a rebuilt Factory database get their own lineage instead of overwriting history, each invocation is counted once, a stale copy cannot roll a row back, and token sessions replace their stale day rows. Existing ledgers migrate in place on the next `collect`; upgrade every machine that writes to the ledger.
 - The dashboard adds this machine's live data exactly as the next collection would store it.
+- The prism-ledger dashboard on port 8766 now includes everything from 100xprism's dashboard on port 8787 (spend by model and day, sessions, skills, context, recommendations, search), and shows each epic's task graph with the same statuses as Factory's epic page. Collection uploads only each plan's task ids and dependencies.
 - prism-ledger is the one place for scanning and the dashboard. `prism-ledger scan` parses Claude Code, Codex, Cursor, Pi and Antigravity logs incrementally (moved from 100xprism, with its counting fixes), and imports 100xprism's database once so history from deleted transcripts is kept. `prism-ledger service install|restart|status|remove` manages the background scanner, the dashboard daemon on port 8766, and hourly collection; restart touches only prism-ledger dashboards. `prism-ledger price` prices usage from the same table.
 
 ## [0.4.1] - 2026-12-16

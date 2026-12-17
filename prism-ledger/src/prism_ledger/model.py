@@ -16,6 +16,19 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
 PROVIDER_NAMES = {"codex": "Codex", "claude": "Claude"}
+TOOL_NAMES = {"codex": "Codex", "claude": "Claude Code"}  # the tool that ran a Factory session
+
+
+def tool_of(provider: str | None, model: str | None) -> str:
+    """Claude Code or Codex. Sessions from before Factory recorded the provider are known by their model."""
+    if provider:
+        return TOOL_NAMES.get(provider, provider)
+    m = (model or "").lower()
+    if m.startswith("claude"):
+        return "Claude Code"
+    if m.startswith(("gpt", "codex", "o1", "o3", "o4")):
+        return "Codex"
+    return "Unknown"
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 TASK_DONE = {"verified", "merged", "released", "closed"}
 TASK_STOPPED = {"cancelled", "abandoned", "superseded"}
@@ -140,8 +153,132 @@ def test_runs(factory, days: int | None, repo: str | None) -> dict:
     return result
 
 
-def work_rows(factory) -> list[dict]:
-    """Epics with their tasks counted by state, newest first."""
+# Factory's epic-page labels (prism_factory.dashboard.label_for), so both pages agree.
+TASK_WAITING = {
+    "queued": "waiting for prerequisites or a worker slot", "running": "between sessions",
+    "reviewing": "waiting for independent review", "waiting_ci": "waiting for required CI on the merge candidate",
+    "awaiting_human_merge": "review and CI passed; waiting for the merge decision",
+    "merged_waiting_regression": "merged; waiting for regression on the merged commit",
+}
+EVIDENCE_KINDS = ("local_check", "review", "ci", "merge", "regression")
+
+
+def task_label(task: dict, live_role: str | None) -> tuple[str, str]:
+    state = task.get("state")
+    if state in ("running", "reviewing") and live_role:
+        label, reason = "Running", f"{live_role} session active"
+    elif state == "paused":
+        label, reason = "Stopped", f"paused by owner (was {task.get('paused_from')}); resume to continue"
+    elif state == "verified":
+        label, reason = "Passed", "regression passed on the merged commit"
+    elif state == "blocked":
+        label, reason = "Failed", f"{task.get('blocked_reason')}: {task.get('blocked_action') or ''}".strip()
+    elif state == "cancelled":
+        succ = f"; successor {task['successor_task_id']}" if task.get("successor_task_id") else ""
+        label, reason = "Retired", f"cancelled: {task.get('cancel_reason')}{succ}"
+    elif state == "draft":
+        label, reason = "Draft", "waiting for plan approval"
+    else:
+        label, reason = "Waiting", TASK_WAITING.get(state, state or "unknown")
+    if task.get("pause_requested_at") and state != "paused":
+        reason = f"{reason} (shutting down for owner pause)"
+    return label, reason
+
+
+def epic_graphs(factory, usage=None) -> dict:
+    """``{(scope, epic_pk): graph}``: each epic's tasks and dependency edges from its approved plan.
+
+    The same picture as Factory's live epic page, built from ledger rows, so it is
+    available from Postgres on any machine without the page's per-run token.
+    """
+    plans = {}
+    for h, t, d in factory:
+        if t == "plan_revisions":
+            plans[(h, str(d.get("epic_pk")), _num(d.get("revision"), int))] = d
+    by_task = defaultdict(lambda: {"attempts": 0, "attempt": None, "live": None})
+    attempts = _index(factory, "attempts")
+    for (h, _), a in attempts.items():
+        entry = by_task[(h, str(a.get("task_pk")))]
+        entry["attempts"] += 1
+        if (_num(a.get("number"), int) or 0) >= (entry["attempt"] or 0):
+            entry["attempt"], entry["next_action"] = _num(a.get("number"), int), a.get("next_action")
+    for h, t, i in factory:
+        if t == "invocations" and i.get("status") == "running":
+            a = attempts.get((h, str(i.get("attempt_id"))), {})
+            entry = by_task[(h, str(a.get("task_pk")))]
+            if not entry["live"] or str(i.get("started_at")) > str(entry["live"]["since"]):
+                entry["live"] = {"role": i.get("role"), "model": i.get("model"), "since": i.get("started_at"),
+                                 "provider": _object(i.get("context")).get("provider")}
+    evidence = {}
+    for h, t, e in sorted((r for r in factory if r[1] == "evidence"), key=lambda r: _num(r[2].get("id"), int) or 0):
+        if e.get("kind") in EVIDENCE_KINDS:
+            evidence.setdefault((h, str(e.get("task_pk"))), {})[e["kind"]] = {
+                "check": e.get("check_id"), "result": e.get("result"), "url": e.get("url"), "at": e.get("created_at")}
+    spend = defaultdict(lambda: {"cost_usd": 0.0, "tokens": 0, "unknown": 0})
+    tools = defaultdict(lambda: defaultdict(lambda: {"sessions": 0, "cost_usd": 0.0, "tokens": 0}))
+    for r in usage or []:
+        key = (r["host"], r["repo"], r["task"])
+        s = spend[key]
+        s["tokens"] += _tokens(r)
+        if r["cost_usd"] is None:
+            s["unknown"] += 1
+        else:
+            s["cost_usd"] += r["cost_usd"]
+        # Which tool did the work: Claude Code or Codex sessions, per task.
+        t = tools[key][tool_of(r.get("provider"), r.get("model"))]
+        t["sessions"] += 1
+        t["tokens"] += _tokens(r)
+        t["cost_usd"] += r["cost_usd"] or 0.0
+    repos = _index(factory, "repos")
+    tasks_of = defaultdict(list)
+    for h, t, d in factory:
+        if t == "tasks":
+            tasks_of[(h, str(d.get("epic_pk")))].append(d)
+
+    graphs = {}
+    for h, t, e in factory:
+        if t != "epics":
+            continue
+        key = (h, str(e.get("id")))
+        revision = _num(e.get("approved_revision"), int) or _num(e.get("current_revision"), int)
+        plan = plans.get((key[0], key[1], revision))
+        doc = _object(plan.get("document")) if plan else {}
+        specs = {s.get("id"): s for s in doc.get("tasks") or [] if isinstance(s, dict)}
+        repo = repos.get((h, str(e.get("repo_id"))), {}).get("canonical")
+        rows = sorted(tasks_of.get(key, []), key=lambda d: _num(d.get("number"), int) or 0)
+        states = {d.get("task_id"): d.get("state") for d in rows}
+        nodes, edges = [], []
+        for d in rows:
+            info = by_task[(h, str(d.get("id")))]
+            live = info["live"] if d.get("state") in ("running", "reviewing") else None
+            if live:
+                live = {**live, "provider": tool_of(live.get("provider"), live.get("model"))}
+            label, reason = task_label(d, live and live["role"])
+            deps = [x for x in (specs.get(d.get("task_id"), {}).get("depends_on") or []) if isinstance(x, str)]
+            unmet = [x for x in deps if states.get(x) != "verified"]
+            if label == "Waiting" and d.get("state") == "queued" and unmet:
+                reason = "waiting for " + ", ".join(unmet)
+            nodes.append({
+                "task": d.get("task_id"), "title": d.get("title"), "state": d.get("state"), "label": label,
+                "reason": reason, "removed": d.get("removed_rev") is not None, "depends_on": deps,
+                "pr": _num(d.get("pr_number"), int), "pr_url": d.get("pr_url"), "issue": _num(d.get("issue_number"), int),
+                "attempt": info["attempt"], "attempts": info["attempts"],
+                "fix_attempts": _num(d.get("fix_attempts"), int) or 0, "session": live,
+                "evidence": evidence.get((h, str(d.get("id"))), {}),
+                "spend": spend.get((host_of(h), repo, d.get("task_id")), {"cost_usd": 0.0, "tokens": 0, "unknown": 0}),
+                "tools": {k: dict(v) for k, v in sorted(tools.get((host_of(h), repo, d.get("task_id")), {}).items())},
+                "state_changed_at": d.get("state_changed_at"),
+            })
+            edges += [{"from": x, "to": d.get("task_id"), "satisfied": states.get(x) == "verified"} for x in deps]
+        graphs[key] = {"revision": revision, "plan": bool(plan), "digest": plan.get("digest") if plan else None,
+                       "target_branch": doc.get("target_branch"), "max_parallel": (doc.get("policy") or {}).get("max_parallel"),
+                       "nodes": nodes, "edges": edges}
+    return graphs
+
+
+def work_rows(factory, usage=None) -> list[dict]:
+    """Epics with their tasks counted by state and their task graphs, newest first."""
+    graphs = epic_graphs(factory, usage)
     repos = _index(factory, "repos")
     counts = defaultdict(lambda: defaultdict(int))
     for h, t, d in factory:
@@ -160,6 +297,7 @@ def work_rows(factory) -> list[dict]:
             "epic": e.get("epic_id"), "title": e.get("title"), "status": e.get("status"),
             "tasks": total, "done": done, "stopped": stopped, "open": total - done - stopped,
             "states": states, "updated_at": e.get("updated_at"),
+            "graph": graphs.get((h, str(e.get("id")))),
         })
     latest = {}  # an epic copied into a later lineage: keep its newest state
     for row in sorted(out, key=lambda r: r["updated_at"] or ""):
