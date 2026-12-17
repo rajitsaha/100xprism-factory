@@ -309,18 +309,3 @@ def test_live_dashboard_equals_the_ledger_after_the_next_collection(env, ledger,
     after = summary(ledger, None, None)
     for key in ("kpi", "by_task", "by_model", "work", "token_totals"):
         assert before[key] == after[key], key
-
-
-def test_schedule_runs_the_installed_binary_hourly(monkeypatch):
-    import plistlib
-    from prism_ledger import schedule
-    monkeypatch.setattr(schedule, "_binary", lambda: "/opt/my tools/prism-ledger")
-    calls = []
-    monkeypatch.setattr(schedule, "_launchctl", lambda *a: calls.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
-    out = schedule.install("darwin")
-    job = plistlib.loads(schedule.plist_path().read_bytes())
-    assert out["scheduled"] and job["StartInterval"] == 3600 and job["Label"] == schedule.LABEL
-    assert job["ProgramArguments"][-1] == "'/opt/my tools/prism-ledger' snapshot; '/opt/my tools/prism-ledger' collect"
-    assert [a[0] for a in calls] == ["bootout", "bootstrap"]
-    assert schedule.remove("darwin")["removed"] and not schedule.plist_path().exists()
-    assert "collect" in schedule.install("linux")["cron"]

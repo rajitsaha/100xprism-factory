@@ -202,12 +202,41 @@ class AcceptanceCatalogTests(GatesTestCase):
         task = self.to_awaiting_merge()
         claimed = self.store.conn.execute(
             "SELECT kind, result FROM evidence WHERE task_pk = ? AND check_id = 'checkout-a11y'", (task["id"],)).fetchall()
-        self.assertIn(("local_check", "pass"), [tuple(r) for r in claimed], "the worker did claim it")
+        self.assertEqual(claimed, [], "a worker's claim on a human_review check is not stored as evidence")
         self.assertIn("checkout-a11y", self.gates.acceptance(self.gates.task(self.T1))["missing"])
         out, _ = self.merge_and_regress(accept=False)
         self.assert_held(out, ["checkout-a11y"])
         self.accept_human()  # only the owner's recorded acceptance satisfies it
         self.assertEqual(self.gates.authorize_retry(self.T1, owner="checkout-team")["state"], "verified")
+
+    def test_a_pending_human_review_check_in_a_handoff_does_not_block_publishing(self):
+        """#123: a worker lists the human check as pending; the head still publishes and the owner records it."""
+        self.mode = "success-humanpending"
+        task = self.to_awaiting_merge()
+        rows = self.store.conn.execute(
+            "SELECT kind FROM evidence WHERE task_pk = ? AND check_id = 'checkout-a11y'", (task["id"],)).fetchall()
+        self.assertEqual(rows, [])
+        self.assertIn("checkout-a11y", self.gates.acceptance(self.gates.task(self.T1))["missing"])
+        out, _ = self.merge_and_regress()  # the owner's acceptance is what satisfies it
+        self.assertEqual(out["state"], "verified", out)
+
+    def test_a_stored_failing_human_check_no_longer_blocks_a_head(self):
+        """Databases from before #123 hold a worker's 'pending' human check as a failed local check."""
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        self.assertIn("reviewer", self.step(self.T1))  # accepted and published
+        task = self.gates.task(self.T1)
+        head = self.gates.current_attempt(task)["head_sha"]
+        with self.store.transaction() as conn:
+            self.gates._evidence(conn, task, kind="local_check", check_id="checkout-a11y", result="fail",
+                                 sha=head, sha_kind="head", source="worker")
+        self.gates.publish(self.T1)  # the stored human 'fail' is ignored: no Conflict
+        with self.store.transaction() as conn:  # a failing *test* check on the head still blocks it
+            self.gates._evidence(conn, task, kind="local_check", check_id="checkout-e2e", result="fail",
+                                 sha=head, sha_kind="head", source="worker")
+        with self.assertRaises(Conflict) as caught:
+            self.gates.publish(self.T1)
+        self.assertEqual(caught.exception.code, "head_not_locally_checked")
 
     def test_a_later_failing_result_overrides_an_earlier_pass(self):
         self.to_awaiting_merge()
@@ -314,6 +343,25 @@ class UnpublishedHeadRetryTests(GatesTestCase):
         self.assertEqual(self.step()["reason"], "review_changes_requested")
         out = self.step()
         self.assertEqual((out["state"], out["reason"]), ("blocked", "worker_made_no_change"))
+
+
+class HumanReviewOnlyTaskTests(GatesTestCase):
+    """A task whose acceptance checks are all human_review has nothing a worker can check locally (#123)."""
+    plan_changes = {
+        "checks": [{"id": "checkout-a11y", "kind": "human_review", "description": "Verify screen-reader status"}],
+        "requirements": [{"id": "REQ-01", "text": "Expose the checkout status to a screen reader",
+                          "acceptance_check_ids": ["checkout-a11y"]}],
+    }
+
+    def test_publishes_without_local_checks(self):
+        attempt = self.runner.start_attempt(self.T1)
+        self.runner.launch(attempt["id"], "worker")
+        self.assertIn("reviewer", self.step(self.T1))
+        task = self.gates.task(self.T1)
+        with self.store.transaction() as conn:  # the worker listed no check it could run
+            conn.execute("DELETE FROM evidence WHERE task_pk = ? AND kind = 'local_check'", (task["id"],))
+        self.gates.publish(self.T1)  # no Conflict: a successful handoff is enough
+        self.assertEqual(self.gates.acceptance(self.gates.task(self.T1))["missing"], ["checkout-a11y"])
 
 
 class CiRepairTests(GatesTestCase):

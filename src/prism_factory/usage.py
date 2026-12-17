@@ -391,18 +391,24 @@ def display_usd(value: str | None) -> str:
     return f"${Decimal(value).quantize(Decimal('0.01'))}"
 
 
+# Where the shared price table lives, newest first: prism-ledger owns it now; older
+# installs still have it in 100xprism. Standalone Factory uses its vendored snapshot.
+PRICE_COMMANDS = (("prism-ledger", "price"), ("100xprism", "usage-economics"))
+
+
 def _shared_economics(payload: dict, fallback):
-    companion = shutil.which("100xprism")
-    if companion:
+    for name, command in PRICE_COMMANDS:
+        companion = shutil.which(name)
+        if not companion:
+            continue
         try:
             result = subprocess.run(
-                [companion, "usage-economics"], input=json.dumps(payload),
+                [companion, command], input=json.dumps(payload),
                 capture_output=True, text=True, timeout=5, check=True,
             )
             return json.loads(result.stdout)
         except (OSError, ValueError, subprocess.SubprocessError):
-            # Standalone Factory and installations with an older companion use the same source snapshot.
-            pass
+            continue  # an older release without the command: try the next source
     return fallback()
 
 

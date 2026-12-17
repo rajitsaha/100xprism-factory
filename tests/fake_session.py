@@ -87,8 +87,13 @@ if role == "worker":
         with open(os.path.join(inbox, "brief.md")) as fh:
             tests += re.findall(r"^  - check `([^`]+)` \(human_review\)", fh.read(), flags=re.M)
     result = "fail" if "badcheck" in mode else "pass"
+    checks = [{"id": t, "result": result} for t in tests]
+    if "humanpending" in mode:  # list each human_review check as still pending, as a worker cannot run it (#123)
+        with open(os.path.join(inbox, "brief.md")) as fh:
+            checks += [{"id": h, "result": "pending"}
+                       for h in re.findall(r"^  - check `([^`]+)` \(human_review\)", fh.read(), flags=re.M)]
     doc.update(result="failed" if "fail" in mode else "success", sha=git("rev-parse", "HEAD"),
-               checks=[{"id": t, "result": result} for t in tests], next_action="review")
+               checks=checks, next_action="review")
     if "fail" in mode:
         doc.update(blockers=["I could not read the failing CI log."], next_action="owner: paste the log")
 else:

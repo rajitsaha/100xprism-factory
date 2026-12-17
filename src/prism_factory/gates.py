@@ -86,6 +86,11 @@ def _group_status(group) -> str:
     return "pass"
 
 
+def _human_checks(doc: dict) -> set[str]:
+    """IDs of the plan's ``human_review`` checks: only an owner's recorded acceptance counts for them."""
+    return {c["id"] for c in doc.get("checks", []) if c.get("kind") == "human_review"}
+
+
 class Gates:
     def __init__(self, store: Store, gh, runner, *, repo: str, root: Path, lock):
         self.store = store
@@ -290,13 +295,16 @@ class Gates:
         worker_ok = self.store.conn.execute(
             "SELECT 1 FROM handoffs h JOIN invocations i ON i.id = h.invocation_id WHERE h.attempt_id = ?"
             " AND i.role = 'worker' AND h.result = 'success' AND h.sha = ?", (attempt["id"], head)).fetchone()
-        checks = self.store.conn.execute(
-            "SELECT result FROM evidence WHERE task_pk = ? AND kind = 'local_check' AND sha = ?",
-            (task["id"], head)).fetchall()
-        if not worker_ok or not checks or any(r["result"] != "pass" for r in checks):
+        doc = self.doc(task)
+        human = _human_checks(doc)  # the owner's to record; a worker's word on them is not a local check (#123)
+        checks = [r for r in self.store.conn.execute(
+            "SELECT check_id, result FROM evidence WHERE task_pk = ? AND kind = 'local_check' AND sha = ?",
+            (task["id"], head)) if r["check_id"] not in human]
+        # A task whose acceptance checks are all human_review has nothing a worker can check locally.
+        needs_local = any(c["id"] not in human for c in task_acceptance_checks(doc, task_id))
+        if not worker_ok or (needs_local and not checks) or any(r["result"] != "pass" for r in checks):
             raise Conflict("head_not_locally_checked", f"{head[:12]} has no passing local checks from a successful "
                            "worker handoff; Factory publishes only locally checked heads.")
-        doc = self.doc(task)
         if self.runner.providers.max_rounds and self._review_result(task, head) != "pass":
             raise Conflict("pair_review_required", "Pair-loop requires approval of this head before publication.")
         branch = self.store.conn.execute("SELECT branch FROM worktrees WHERE id = ?",
@@ -696,9 +704,10 @@ class Gates:
         target = doc["target_branch"]
         worktrees.git(self.root, "fetch", "--quiet", "origin", f"refs/heads/{target}")
         tip = worktrees.git(self.root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
+        human = _human_checks(doc)
         failing = [r["check_id"] for r in self.store.conn.execute(
             "SELECT check_id FROM evidence WHERE task_pk = ? AND kind = 'local_check' AND sha = ? AND result != 'pass'",
-            (task["id"], attempt["head_sha"]))]
+            (task["id"], attempt["head_sha"])) if r["check_id"] not in human]
         notes = (f"Your local checks failed on {attempt['head_sha'][:12]} ({', '.join(failing) or 'no passing checks'}). "
                  f"Merge `{tip}` (the current `{target}` tip; it is already in your clone's object store) so your work "
                  "builds on the latest target, fix the failures, run the tests again, and commit.")

@@ -100,7 +100,7 @@ The Factory should show **AI spend per PR, per feature, and per product** alongs
 
 **Example.** If two checkout PRs cost $4.50 and $3.00, and shared planning and a discarded attempt cost $2.50, the feature used **$10.00 in AI model spend**. Add shared costs once. Show CI and infrastructure costs separately when available, and label projected or unmetered spend clearly. The [cost accounting design](docs/ARCHITECTURE.md#cost-accounting) defines how those totals roll up.
 
-**Keep the history beyond this laptop.** Factory's SQLite file, like the 100xprism token-economics file, lives on one machine. [prism-ledger](prism-ledger/README.md) copies both into an external Postgres database (Supabase or Neon) every hour, with an append-only audit trail and daily local snapshots. `prism-ledger dashboard` shows spend by day, model and task, linked to each issue and PR. Unknown costs stay unknown, never $0.
+**Keep the history beyond this laptop.** Factory's database and the AI tool logs live on one machine, and Claude Code deletes its transcripts after 30 days. [prism-ledger](prism-ledger/README.md) is the one place for all of it: it scans Claude Code, Codex, Cursor, Pi and Antigravity logs every minute, and copies Factory's data and those sessions into an external Postgres database (Supabase or Neon) every hour, with an append-only audit trail and daily local snapshots. `prism-ledger dashboard` shows spend by day, model and task, linked to each issue and PR. Unknown costs stay unknown, never $0.
 
 ## Setup and first run
 
@@ -176,15 +176,15 @@ Install Factory **once per machine, from your home folder**. It does not need a 
 ```bash
 cd ~                                             # run from your home folder; no project needed
 npm install -g 100xprism-factory@latest          # or: uv tool install --upgrade 100xprism-factory
-100xprism-factory install --database sqlite      # also installs/updates the latest 100xprism and prism-ledger
+100xprism-factory install --database sqlite      # also installs/updates 100xprism and prism-ledger, and (re)starts
+                                                 # prism-ledger's scanner and dashboard on http://127.0.0.1:8766/
 export PATH="$HOME/.local/bin:$PATH"             # add to ~/.zshrc or ~/.bashrc so prism-ledger is found
-prism-ledger sources                             # confirms both SQLite sources were found
-prism-ledger collect                             # sets up and loads the ledger database; safe to repeat
-prism-ledger schedule                            # collect every hour in the background
-100xprism-factory dashboard --open               # integrated dashboard on http://127.0.0.1:8766/
+prism-ledger service status                      # the scanner, the dashboard, and (with a ledger) hourly collection
+prism-ledger collect                             # with a ledger URL: sets up and loads the database; safe to repeat
+100xprism-factory dashboard --open               # opens the integrated dashboard
 ```
 
-To update everything later, run the same first three commands again. The hourly job keeps the ledger up to date; `prism-ledger collect` runs it on demand.
+To update everything later, run the same first two commands again: `install` restarts only prism-ledger's dashboard on the new code and starts a scan and a collection. The background jobs keep everything current; `prism-ledger collect` runs a collection on demand.
 
 #### Managed Postgres on macOS
 
@@ -225,7 +225,7 @@ There are two separate settings, and you can use either one or both:
   echo 'PRISM_LEDGER_DATABASE_URL=postgresql://…' > ~/.config/prism-ledger/.env
   chmod 600 ~/.config/prism-ledger/.env
   prism-ledger collect                  # creates schema `ledger` on first run
-  prism-ledger schedule                 # then every hour, incrementally
+  prism-ledger service install          # adds the hourly collection to the background jobs
   ```
   If Factory itself uses an external Postgres, also add `FACTORY_DATABASE_URL=…` to that `.env` file so the hourly job can read Factory's data.
 

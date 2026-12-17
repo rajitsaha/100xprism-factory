@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import errno
 import json
+import time
 from collections import defaultdict
 from contextlib import closing
 from decimal import Decimal
@@ -109,29 +110,19 @@ def scoped(rows):
 
 
 def _price_token_sessions(sessions, days):
-    """Use the installed 100xprism catalog for logs collected outside Factory."""
-    import shutil
-    import subprocess
+    """Price logs collected outside Factory with the scanner's catalog (list prices)."""
     from datetime import date, datetime, timedelta, timezone
 
-    companion = shutil.which("100xprism")
-    if not companion or not sessions:
-        return
+    from .scanner import pricing
+
     floor = datetime.now(timezone.utc).date() - timedelta(days=days) if days else date.min
-    selected = [row for row in sessions if date.fromisoformat(str(row["day"])[:10]) >= floor]
-    payload = {"sessions": [{"model": row["model"], "tokens": {
-        "input": row["input_tokens"], "output": row["output_tokens"], "cache_read": row["cache_read_tokens"],
-        "cache_write": row["cache_creation_tokens"],
-    }} for row in selected]}
-    try:
-        proc = subprocess.run([companion, "usage-economics"], input=json.dumps(payload, default=_json),
-                              capture_output=True, check=True, text=True, timeout=10)
-        prices = json.loads(proc.stdout)
-        for row, price in zip(selected, prices, strict=True):
-            row["estimated_usd"] = float(price) if price is not None else None
-    except (ValueError, TypeError, OSError, subprocess.SubprocessError):
-        # Older companion releases lack the shared pricing command.
-        return
+    for row in sessions:
+        if date.fromisoformat(str(row["day"])[:10]) < floor:
+            continue
+        price = pricing.cost_of_decimal({
+            "input": row["input_tokens"], "output": row["output_tokens"], "cache_read": row["cache_read_tokens"],
+            "cache_write": row["cache_creation_tokens"]}, row["model"], allow_fallback=False)
+        row["estimated_usd"] = float(price) if price is not None else None
 
 
 def summary(pg_url: str | None, days: int | None, repo: str | None, *, live: bool = False) -> dict:
@@ -197,7 +188,23 @@ def _dashboard_running(port: int) -> bool:
         conn.close()
 
 
-def serve(pg_url: str | None, port: int = 8766, fallback_local: bool = False, open_browser: bool = False) -> None:
+def _bind(port: int, handler, wait: bool, pause: float = 5.0) -> ThreadingHTTPServer | None:
+    """Bind the loopback port; with ``wait``, keep retrying while something else holds it."""
+    told = False
+    while True:
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", port), handler)
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE or not wait:
+                raise
+            if not told:
+                print(f"Dashboard port {port} is in use; serving as soon as it is free.", flush=True)
+                told = True
+            time.sleep(pause)
+
+
+def serve(pg_url: str | None, port: int = 8766, fallback_local: bool = False, open_browser: bool = False,
+          wait_for_port: bool = False) -> None:
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -231,7 +238,7 @@ def serve(pg_url: str | None, port: int = 8766, fallback_local: bool = False, op
 
     address = f"http://127.0.0.1:{port}/"
     try:
-        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        httpd = _bind(port, Handler, wait_for_port)
     except OSError as exc:
         if exc.errno != errno.EADDRINUSE:
             raise
@@ -243,7 +250,7 @@ def serve(pg_url: str | None, port: int = 8766, fallback_local: bool = False, op
             return
         raise SystemExit(f"Dashboard port {port} is already in use. Choose another with --port.") from None
     where = "Postgres" if pg_url else "this machine's local data"
-    print(f"prism-ledger dashboard on http://127.0.0.1:{port}/ from {where}  (Ctrl-C to stop)")
+    print(f"prism-ledger dashboard on http://127.0.0.1:{port}/ from {where}  (Ctrl-C to stop)", flush=True)
     if open_browser:
         import webbrowser
         webbrowser.open(f"http://127.0.0.1:{port}/")

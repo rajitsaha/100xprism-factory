@@ -729,8 +729,14 @@ class Runner:
                     conn.execute("UPDATE tasks SET state_changed_at = ?, blocked_reason = ?, blocked_decision = ?,"
                                  " blocked_action = 'retry_or_cancel', blocked_owner = ? WHERE id = ?",
                                  (now, f"worker_{doc['result']}", decision[:1000], plan.get("owner"), task["id"]))
+                # A human_review check is the owner's to record (``task accept``): a worker listing one, as
+                # "pending" or anything else, is not local evidence and must never block publishing (#123).
+                human = set()
+                if doc.get("checks"):
+                    approved = load_revision(self.store, self.repo, task["epic_id"], int(attempt["plan_revision"]))
+                    human = {c["id"] for c in approved.get("checks", []) if c.get("kind") == "human_review"}
                 for check in doc.get("checks", []):
-                    if isinstance(check, dict) and isinstance(check.get("id"), str):
+                    if isinstance(check, dict) and isinstance(check.get("id"), str) and check["id"] not in human:
                         conn.execute(
                             "INSERT INTO evidence (task_pk, attempt_id, kind, check_id, result, sha, sha_kind, source,"
                             " revision, detail, created_at) VALUES (?, ?, 'local_check', ?, ?, ?, 'head', ?, ?, '{}', ?)",
