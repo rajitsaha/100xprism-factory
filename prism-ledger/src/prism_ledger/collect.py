@@ -150,8 +150,14 @@ def describe_source(source) -> str | None:
 
 
 def tokens_db() -> Path:
+    """prism-ledger's own scanner database; 100xprism's until the scanner has run once."""
     env = os.environ.get("TOKENS_SQLITE_PATH")
-    return Path(env) if env else Path.home() / ".100xprism" / "token-economics" / "current" / "token-economics.sqlite3"
+    if env:
+        return Path(env)
+    from .scanner import collector
+
+    own = collector.database(collector.default_root())
+    return own if own.exists() else collector.legacy_database()
 
 
 def host_file() -> Path:

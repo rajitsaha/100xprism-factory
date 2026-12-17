@@ -13,7 +13,7 @@ from test_lineage import env, factory, ledger, server, write_sqlite  # noqa: F40
 
 from prism_ledger import cli
 from prism_ledger import collect as c
-from prism_ledger import dashboard, model, schedule
+from prism_ledger import dashboard, model
 
 # ----------------------------------------------------------------- CLI
 
@@ -61,11 +61,7 @@ def test_cli_reads_its_env_file(tmp_path, monkeypatch):
     assert cli._version()
 
 
-def test_cli_schedule(monkeypatch, capsys):
-    monkeypatch.setattr(schedule, "install", lambda: {"scheduled": True})
-    monkeypatch.setattr(schedule, "remove", lambda: {"removed": True})
-    assert json.loads(run(["schedule"], capsys)[1].out) == {"scheduled": True}
-    assert json.loads(run(["schedule", "--remove"], capsys)[1].out) == {"removed": True}
+
 
 
 def test_cli_snapshot_once_a_day_and_keeps_the_newest(tmp_path, monkeypatch, capsys):
@@ -105,7 +101,11 @@ def test_cli_dashboard_chooses_its_source(source, url, fallback, monkeypatch):
     calls = []
     monkeypatch.setattr(dashboard, "serve", lambda *a, **k: calls.append((a, k)))
     assert cli.main(["dashboard", "--source", source, "--port", "9001", "--open"]) == 0
-    assert calls == [((url, 9001), {"fallback_local": fallback, "open_browser": True})]
+    assert calls == [((url, 9001), {"fallback_local": fallback, "open_browser": True, "wait_for_port": False})]
+    calls.clear()
+    # The service waits for a busy port instead of handing off to whoever holds it.
+    assert cli.main(["dashboard", "--source", source, "--port", "9001", "--wait-for-port"]) == 0
+    assert calls == [((url, 9001), {"fallback_local": False, "open_browser": False, "wait_for_port": True})]
 
 
 # ----------------------------------------------------------------- collector edges
@@ -225,15 +225,14 @@ def test_local_sessions_and_estimated_prices(tmp_path, monkeypatch):
     sessions = dashboard._local_sessions("mac")
     assert [(s["host"], s["input_tokens"]) for s in sessions] == [("mac", 3)]
 
-    companion = tmp_path / "100xprism"
-    companion.write_text("#!/bin/sh\ncat >/dev/null; echo '[0.25]'\n")
-    companion.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
     dashboard._price_token_sessions(sessions, None)
-    assert sessions[0]["estimated_usd"] == 0.25
-    companion.write_text("#!/bin/sh\nexit 3\n")  # an older companion without the command
-    dashboard._price_token_sessions(sessions, 7)
-    assert sessions[0]["estimated_usd"] == 0.25
+    assert sessions[0]["estimated_usd"] is None  # "gpt" matches no listed model: unknown, never a guess
+    sessions[0].update(model="claude-opus-5-5", input_tokens=1_000_000)
+    dashboard._price_token_sessions(sessions, None)
+    assert sessions[0]["estimated_usd"] == 4.0
+    sessions[0].update(day="2020-01-01", estimated_usd="untouched")
+    dashboard._price_token_sessions(sessions, 7)  # outside the window
+    assert sessions[0]["estimated_usd"] == "untouched"
 
 
 def test_live_data_failure_is_a_note_not_an_error(env, ledger, monkeypatch):
@@ -328,19 +327,3 @@ def test_model_tolerates_malformed_values():
     assert model.test_runs(rows, 7, None) == {"local": [], "github": []}
 
 
-# ----------------------------------------------------------------- schedule
-
-
-def test_schedule_edges(monkeypatch):
-    monkeypatch.setattr(schedule.shutil, "which", lambda name: None)
-    monkeypatch.setattr(schedule.sys, "argv", ["/opt/bin/prism-ledger"])
-    assert schedule._binary().endswith("/opt/bin/prism-ledger")
-    calls = []
-    monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **k: calls.append(argv)
-                        or subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed: 5"))
-    out = schedule.install("darwin")
-    assert out == {"scheduled": False, "plist": str(schedule.plist_path()), "error": "Bootstrap failed: 5"}
-    assert calls[-1][:2] == ["launchctl", "bootstrap"]
-    schedule.plist_path().unlink()
-    assert schedule.remove("darwin")["detail"] == "not scheduled"
-    assert "crontab" in schedule.remove("linux")["hint"]

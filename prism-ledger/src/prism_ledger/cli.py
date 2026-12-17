@@ -47,6 +47,9 @@ def main(argv=None) -> int:
     p.add_argument("--version", action="version", version=_version())
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("collect", help="Copy factory and token-economics data into Postgres")
+    sub.add_parser("price", help="Price token usage read as JSON from stdin (list prices)", add_help=False)
+    sub.add_parser("scan", help="Scan local AI tool logs (Claude Code, Codex, Cursor, Pi) into the token database",
+                   add_help=False)
     s = sub.add_parser("snapshot", help="Write dated read-only copies of both SQLite sources")
     s.add_argument("--dest", default=str(Path.home() / ".local" / "share" / "prism-ledger" / "backups"))
     s.add_argument("--keep", type=int, default=60, help="Daily snapshots to keep per source")
@@ -54,13 +57,32 @@ def main(argv=None) -> int:
     r = sub.add_parser("report", help="Spend per task from Postgres")
     r.add_argument("--limit", type=int, default=20)
     sub.add_parser("sources", help="Show which source databases were found")
-    sc = sub.add_parser("schedule", help="Collect every hour in the background (macOS launchd; prints a cron line elsewhere)")
-    sc.add_argument("--remove", action="store_true", help="Stop the hourly collection")
+    sv = sub.add_parser("service", help="Run the dashboard and hourly collection in the background (macOS launchd)")
+    sv.add_argument("action", choices=("install", "restart", "status", "remove"),
+                    help="install: start both now and at every login; restart: restart only the dashboard "
+                         "and collect now; status; remove: stop and delete both")
+    sv.add_argument("--port", type=int, help="Dashboard port for install (default: the installed one, else 8766)")
     d = sub.add_parser("dashboard", help="Serve the interactive dashboard on 127.0.0.1")
     d.add_argument("--port", type=int, default=8766)
     d.add_argument("--source", choices=("auto", "postgres", "local"), default="auto",
                    help="auto: Postgres when PRISM_LEDGER_DATABASE_URL is set, else this machine's SQLite files")
     d.add_argument("--open", action="store_true", help="Open the dashboard in the browser")
+    d.add_argument("--wait-for-port", action="store_true",
+                   help="If the port is busy, wait for it instead of exiting (used by the service)")
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ["price"]:  # stdin JSON in, JSON out: Factory and pair-loop price usage here
+        from .scanner import pricing
+
+        try:
+            json.dump(pricing.answer(json.load(sys.stdin)), sys.stdout)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            sys.exit(f"prism-ledger price: invalid request ({type(exc).__name__})")
+        return 0
+    if argv[:1] == ["scan"]:  # the scanner owns its own flags
+        from .scanner import collector
+
+        return collector.run(argv[1:])
     a = p.parse_args(argv)
 
     if a.cmd == "sources":
@@ -71,9 +93,11 @@ def main(argv=None) -> int:
         print(json.dumps({"factory": factory, "factory_error": error,
                           "tokens": str(c.tokens_db()), "tokens_exists": c.tokens_db().exists(),
                           "host": c.host()}, indent=2))
-    elif a.cmd == "schedule":
-        from .schedule import install, remove
-        print(json.dumps(remove() if a.remove else install(), indent=2))
+    elif a.cmd == "service":
+        from . import service
+        out = service.install(a.port) if a.action == "install" else getattr(service, a.action)()
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("installed", True) is not False or a.action != "install" else 1
     elif a.cmd == "snapshot":
         dest = Path(a.dest)
         from datetime import datetime, timezone
@@ -99,7 +123,8 @@ def main(argv=None) -> int:
             url = _url()
         elif a.source == "local":
             url = None
-        serve(url, a.port, fallback_local=a.source == "auto", open_browser=a.open)
+        serve(url, a.port, fallback_local=a.source == "auto" and not a.wait_for_port, open_browser=a.open,
+              wait_for_port=a.wait_for_port)
     elif a.cmd == "report":
         import psycopg
         with psycopg.connect(_url()) as pg:

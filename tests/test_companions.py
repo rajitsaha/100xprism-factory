@@ -83,6 +83,32 @@ class LedgerTests(unittest.TestCase):
         self.assertFalse(row["ok"])
         self.assertIn("uv tool update-shell", row["hint"])
 
+    def test_install_restarts_the_ledger_services_on_the_new_code(self):
+        run = Recorder()
+        with mock_env(FACTORY_LEDGER_SERVICE=None):
+            row = comp.install_ledger(which_from({"uv": "/bin/uv", "prism-ledger": "/bin/prism-ledger"}), run)
+        self.assertEqual(run.calls[-1], ["/bin/prism-ledger", "service", "install"])
+        self.assertEqual((row["ok"], row["service"]), (True, "installed"))
+
+    def test_service_failure_is_reported_without_failing_the_install(self):
+        def run(argv, timeout=comp.TIMEOUT):
+            return (False, "Bootstrap failed: 5") if argv[1:] == ["service", "install"] else (True, "ok")
+
+        with mock_env(FACTORY_LEDGER_SERVICE=None):
+            row = comp.install_ledger(which_from({"uv": "/bin/uv", "prism-ledger": "/bin/prism-ledger"}), run)
+        self.assertEqual((row["ok"], row["service"], row["detail"]), (True, "failed", "Bootstrap failed: 5"))
+        self.assertIn("prism-ledger service install", row["hint"])
+
+    def test_services_can_be_switched_off(self):
+        run = Recorder()
+        with mock_env(FACTORY_LEDGER_SERVICE="off"):
+            row = comp.install_ledger(which_from({"uv": "/bin/uv", "prism-ledger": "/bin/prism-ledger"}), run)
+        self.assertNotIn(["/bin/prism-ledger", "service", "install"], run.calls)
+        self.assertNotIn("service", row)
+        self.assertTrue(comp.services_enabled({}))
+        for off in ("off", "0", "false", "no", "OFF"):
+            self.assertFalse(comp.services_enabled({"FACTORY_LEDGER_SERVICE": off}))
+
 
 class RunAndSwitchTests(unittest.TestCase):
     def test_run_reports_last_line_and_status(self):
