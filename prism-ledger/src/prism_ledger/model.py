@@ -356,18 +356,20 @@ def orchestrator_rows(factory, sessions) -> tuple[list[dict], set]:
             continue
         repo = repos.get((h, str(d.get("repo_id"))), {}).get("canonical")
         epic = epics.get((h, str(d.get("epic_pk"))), {}).get("epic_id")
-        key = (host_of(h), f"{tool}:{d['session_id']}", str(d["day"])[:10], repo, epic)
-        driven[key] = max(driven.get(key, 0), _num(d.get("commands"), int) or 1)
+        # The owner is part of the match: on a shared ledger, one member's rows never claim another's session.
+        key = (owner_of(h) or "", host_of(h), f"{tool}:{d['session_id']}", str(d["day"])[:10], repo, epic)
+        driven[key] = max(driven.get(key, 1), _num(d.get("commands"), int) or 1)  # at least one command
     shares = defaultdict(list)
-    for (host, key, day, repo, epic), commands in driven.items():
-        shares[(host, key, day)].append((repo, epic, commands))
+    for (owner, host, key, day, repo, epic), commands in driven.items():
+        shares[(owner, host, key, day)].append((repo, epic, commands))
     rows, claimed = [], set()
     for s in sessions:
         day = str(s["day"])[:10]
-        targets = shares.get((s.get("host"), s["session_key"], day))
+        claim = (s.get("owner") or "", s.get("host"), s["session_key"], day)
+        targets = shares.get(claim)
         if not targets:
             continue
-        claimed.add((s.get("host"), s["session_key"], day))
+        claimed.add(claim)
         total = sum(c for _, _, c in targets)
         tool = s["session_key"].split(":", 1)[0]
         for repo, epic, commands in targets:
@@ -438,7 +440,7 @@ def summarize(usage, sessions, work, runs, days: int | None, repo: str | None, n
         d = s["day"] if isinstance(s["day"], date) else date.fromisoformat(str(s["day"])[:10])
         if day_floor and d < day_floor:
             continue
-        if (s.get("host"), s["session_key"], d.isoformat()) in claimed:
+        if (s.get("owner") or "", s.get("host"), s["session_key"], d.isoformat()) in claimed:
             continue  # this session drove Factory that day: counted as the epic's orchestration
         external[(s.get("host"), s["session_key"], s.get("tool"))].append({
             **s, "cost_usd": s.get("estimated_usd"), "cost_source": "estimated",

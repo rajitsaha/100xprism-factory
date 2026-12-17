@@ -121,7 +121,10 @@ def merge_live(archive, live, h: str):
 def merge_sessions(archive, live):
     """A session on this machine replaces its stored day x model rows, as collection does."""
     current = {(r["host"], r["session_key"]) for r in live}
-    return [r for r in archive if (r["host"], r["session_key"]) not in current] + list(live)
+    # Live rows belong to whoever owns this machine's stored rows, as merge_live does for Factory rows.
+    owners = {r["host"]: r.get("owner") for r in archive if r.get("owner")}
+    live = [{**r, "owner": r.get("owner") or owners.get(r["host"])} for r in live]
+    return [r for r in archive if (r["host"], r["session_key"]) not in current] + live
 
 
 def scoped(rows):

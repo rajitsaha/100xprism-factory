@@ -81,7 +81,7 @@ def test_the_newest_copy_counts_once_and_the_range_is_by_day():
     row = {"epic_pk": 1, "tool": tool, "session_id": sid, "day": DAY}
     factory = factory_rows({**row, "commands": 1}, {**row, "commands": 4})  # e.g. two collected copies
     rows, claimed = model.orchestrator_rows(dashboard.scoped(factory), [session(CLAUDE, DAY)])
-    assert len(rows) == 1 and claimed == {("mac", CLAUDE, DAY)}
+    assert len(rows) == 1 and claimed == {("", "mac", CLAUDE, DAY)}
     start = (TODAY - timedelta(days=7)).isoformat()
     d = summary(factory_rows({**row, "day": start}), [session(CLAUDE, start)], days=7)
     assert d["kpi"]["orchestrator_sessions"] == 1 and d["external_sessions"] == []  # the range's first day counts
@@ -89,3 +89,30 @@ def test_the_newest_copy_counts_once_and_the_range_is_by_day():
     summarize = model.summarize(rows, [], [], [], 7, None, now=datetime.combine(date.fromisoformat(DAY),
                                                                                     datetime.min.time(), timezone.utc))
     assert summarize["kpi"]["orchestrator_sessions"] == 1
+
+
+def test_a_negative_or_zero_command_count_cannot_break_the_page():
+    tool, sid = CODEX.split(":")
+    d = summary(factory_rows({"epic_pk": 1, "tool": tool, "session_id": sid, "day": DAY, "commands": -1},
+                             {"epic_pk": 2, "tool": tool, "session_id": sid, "day": DAY, "commands": 0}),
+                [session(CODEX, DAY, "gpt-5.6-sol", output=2_000_000)])
+    by_epic = {t["epic"]: t["cost_usd"] for t in d["by_task"] if t["orchestration"]}
+    assert by_epic == {"EPIC-1": pytest.approx(20.0), "EPIC-2": pytest.approx(20.0)}  # each counts as one command
+
+
+def test_one_members_rows_never_claim_another_members_session():
+    tool, sid = CLAUDE.split(":")
+    row = ("member-a", "mac", "", "orchestrator_sessions", "9",
+           {"repo_id": 1, "epic_pk": 1, "tool": tool, "session_id": sid, "day": DAY, "commands": 1})
+    factory = [("member-a", *r[1:]) for r in factory_rows()] + [row]
+    mine, theirs = {**session(CLAUDE, DAY), "owner": "member-a"}, {**session(CLAUDE, DAY), "owner": "member-b"}
+    d = summary(factory, [mine, theirs])
+    assert d["kpi"]["orchestrator_sessions"] == 1
+    assert d["external_token_totals"]["output_tokens"] == 1_000_000  # member B's session stays theirs
+
+
+def test_live_sessions_take_the_owner_of_this_machines_stored_rows():
+    stored = {**session(CLAUDE, YESTERDAY), "owner": "member-a"}
+    live = [session(CLAUDE, DAY), session(CODEX, DAY, host="laptop")]
+    merged = dashboard.merge_sessions([stored], live)
+    assert [(r["host"], r["owner"]) for r in merged] == [("mac", "member-a"), ("laptop", None)]
