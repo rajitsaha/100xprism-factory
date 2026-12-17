@@ -196,6 +196,11 @@ class Gates:
             " AND result != 'stale' AND revision >= ? ORDER BY id DESC LIMIT 1",
             (task["id"], head, self._floor(task))).fetchone()
 
+    def _task_base(self, attempt) -> str:
+        """The commit the task's work started from: its worktree's original base, whatever attempt runs now."""
+        row = self.store.conn.execute("SELECT base_sha FROM worktrees WHERE id = ?", (attempt["worktree_id"],)).fetchone()
+        return row["base_sha"] if row is not None and row["base_sha"] else attempt["base_sha"]
+
     def _review_result(self, task, head: str) -> str | None:
         row = self._review_row(task, head)
         return row["result"] if row else None
@@ -277,7 +282,9 @@ class Gates:
         self.lock.require()
         task = self.task(task_id)
         attempt = self.current_attempt(task)
-        if attempt is None or not attempt["head_sha"] or attempt["head_sha"] == attempt["base_sha"]:
+        # Compare with the task's original base, not the attempt's: a retry starts from its predecessor's
+        # last accepted head, which may never have been published (#108).
+        if attempt is None or not attempt["head_sha"] or attempt["head_sha"] == self._task_base(attempt):
             raise Conflict("nothing_to_publish", f"{task_id} has no new commit to publish.")
         head = attempt["head_sha"]
         worker_ok = self.store.conn.execute(
@@ -887,17 +894,19 @@ class Gates:
             return self.review_current_head(task_id)
         if task["state"] == "reviewing" and attempt is not None and attempt["status"] == "active":
             head = attempt["head_sha"]
-            task_base = self.store.conn.execute("SELECT base_sha FROM worktrees WHERE id = ?",
-                                                (attempt["worktree_id"],)).fetchone()
-            if not head or (task_base is not None and head == task_base["base_sha"]):
+            task_base = self._task_base(attempt)
+            if not head or head == task_base:
                 # Nothing to publish or review; without this the task would sit in reviewing forever.
                 return self.block(task, "worker_made_no_change", decision="The worker reported success without "
                                   "changing the task's base; retry with notes or cancel the task.",
                                   action="retry_or_cancel")
-            if self.runner.providers.max_rounds and head == attempt["base_sha"] and head != task["pr_head_sha"]:
+            # Pair-loop: a fix round that answered review findings with no change. A head that merely
+            # continues an unpublished, unreviewed predecessor is reviewed instead (#108).
+            if (self.runner.providers.max_rounds and head == attempt["base_sha"] and head != task["pr_head_sha"]
+                    and self._review_result(task, head) == "fail"):
                 return self.block(task, "worker_made_no_change", decision=self._review_notes(task, head),
                                   action="retry_or_cancel")
-            if head and head != attempt["base_sha"] and head != task["pr_head_sha"]:
+            if head != task["pr_head_sha"]:  # a new head, or one a predecessor left unpublished (#108)
                 try:
                     self.publish(task_id)
                 except Conflict as exc:

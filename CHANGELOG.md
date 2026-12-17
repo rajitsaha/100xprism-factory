@@ -6,6 +6,7 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ### Fixed
 
+- A retry that starts from a commit its predecessor handed off but Factory never published now publishes that commit, instead of leaving the task in `reviewing` forever. Factory compares a head with the task's original base, not the retry's starting point. In pair-loop mode, such an inherited commit is reviewed first; a round that answers review findings with no change is still blocked. (#108)
 - `100xprism-factory dashboard` passes Factory's Postgres URL to prism-ledger when Factory uses Postgres, so the integrated dashboard shows current Factory data.
 
 ### Released separately
