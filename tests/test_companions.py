@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 
@@ -138,6 +139,19 @@ class OverviewDashboardTests(IsolatedTestCase):
         self.assertEqual((code, out["code"], out["port"]), (0, "dashboard_stopped", 8799))
         self.assertEqual(log.read_text().strip(), f"dashboard --port 8799 --open {self.tmp / 'factory.sqlite3'}")
         self.assertIn("Integrated dashboard", err)
+
+    def test_runs_ledger_dashboard_with_this_factory_postgres(self):
+        from prism_factory.context import Context
+
+        log = self.tmp / "ledger.log"
+        (self.tmp / "backend.json").write_text(json.dumps({"backend": "postgres", "managed": False}))
+        fake = write_exe(self.bin / "prism-ledger", f'#!/bin/sh\necho "$PRISM_LEDGER_FACTORY_DATABASE_URL|'
+                                                    f'${{FACTORY_SQLITE_PATH:-none}}" > "{log}"\n')
+        with mock_env(FACTORY_LEDGER_BIN=str(fake), FACTORY_DATABASE_URL="postgresql://u:p@db/factory",
+                      PRISM_LEDGER_FACTORY_DATABASE_URL="postgresql://stale/other", FACTORY_SQLITE_PATH=None):
+            code, out, _ = self.cli(["dashboard"], ctx=Context(state_dir=self.tmp))
+        self.assertEqual((code, out["code"]), (0, "dashboard_stopped"))
+        self.assertEqual(log.read_text().strip(), "postgresql://u:p@db/factory|none")
 
     def test_ledger_failure_is_a_conflict(self):
         from prism_factory.context import Context

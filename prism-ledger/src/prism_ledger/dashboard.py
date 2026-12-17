@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import errno
 import json
+from collections import defaultdict
+from contextlib import closing
 from decimal import Decimal
 from datetime import date, datetime
 from http.client import HTTPConnection, HTTPException
@@ -32,38 +34,78 @@ FACTORY_TABLES = ("repos", "epics", "tasks", "attempts", "invocations", "usage",
 
 
 def load_postgres(pg_url: str):
-    """Raw factory rows, session rows and the last collection run from the ledger."""
+    """Raw factory rows ``(host, lineage, table, pk, data)``, session rows and the last run from the ledger."""
     import psycopg
 
     from .collect import CONNECT_TIMEOUT
 
     with psycopg.connect(pg_url, connect_timeout=CONNECT_TIMEOUT) as pg, pg.cursor() as cur:
-        cur.execute("SELECT host, tbl, data FROM ledger.raw_rows WHERE source = 'factory' AND tbl = ANY(%s)",
-                    (list(FACTORY_TABLES),))
-        factory = [(h, t, d) for h, t, d in cur.fetchall()]
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")  # one consistent picture
+        cur.execute("""SELECT host, lineage, tbl, pk, data FROM ledger.raw_rows
+                       WHERE source = 'factory' AND tbl = ANY(%s)""", (list(FACTORY_TABLES),))
+        factory = [tuple(r) for r in cur.fetchall()]
         cur.execute("""SELECT host, session_key, tool, project, day, model, input_tokens, output_tokens,
                               cache_read_tokens, cache_creation_tokens FROM ledger.session_usage""")
         cols = [d.name for d in cur.description]
         sessions = [dict(zip(cols, r)) for r in cur.fetchall()]
         cur.execute("""SELECT host, started_at, finished_at, status, rows_seen, rows_changed
-                       FROM ledger.runs ORDER BY id DESC LIMIT 1""")
+                       FROM ledger.runs WHERE status <> 'running' ORDER BY id DESC LIMIT 1""")
         cols = [d.name for d in cur.description]
         runs = [dict(zip(cols, r)) for r in cur.fetchall()]
     return factory, sessions, runs
 
 
-def load_local():
-    """The same raw material read straight from this machine's SQLite files (read-only)."""
+def _local_factory():
+    """This machine's Factory rows, from the database Factory is configured to use."""
     from . import collect as c
 
-    h, factory, sessions = c.host(), [], []
-    if c.factory_db().exists():
-        with c.open_ro(c.factory_db()) as conn:
-            factory = [(h, t, d) for t, _, d in c.read_rows(conn, {k: c.FACTORY_TABLES[k] for k in FACTORY_TABLES})]
-    if c.tokens_db().exists():
-        with c.open_ro(c.tokens_db()) as conn:
-            sessions = [{**r, "host": h} for r in c.flatten_sessions(c.read_rows(conn, c.TOKEN_TABLES))]
-    return factory, sessions, []
+    tables = {k: c.FACTORY_TABLES[k] for k in FACTORY_TABLES}
+    return [(t, pk, d) for t, pk, d in c.read_factory(tables=tables)]
+
+
+def _local_sessions(h: str):
+    from . import collect as c
+
+    if not c.tokens_db().exists():
+        return []
+    with closing(c.open_ro(c.tokens_db())) as conn:
+        return [{**r, "host": h} for r in c.flatten_sessions(c.read_rows(conn, c.TOKEN_TABLES))]
+
+
+def load_local():
+    """The same raw material read straight from this machine's databases (read-only)."""
+    from . import collect as c
+
+    h = c.host()
+    return [(h, "", t, pk, d) for t, pk, d in _local_factory()], _local_sessions(h), []
+
+
+def merge_live(archive, live, h: str):
+    """The ledger as the next collection will leave it: ``live`` rows from host ``h``
+    replace their stored copies in the lineage they continue (see ``collect.match_lineage``)."""
+    from . import collect as c
+
+    births = defaultdict(dict)
+    for host, lineage, table, pk, data in archive:
+        if host == h:
+            known = births[lineage]
+            if (b := c.birth(table, data)) is not None:
+                known[(table, pk)] = b
+    lineage = c.choose_lineage(births, live)
+    fresh = {(table, pk) for table, pk, _ in live}
+    kept = [r for r in archive if not (r[0] == h and r[1] == lineage and (r[2], r[3]) in fresh)]
+    return kept + [(h, lineage, table, pk, data) for table, pk, data in live]
+
+
+def merge_sessions(archive, live):
+    """A session on this machine replaces its stored day x model rows, as collection does."""
+    current = {(r["host"], r["session_key"]) for r in live}
+    return [r for r in archive if (r["host"], r["session_key"]) not in current] + list(live)
+
+
+def scoped(rows):
+    """``(host, lineage, table, pk, data)`` to the model's ``(scope, table, data)``."""
+    return [(f"{h}#{lineage}" if lineage else h, t, d) for h, lineage, t, _, d in rows]
 
 
 def _price_token_sessions(sessions, days):
@@ -92,22 +134,46 @@ def _price_token_sessions(sessions, days):
         return
 
 
-def summary(pg_url: str | None, days: int | None, repo: str | None) -> dict:
-    """Dashboard data from Postgres when a URL is given, else from the local SQLite files."""
-    factory, sessions, runs = load_postgres(pg_url) if pg_url else load_local()
+def summary(pg_url: str | None, days: int | None, repo: str | None, *, live: bool = False) -> dict:
+    """Dashboard data from the Postgres ledger when a URL is given, else from this machine's databases.
+
+    With ``live``, this machine's current Factory and token data are merged over the
+    ledger exactly as the next collection would store them, so the page is current
+    without double counting anything the ledger already holds.
+    """
+    from . import collect as c
+
+    notes, merged = [], False
+    if pg_url:
+        factory, sessions, runs = load_postgres(pg_url)
+        if live:
+            h = c.host()
+            try:
+                factory = merge_live(factory, _local_factory(), h)
+                sessions = merge_sessions(sessions, _local_sessions(h))
+                merged = True
+            except Exception as exc:  # e.g. Factory's Postgres is stopped; never leak a URL
+                notes.append(f"This machine's live data is unavailable ({type(exc).__name__}); "
+                             "showing the ledger as of its last collection.")
+    else:
+        factory, sessions, runs = load_local()
+    factory = scoped(factory)
     _price_token_sessions(sessions, days)
     data = model.summarize(model.usage_rows(factory), sessions, model.work_rows(factory), runs, days, repo,
                            source="postgres" if pg_url else "local")
     data["test_runs"] = model.test_runs(factory, days, repo)
+    data["live_factory"] = merged
+    if notes:
+        data["fallback"] = " ".join(notes)
     return data
 
 
 def summary_or_local(pg_url: str | None, days, repo, fallback_local: bool) -> dict:
-    """``summary``; in auto mode an unreachable Postgres falls back to the local files."""
+    """``summary``; auto mode adds this machine's live data and, when the ledger is unreachable, falls back to it."""
     if not pg_url or not fallback_local:
         return summary(pg_url, days, repo)
     try:
-        return summary(pg_url, days, repo)
+        return summary(pg_url, days, repo, live=True)
     except Exception as exc:  # psycopg errors; never leak the URL
         data = summary(None, days, repo)
         data["fallback"] = f"Postgres unavailable ({type(exc).__name__}); showing this machine's local data."

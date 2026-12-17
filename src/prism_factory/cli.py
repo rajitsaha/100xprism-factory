@@ -504,6 +504,8 @@ def _overview(ctx: Context, args) -> dict:
     import shutil
     import subprocess
 
+    from . import pg
+
     binary = shutil.which(os.environ.get("FACTORY_LEDGER_BIN", "prism-ledger"))
     if not binary:
         raise Conflict("ledger_missing", "The integrated dashboard is provided by prism-ledger, which is not "
@@ -513,8 +515,12 @@ def _overview(ctx: Context, args) -> dict:
     if args.open:
         argv.append("--open")
     env = dict(os.environ)
-    if ctx.database_path and not os.environ.get("FACTORY_DATABASE_URL"):
-        env["FACTORY_SQLITE_PATH"] = str(ctx.database_path)  # show the same Factory database this CLI uses
+    env.pop("PRISM_LEDGER_FACTORY_DATABASE_URL", None)
+    target = _database_target(ctx)
+    if pg.is_url(target):
+        env["PRISM_LEDGER_FACTORY_DATABASE_URL"] = target
+    else:
+        env["FACTORY_SQLITE_PATH"] = str(target)
     diag(f"Integrated dashboard: http://127.0.0.1:{args.port or 8766}/ (Ctrl-C stops it)")
     try:
         proc = subprocess.run(argv, env=env, timeout=args.max_seconds, check=False)

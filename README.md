@@ -180,10 +180,11 @@ npm install -g 100xprism-factory@latest          # or: uv tool install --upgrade
 export PATH="$HOME/.local/bin:$PATH"             # add to ~/.zshrc or ~/.bashrc so prism-ledger is found
 prism-ledger sources                             # confirms both SQLite sources were found
 prism-ledger collect                             # sets up and loads the ledger database; safe to repeat
+prism-ledger schedule                            # collect every hour in the background
 100xprism-factory dashboard --open               # integrated dashboard on http://127.0.0.1:8766/
 ```
 
-To update everything later, run the same first three commands again. After that, `prism-ledger collect` brings the ledger up to date.
+To update everything later, run the same first three commands again. The hourly job keeps the ledger up to date; `prism-ledger collect` runs it on demand.
 
 #### Managed Postgres on macOS
 
@@ -198,7 +199,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Keep `[postgres]` in the package spec when upgrading. If you see `postgres_driver_missing`, follow the error's `uv` command to restore the driver at your installed Factory version. For a persistent PATH update, run `uv tool update-shell` and open a new terminal.
 
-Factory's managed Postgres and prism-ledger's optional Postgres database serve different purposes. The integrated dashboard uses prism-ledger's configured history database or reads the local SQLite sources. It does not read Factory's managed Postgres database directly.
+Factory's managed Postgres and prism-ledger's optional Postgres database serve different purposes. prism-ledger reads Factory from whichever database Factory is configured to use, so after a switch to Postgres it collects the Postgres data and ignores the SQLite file left behind. The integrated dashboard shows the ledger plus this machine's live Factory and token data, merged exactly as the next collection will store them, so nothing is counted twice.
 
 #### Dashboard and Codex setup
 
@@ -224,7 +225,9 @@ There are two separate settings, and you can use either one or both:
   echo 'PRISM_LEDGER_DATABASE_URL=postgresql://…' > ~/.config/prism-ledger/.env
   chmod 600 ~/.config/prism-ledger/.env
   prism-ledger collect                  # creates schema `ledger` on first run
+  prism-ledger schedule                 # then every hour, incrementally
   ```
+  If Factory itself uses an external Postgres, also add `FACTORY_DATABASE_URL=…` to that `.env` file so the hourly job can read Factory's data.
 
 For either one, use Supabase's **Session pooler** URL (Supabase > Connect > Session pooler). The direct `db.<ref>.supabase.co` host only works on IPv6 networks. URL-encode `@`, `:` or `/` in the password; for example, write `@` as `%40`.
 

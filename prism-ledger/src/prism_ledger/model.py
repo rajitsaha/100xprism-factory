@@ -1,7 +1,9 @@
 """One data model for the dashboard, fed by Postgres or by the local SQLite files.
 
-Both sources yield the same raw material: factory rows as ``(host, table, data)``
-and token sessions as day x model rows. Everything the dashboard shows is
+Both sources yield the same raw material: factory rows as ``(scope, table, data)``
+and token sessions as day x model rows. ``scope`` is the host, or
+``host#lineage`` for a later Factory database on that host, so joins on
+Factory's integer ids never cross from one database history into another. Everything the dashboard shows is
 computed here in Python, so the two sources can never disagree.
 
 Unknown costs stay ``None`` (never zero), matching ``ledger.factory_usage``.
@@ -40,6 +42,14 @@ def _at(value) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def host_of(scope: str) -> str:
+    return str(scope).split("#", 1)[0]
+
+
+def _lineage_of(scope: str) -> str:
+    return str(scope).split("#", 1)[1] if "#" in str(scope) else ""
+
+
 def _index(factory, table):
     """``{(host, str(id)): data}`` for one factory table."""
     return {(h, str(d.get("id"))): d for h, t, d in factory if t == table}
@@ -62,7 +72,7 @@ def usage_rows(factory) -> list[dict]:
             fields[(h, str(d.get("invocation_id")))][d.get("field")] = d.get("value")
     invocations, attempts = _index(factory, "invocations"), _index(factory, "attempts")
     tasks, epics, repos = _index(factory, "tasks"), _index(factory, "epics"), _index(factory, "repos")
-    out = []
+    best = {}
     receipts = {(h, str(u["invocation_id"])): u for h, table, u in factory if table == "usage"}
     for key, invocation in invocations.items():
         if invocation.get("started_at"):
@@ -80,7 +90,7 @@ def usage_rows(factory) -> list[dict]:
         activity = u.get("activity") or context.get("activity")
         activity = activity or {"worker": "coding", "reviewer": "review"}.get(role, "other")
         row = {
-            "host": h, "invocation_id": inv, "repo": repo.get("canonical"), "epic": epic.get("epic_id") or u.get("scope_ref"),
+            "host": host_of(h), "invocation_id": inv, "repo": repo.get("canonical"), "epic": epic.get("epic_id") or u.get("scope_ref"),
             "task": task.get("task_id"), "issue": _num(task.get("issue_number"), int),
             "pr": _num(u.get("pr_number") or task.get("pr_number"), int),
             "provider": u.get("provider") or context.get("provider"), "role": role,
@@ -93,8 +103,12 @@ def usage_rows(factory) -> list[dict]:
         }
         for k in TOKEN_FIELDS:
             row[k] = _num(f.get(k), int)
-        out.append(row)
-    return out
+        # Invocation ids are random and unique: a copy in another lineage or on another
+        # host is the same invocation. Count it once, from its newest copy.
+        rank = (str(u.get("updated_at") or ""), _lineage_of(h))
+        if inv not in best or rank > best[inv][0]:
+            best[inv] = (rank, row)
+    return [row for _, row in best.values()]
 
 
 def test_runs(factory, days: int | None, repo: str | None) -> dict:
@@ -115,11 +129,13 @@ def test_runs(factory, days: int | None, repo: str | None) -> dict:
         canonical = repos.get((host, str(epic.get("repo_id"))), {}).get("canonical")
         if (repo and canonical != repo) or (since and (not at or at < since)):
             continue
-        result[kind].append({"host": host, "repo": canonical, "epic": epic.get("epic_id"),
+        result[kind].append({"host": host_of(host), "repo": canonical, "epic": epic.get("epic_id"),
                              "task": task.get("task_id"), "pr": row.get("pr_number") or task.get("pr_number"),
                              "name": name, "status": status, "at": at, "sha": row.get("sha"),
                              "url": row.get("url")})
-    for rows in result.values():
+    for kind, rows in result.items():  # the same check copied into two lineages is one check
+        unique = {(r["host"], r["repo"], r["task"], r["name"], r["status"], r["at"], r["sha"]): r for r in rows}
+        rows[:] = unique.values()
         rows.sort(key=lambda row: row["at"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
     return result
 
@@ -140,12 +156,15 @@ def work_rows(factory) -> list[dict]:
         done = sum(n for s, n in states.items() if s in TASK_DONE)
         stopped = sum(n for s, n in states.items() if s in TASK_STOPPED)
         out.append({
-            "host": h, "repo": repos.get((h, str(e.get("repo_id"))), {}).get("canonical"),
+            "host": host_of(h), "repo": repos.get((h, str(e.get("repo_id"))), {}).get("canonical"),
             "epic": e.get("epic_id"), "title": e.get("title"), "status": e.get("status"),
             "tasks": total, "done": done, "stopped": stopped, "open": total - done - stopped,
             "states": states, "updated_at": e.get("updated_at"),
         })
-    return sorted(out, key=lambda r: r["updated_at"] or "", reverse=True)
+    latest = {}  # an epic copied into a later lineage: keep its newest state
+    for row in sorted(out, key=lambda r: r["updated_at"] or ""):
+        latest[(row["host"], row["repo"], row["epic"])] = row
+    return sorted(latest.values(), key=lambda r: r["updated_at"] or "", reverse=True)
 
 
 def _sum(values):
