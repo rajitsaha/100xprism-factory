@@ -195,7 +195,7 @@ def test_supabase_client_calls():
     auth.refresh("r")
     auth.user("acc")
     auth.set_password("acc", "p2")
-    auth.enroll("acc")
+    auth.enroll("acc", {})
     auth.challenge("acc", "f/1")
     auth.verify_factor("acc", "f1", "c1", "123456")
     auth.logout("acc")

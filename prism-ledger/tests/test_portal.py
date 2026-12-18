@@ -2,8 +2,10 @@
 
 import base64
 import gzip
+import io
 import json
 import secrets
+import urllib.error
 import uuid
 from urllib.parse import parse_qs, urlparse
 
@@ -24,6 +26,7 @@ from test_lineage import OWNER, env, factory, ledger, server  # noqa: E402,F401 
 BASE = "https://portal.test"
 ORIGIN = {"origin": BASE}
 PASSWORD = secrets.token_urlsafe(32)
+SVG = '<?xml version="1.0"?>\n<svg width="9" height="9" xmlns="http://www.w3.org/2000/svg"><rect style="fill:#000"/></svg>'
 
 
 def jwt(uid, aal="aal1"):
@@ -101,9 +104,9 @@ class FakeAuth:
     def logout(self, access):
         self.logged_out.append(access)
 
-    def enroll(self, access):
-        self.user(access)
-        return {"id": "factor-1", "totp": {"qr_code": "data:image/svg+xml;utf-8,<svg/>", "secret": "SECRET"}}
+    def enroll(self, access, user):
+        assert user is self.user(access)
+        return {"id": "factor-1", "totp": {"qr_code": SVG, "secret": "SECRET"}}  # bare SVG, as Supabase's API sends
 
     def challenge(self, access, factor_id):
         return {"id": "challenge-1"}
@@ -114,6 +117,24 @@ class FakeAuth:
         uid = self.sessions[access]
         self.profiles[uid]["factors"] = [{"id": factor_id, "factor_type": "totp", "status": "verified"}]
         return self.tokens(uid, "aal2")
+
+
+def test_enrolling_again_replaces_only_this_portals_unfinished_factors():
+    calls = []
+
+    def opener(req, timeout):
+        calls.append((req.get_method(), req.full_url.rsplit("/auth/v1", 1)[1]))
+        if req.full_url.endswith("/expired"):
+            raise urllib.error.HTTPError(req.full_url, 404, "gone", {}, io.BytesIO(b"{}"))
+        return io.BytesIO(b'{"id": "new"}')
+
+    name = supabase.FACTOR_NAME
+    user = {"factors": [{"id": "stale", "friendly_name": name, "status": "unverified"},
+                        {"id": "expired", "friendly_name": name, "status": "unverified"},
+                        {"id": "done", "friendly_name": name, "status": "verified"},
+                        {"id": "other", "friendly_name": "Another app", "status": "unverified"}]}
+    assert supabase.Auth("https://sb.test", "k", opener).enroll("token", user) == {"id": "new"}
+    assert calls == [("DELETE", "/factors/stale"), ("DELETE", "/factors/expired"), ("POST", "/factors")]
 
 
 PAGE = "{{message}}|form={{form}}|csrf={{csrf}}|email={{email}}|factor={{factor}}|qr={{qr}}|enrol={{enrol}}|v={{version}}"
@@ -159,10 +180,13 @@ def admin_client(app):
     client, r = sign_in(app, "admin@example.com", "admin-pass-1234")
     assert r.headers["location"] == "/mfa"  # an admin needs a second factor first
     page = client.get("/mfa").text
-    assert "enrol=on" in page and "qr=data:image/svg+xml" in page
+    assert "enrol=on" in page
+    prefix, _, encoded = field(page, "qr").partition(",")
+    assert prefix == "data:image/svg+xml;base64" and base64.b64decode(encoded).decode() == SVG
     csrf = field(page, "csrf")
     assert client.post("/auth/mfa", data={"factor": "factor-1", "code": "000000", "csrf": csrf},
                        headers=ORIGIN).headers["location"] == "/mfa?m=mfa-failed"
+    assert "scan the new code below" in client.get("/mfa?m=mfa-failed").text
     assert client.post("/auth/mfa", data={"factor": "factor-1", "code": "123 456", "csrf": csrf},
                        headers=ORIGIN).headers["location"] == "/"
     me = client.get("/api/me").json()
