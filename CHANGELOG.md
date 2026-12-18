@@ -4,6 +4,10 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Fixed
+
+- The portal's Vercel project deploys as a working app. The entrypoint moved to `api/index.py` with a rewrite of every path to it; a root `app.py` is not detected for a Starlette app, so the project built as an empty static site, and `vercel.json`'s function setting for `app.py` was rejected.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added
