@@ -73,13 +73,22 @@ def _version(ctx: Context, args) -> dict:
 def _install(ctx: Context, args) -> dict:
     if ctx.mode == DEV:
         raise Conflict("capability_denied", "install is not available in development mode.", mode=ctx.mode)
+    from . import companions as comp
     from .install import install
 
-    result = install(database=args.database, companions=not args.no_companions)
+    portal, decided = args.portal, False
+    if not args.no_companions and comp.enabled():
+        interactive = bool(sys.stdin and sys.stdin.isatty() and sys.stderr.isatty())
+        portal, decided = comp.choose_history(args.portal, args.local, interactive)
+    result = install(database=args.database, companions=not args.no_companions, portal=portal,
+                     device_code=args.device_code)
+    if decided:
+        comp.save_choice(portal)
     diag(f"Factory skill {result.outcome}: {result.skill_path} (v{result.version})")
     for row in result.companions or []:
         state = f"ready (v{row['version']})" if row["ok"] and row["version"] else "ready" if row["ok"] else "not ready"
-        diag(f"{row['name']}: {state}" + (f". {row['hint']}" if row.get("hint") else ""))
+        sent = f". Connected to {portal}; this machine's usage is uploaded" if row.get("upload") == "done" else ""
+        diag(f"{row['name']}: {state}{sent}" + (f". {row['hint']}" if row.get("hint") else ""))
     return envelope(ctx, "ok", f"skill_{result.outcome}", **result.as_dict())
 
 
@@ -815,6 +824,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--database", choices=["sqlite", "postgres"], default="sqlite")
     p.add_argument("--no-companions", action="store_true",
                    help="Do not install or update 100xprism and prism-ledger")
+    where = p.add_mutually_exclusive_group()
+    where.add_argument("--portal", metavar="URL",
+                       help="Keep usage history in a hosted prism-ledger portal too: collect it here, sign in, upload it")
+    where.add_argument("--local", action="store_true",
+                       help="Keep usage history on this machine only, without asking")
+    p.add_argument("--device-code", action="store_true",
+                   help="With --portal, on a machine without a browser: type the printed code at the portal's /connect page")
     p.set_defaults(handler="install")
 
     p = sub.add_parser("doctor", help="Report repo, Docker, database, and skill readiness")

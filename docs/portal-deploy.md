@@ -72,11 +72,10 @@ On each machine:
 
 ```bash
 prism-ledger login --portal https://<project>.vercel.app   # approve in the browser
-prism-ledger push                                          # first upload
 prism-ledger service install                               # hourly uploads from now on
 ```
 
-A machine without a browser uses `prism-ledger login --portal … --device-code` and the code is typed at `/connect`.
+More machines, machines without a browser, and inviting people: [portal-connect.md](portal-connect.md).
 Once every machine uploads through the portal, remove `PRISM_LEDGER_DATABASE_URL` from them and rotate the
 database's owner password in Supabase.
 
