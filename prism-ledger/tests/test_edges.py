@@ -78,6 +78,16 @@ def test_cli_snapshot_once_a_day_and_keeps_the_newest(tmp_path, monkeypatch, cap
     assert len(list(dest.glob("factory-*.sqlite3"))) == 1 and len(list(dest.glob("tokens-*.sqlite3"))) == 1
 
 
+def test_cli_snapshot_is_daily_without_a_factory_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PRISM_LEDGER_FACTORY_DATABASE_URL", "postgresql://x/y")  # nothing to copy for Factory
+    tokens = tmp_path / "t.db"
+    sqlite3.connect(tokens).execute("CREATE TABLE session_summaries (session_key TEXT PRIMARY KEY)").connection.close()
+    monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tokens))
+    dest = tmp_path / "backups"
+    assert len(run(["snapshot", "--dest", str(dest)], capsys)[1].out.split()) == 1
+    assert "already exists" in run(["snapshot", "--dest", str(dest)], capsys)[1].out
+
+
 def test_snapshot_skips_a_postgres_factory(tmp_path, monkeypatch):
     monkeypatch.setenv("PRISM_LEDGER_FACTORY_DATABASE_URL", "postgresql://x/y")
     monkeypatch.setenv("TOKENS_SQLITE_PATH", str(tmp_path / "missing.db"))
@@ -191,11 +201,13 @@ def test_postgres_source_errors_and_primary_key_discovery(server):
                                              result TEXT, sha TEXT, created_at TEXT, detail TEXT);
                       INSERT INTO repos VALUES (1, 'r'); INSERT INTO events VALUES (7, 't');
                       INSERT INTO evidence VALUES (1, 1, 'local_check', 'unit', 'pass', 's', 'x', '{}'),
-                                                  (2, 1, 'review', 'r', 'pass', 's', 'x', '{}');""")
+                                                  (2, 1, 'review', 'r', 'pass', 's', 'x', '{"private": 1}'),
+                                                  (3, 1, 'merge_decision', 'm', 'pass', 's', 'x', '{}');""")
     rows = c.read_rows_pg(url, c.FACTORY_TABLES)
     assert ("events", "7") in {(t, pk) for t, pk, _ in rows}
     assert [d for t, _, d in rows if t == "evidence"] == [
-        {"id": 1, "task_pk": 1, "kind": "local_check", "check_id": "unit", "result": "pass", "sha": "s", "created_at": "x"}]
+        {"id": 1, "task_pk": 1, "kind": "local_check", "check_id": "unit", "result": "pass", "sha": "s", "created_at": "x"},
+        {"id": 2, "task_pk": 1, "kind": "review", "check_id": "r", "result": "pass", "sha": "s", "created_at": "x"}]
     with psycopg.connect(url) as pg:
         pg.execute("CREATE TABLE releases (id BIGINT)")
     with pytest.raises(c.SourceError, match="releases has no primary key"):

@@ -87,3 +87,15 @@ test("headline keeps whole sentences and words", () => {
   assert.equal(f.headline("a".repeat(200), 10), "a".repeat(10) + "…");  // one huge word: cut, but marked
   assert.equal(f.headline("Hi. " + "x ".repeat(100), 40).endsWith("…"), true);  // a 3-character sentence is too short
 });
+
+test("elapsed counts up from a start time and is empty without one", () => {
+  const now = Date.parse("2026-12-18T12:00:00Z");
+  assert.equal(f.elapsed("2026-12-18T11:59:30Z", now), "<1 min");
+  assert.equal(f.elapsed("2026-12-18T11:48:00Z", now), "12 min");
+  assert.equal(f.elapsed("2026-12-18T11:00:00Z", now), "1 h");
+  assert.equal(f.elapsed("2026-12-18T10:55:00Z", now), "1 h 5 min");
+  assert.equal(f.elapsed("2026-12-15T12:00:00Z", now), "3 days");
+  assert.equal(f.elapsed("2026-12-18T12:05:00Z", now), "<1 min");
+  assert.equal(f.elapsed(null, now), "");
+  assert.equal(f.elapsed("not a date", now), "");
+});

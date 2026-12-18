@@ -229,13 +229,16 @@ def read_rows(conn: sqlite3.Connection, tables: dict) -> list[tuple[str, str, di
         query = f"{select} FROM {table}"
         if table == "evidence":
             query = ("SELECT id, task_pk, kind, check_id, result, sha, created_at"
-                     " FROM evidence WHERE kind = 'local_check'")
+                     f" FROM evidence WHERE kind IN ({EVIDENCE_KINDS})")
         for row in conn.execute(query):
             data = dict(row)
             pk = "|".join(str(data[c]) for c in pkcols)
             out.append((table, pk, data))
     return out
 
+
+# Results only: what an evidence row says in detail, and its link, stay on this machine.
+EVIDENCE_KINDS = "'local_check', 'review', 'ci', 'merge', 'regression'"
 
 PG_PRIMARY_KEY = """SELECT a.attname FROM pg_index i
   JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
@@ -265,7 +268,7 @@ def read_rows_pg(url: str, tables: dict) -> list[tuple[str, str, dict]]:
             query = sql.SQL("SELECT * FROM {}").format(sql.Identifier(table))
             if table == "evidence":  # same columns as the SQLite reader, so both hash alike
                 query = sql.SQL("SELECT id, task_pk, kind, check_id, result, sha, created_at"
-                                " FROM evidence WHERE kind = 'local_check'")
+                                " FROM evidence WHERE kind IN ({})").format(sql.SQL(EVIDENCE_KINDS))
             for row in conn.execute(query):
                 data = dict(row)
                 out.append((table, "|".join(str(data[c]) for c in pkcols), data))

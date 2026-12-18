@@ -9,10 +9,10 @@ You need an approved portal account, Python 3.11+ and [uv](https://docs.astral.s
 ```bash
 uv tool install --upgrade prism-ledger
 prism-ledger login --portal https://<portal>     # check the code, then approve in the browser
-prism-ledger service install                     # scans every minute, uploads every hour
+prism-ledger service install                     # scans every minute, uploads every 5 minutes
 ```
 
-Run `login` first: `service install` turns on hourly uploads only on a connected machine. Run `prism-ledger push` to upload now.
+Run `login` first: `service install` turns on uploads every 5 minutes only on a connected machine. Run `prism-ledger push` to upload now.
 
 ### Or let the Factory installer do it
 
@@ -62,7 +62,7 @@ tail -20 ~/.local/share/prism-ledger/collect.log     # why an upload failed
 
 | Symptom | Fix |
 |---|---|
-| Connected, but no hourly uploads | `prism-ledger service install` |
+| Connected, but no regular uploads | `prism-ledger service install` |
 | `Your portal account is not active yet` | Ask an admin to approve you under **Members**, then run `login` again |
 | `The portal no longer accepts this machine's token` | Run `login` again |
 | The request expired (10 minutes) | Run `login` again |

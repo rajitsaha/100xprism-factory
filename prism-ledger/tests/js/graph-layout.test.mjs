@@ -92,3 +92,21 @@ test("arrow keys move between prerequisites, dependents and the column", () => {
   assert.equal(g.navigate(lay, nodes, "A", "x"), "A");
   assert.equal(g.navigate(lay, nodes, "missing", "ArrowDown"), "A");
 });
+
+test("a task is timed from its live session, or from its last state change", () => {
+  const at = "2026-12-18T11:00:00Z", live = "2026-12-18T11:20:00Z";
+  assert.equal(g.since({ label: "Running", state_changed_at: at, session: { since: live } }), live);
+  assert.equal(g.since({ label: "Waiting", state_changed_at: at }), at);
+  assert.equal(g.since({ label: "Failed", state_changed_at: at }), at);
+  assert.equal(g.since({ label: "Waiting", state_changed_at: null }), null);
+  for (const label of ["Passed", "Retired", "Draft"]) assert.equal(g.since({ label, state_changed_at: at }), null);
+});
+
+test("only sessions and CI count as slow, and only after the limit", () => {
+  const now = Date.parse("2026-12-18T12:00:00Z"), old = "2026-12-18T11:00:00Z", recent = "2026-12-18T11:30:00Z";
+  assert.equal(g.isSlow({ label: "Waiting", state: "waiting_ci", state_changed_at: old }, now), true);
+  assert.equal(g.isSlow({ label: "Waiting", state: "waiting_ci", state_changed_at: recent }, now), false);
+  assert.equal(g.isSlow({ label: "Waiting", state: "awaiting_human_merge", state_changed_at: old }, now), false);
+  assert.equal(g.isSlow({ label: "Passed", state: "verified", state_changed_at: old }, now), false);
+  assert.equal(g.isSlow({ label: "Waiting", state: "waiting_ci", state_changed_at: null }, now), false);
+});

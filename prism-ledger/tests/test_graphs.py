@@ -78,6 +78,16 @@ def test_codex_provider_and_missing_plan():
     assert two["session"]["provider"] == "Codex" and "Codex" in two["tools"]
 
 
+def test_work_rows_show_the_last_activity_not_the_last_plan_change():
+    data = rows()
+    assert model.work_rows(data)[0]["active_at"] == "2026-12-16T00:00:00Z"  # a session started after the plan changed
+    next(d for _, t, d in data if t == "tasks" and d["id"] == 2)["state_changed_at"] = "2026-12-17T09:00:00Z"
+    w = model.work_rows(data)[0]
+    assert (w["active_at"], w["updated_at"]) == ("2026-12-17T09:00:00Z", "2026-12-16")
+    bare = [r for r in data if r[1] in ("repos", "epics")]
+    assert model.work_rows(bare)[0]["active_at"] == "2026-12-16"
+
+
 def test_work_rows_carry_the_graph():
     work = model.work_rows(rows(), usage())
     assert work[0]["graph"]["nodes"][0]["task"] == "TASK-1"
@@ -132,3 +142,39 @@ def test_read_factory_minimizes_plans(tmp_path):
     (table, _, data), = collect.read_factory(("sqlite", db), tables={"plan_revisions": ["id"]})
     assert table == "plan_revisions" and "confidential" not in data["document"] and data["digest"] == "d"
     assert collect.birth("plan_revisions", data) == "d"
+
+
+def test_task_steps_tell_the_whole_story_with_times():
+    day = "2026-12-18T"
+    task = {"state": "verified", "state_changed_at": day + "12:00:00Z"}
+    attempts = [{"id": 1, "number": 1, "outcome": "owner_retry", "created_at": day + "08:00:00Z", "ended_at": day + "09:30:00Z"},
+                {"id": 2, "number": 2, "created_at": day + "09:30:00Z"}]
+    invocations = [
+        {"attempt_id": 1, "role": "worker", "status": "handed_off", "started_at": day + "08:00:00Z", "ended_at": day + "08:10:00Z"},
+        {"attempt_id": 2, "role": "reviewer", "status": "handed_off", "started_at": day + "09:30:00Z", "ended_at": day + "09:35:00Z"}]
+    evidence = [
+        {"kind": "local_check", "check_id": "T-1", "result": "pass", "created_at": day + "08:10:00Z"},
+        {"kind": "local_check", "check_id": "T-2", "result": "fail", "created_at": day + "08:10:00Z"},
+        {"kind": "review", "result": "pass", "created_at": day + "09:35:00Z"},
+        {"kind": "ci", "result": "pass", "created_at": day + "09:50:00Z"},
+        {"kind": "ci", "check_id": "second", "result": "pass", "created_at": day + "09:50:00Z"},
+        {"kind": "merge", "result": "pass", "created_at": day + "10:20:00Z"}]
+    checks = [
+        {"name": "check", "status": "in_progress", "started_at": day + "08:11:00Z", "observed_at": day + "08:12:00Z"},
+        {"name": "check", "status": "completed", "conclusion": "success", "started_at": day + "09:36:00Z", "observed_at": day + "09:49:00Z"}]
+    got = [(s["name"], s["result"], s["start"][11:16], s["end"] and s["end"][11:16])
+           for s in model.task_steps(task, attempts, invocations, evidence, checks)]
+    assert got == [
+        ("Worker session", "finished", "08:00", "08:10"), ("Local checks (2)", "failed: T-2", "08:10", "08:10"),
+        ("Blocked until retried", "retried", "08:10", "09:30"), ("CI: check", "replaced by a newer attempt", "08:11", "09:30"),
+        ("Reviewer session", "finished", "09:30", "09:35"), ("Review result", "pass", "09:35", "09:35"),
+        ("CI: check", "success", "09:36", "09:49"), ("Required CI result", "pass", "09:50", "09:50"),
+        ("Waiting for merge", "merged", "09:50", "10:20"), ("Merged", "pass", "10:20", "10:20")]
+
+
+def test_task_steps_show_what_is_still_going():
+    task = {"state": "awaiting_human_merge", "state_changed_at": "2026-12-18T10:00:00Z"}
+    (step,) = model.task_steps(task, [], [], [], [])
+    assert (step["name"], step["result"], step["end"]) == ("Waiting for merge", "now", None)
+    assert model.task_steps({"state": "queued"}, [], [], [], []) == []
+    assert all("steps" in n for n in model.epic_graphs(rows())[(H, "1")]["nodes"])

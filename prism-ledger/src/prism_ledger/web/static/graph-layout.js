@@ -256,6 +256,21 @@ export function summarize(nodes) {
 }
 
 /** "TASK-59, Failed, <title>, depends on TASK-56, TASK-57; blocks TASK-61". */
+/** When a task's current wait or session began, or null for tasks that are finished or not started. */
+export function since(node) {
+  if (!["Running", "Waiting", "Failed", "Stopped"].includes(node.label)) return null;
+  return node.session?.since || node.state_changed_at || null;
+}
+
+export const SLOW_MINUTES = 30;
+const MACHINE_STATES = ["running", "reviewing", "waiting_ci", "merged_waiting_regression"];
+
+/** True when work that needs no person (a session or CI) has lasted more than SLOW_MINUTES. */
+export function isSlow(node, now = Date.now()) {
+  const start = since(node) && MACHINE_STATES.includes(node.state) ? new Date(since(node)).getTime() : NaN;
+  return now - start > SLOW_MINUTES * 6e4;
+}
+
 export function accessibleName(node, blocks = []) {
   const parts = [node.task, node.label || node.state || "unknown"];
   if (node.title) parts.push(String(node.title));

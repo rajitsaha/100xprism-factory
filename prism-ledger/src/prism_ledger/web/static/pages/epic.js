@@ -22,6 +22,17 @@ function prLink(n, repo) {
   return n.pr ? ghLink(url, `PR #${n.pr}`) : html`—`;
 }
 
+/** What happened to a task, step by step, with how long each step took. */
+function steps(n) {
+  const list = n.steps || [];
+  if (!list.length) return html`<p class="muted">Nothing has run yet.</p>`;
+  const took = s => s.end === s.start ? "" : f.elapsed(s.start, s.end ? new Date(s.end).getTime() : undefined);
+  return html`<ol class="steps">${raw(list.map(s => html`<li class="${s.kind === "wait" ? "wait" : ""}${s.end ? "" : " now"}">
+      <span class="step-name">${s.name}${s.attempt ? ` · attempt ${s.attempt}` : ""}</span>
+      <span class="step-took">${took(s)}${s.end ? "" : " so far"}</span>
+      <span class="muted">${f.when(s.start)}${s.result ? ` · ${s.result}` : ""}</span></li>`))}</ol>`;
+}
+
 function panel(ctx, w, n, deps) {
   const tools = Object.entries(n.tools || {});
   const ev = Object.entries(n.evidence || {});
@@ -32,6 +43,7 @@ function panel(ctx, w, n, deps) {
     <p class="reason muted">${n.reason || ""}</p>
     <dl class="facts">
       <dt>State</dt><dd>${String(n.state || "—").replaceAll("_", " ")}${n.removed ? " (removed from plan)" : ""}</dd>
+      ${L.since(n) ? raw(html`<dt>${n.session ? "Running for" : "In this state for"}</dt><dd>${f.elapsed(L.since(n))}${L.isSlow(n) ? ` (slow: over ${L.SLOW_MINUTES} min)` : ""}</dd>`) : null}
       <dt>Depends on</dt><dd>${(n.depends_on || []).join(", ") || "nothing"}</dd>
       <dt>Blocks</dt><dd>${blocks.join(", ") || "nothing"}</dd>
       <dt>Pull request</dt><dd>${raw(prLink(n, w.repo))}</dd>
@@ -43,13 +55,14 @@ function panel(ctx, w, n, deps) {
       <dt>Spend</dt><dd>${f.usd(n.spend?.cost_usd)}${n.spend?.unknown ? ` +${n.spend.unknown} unknown` : ""}</dd>
       <dt>Tokens</dt><dd>${f.compact(n.spend?.tokens)}</dd>
       <dt>Changed</dt><dd>${f.when(n.state_changed_at)}</dd>
-    </dl>`;
+    </dl>
+    <h3>Step by step</h3>${raw(steps(n))}`;
 }
 
 function chips(list, selected, prefix) {
   return html`<ul class="strip">${raw(list.map(n => html`<li><button class="chip" type="button" data-task="${n.task}" data-key="${prefix}-${n.task}" title="${n.task}: ${n.title || ""}"
       aria-expanded="${selected === n.task ? "true" : "false"}" aria-controls="${PANEL}">${raw(G.statusIcon(n.label))}<strong>${n.task}</strong>
-      <span class="t">${n.title || ""}</span><span class="sr-only">, ${n.label}</span></button></li>`))}</ul>`;
+      <span class="t">${n.title || ""}</span><span class="sr-only">, </span><span data-timer="${n.task}">${G.timedStatus(n)}</span></button></li>`))}</ul>`;
 }
 
 function listView(ctx, w, nodes, deps, selected) {
@@ -58,7 +71,7 @@ function listView(ctx, w, nodes, deps, selected) {
     name: "tasks-list", caption: `Tasks of ${w.epic}`, rows, sort: ctx.store.sorts.list, columns: [
       { key: "task", label: "Task", render: n => html`<button class="linkish" type="button" data-task="${n.task}" data-key="row-${n.task}"
           aria-expanded="${selected === n.task ? "true" : "false"}" aria-controls="${PANEL}">${n.task}</button>${n.removed ? raw(html` <span class="pill neutral">removed</span>`) : null}` },
-      { key: "label", label: "Status", render: n => html`${raw(G.statusIcon(n.label))}${n.label}` },
+      { key: "label", label: "Status", render: n => html`${raw(G.statusIcon(n.label))}<span data-timer="${n.task}">${G.timedStatus(n)}</span>` },
       { key: "title", label: "Title", wrap: true, render: n => n.title || "—" },
       { key: "reason", label: "Why", wrap: true, render: n => n.reason || "—" },
       { key: "depends_on", label: "Depends on", sortValue: n => (n.depends_on || []).length, render: n => (n.depends_on || []).join(", ") || "—" },
@@ -115,6 +128,15 @@ function drawGraphCard(ctx) {
   }
   $("#removed")?.addEventListener("toggle", ev => { st.removedOpen = ev.target.open; });
   drawPanel(ctx);
+}
+
+/** Move the timers on without redrawing the graph, so focus and scroll stay put. */
+function updateTimers(ctx) {
+  const nodes = new Map((ctx.store.found?.w?.graph?.nodes || []).map(n => [n.task, n]));
+  $$("#epic-graph-body [data-timer]").forEach(el => {
+    const n = nodes.get(el.dataset.timer);
+    if (n) el.textContent = G.timedStatus(n);
+  });
 }
 
 function drawPanel(ctx) {
@@ -247,11 +269,11 @@ export default {
       desc.textContent = full;  // the whole description, whenever the heading had to shorten it
       desc.hidden = !full || full.replace(/\s+/g, " ") === head;
       setHTML($("#epic-sub"), html`<span class="state">${String(w.status || "—").replaceAll("_", " ")}</span>
-        ${w.repo ? ` ${f.repoShort(w.repo)}` : ""} · ${f.plural(w.tasks || 0, "task")} · updated ${f.when(w.updated_at)}
+        ${w.repo ? ` ${f.repoShort(w.repo)}` : ""} · ${f.plural(w.tasks || 0, "task")} · last activity ${f.when(w.active_at)}
         ${ctx.scoped() ? ` · owner ${ctx.ownerOfHost(w.host)}` : ""}${found.others > 0 ? ` · ${found.others} older copy hidden` : ""}`);
     }
     if (graphChanged) drawGraphCard(ctx);
-    else drawPanel(ctx);
+    else { updateTimers(ctx); drawPanel(ctx); }
     drawSpend(ctx);
   },
 };

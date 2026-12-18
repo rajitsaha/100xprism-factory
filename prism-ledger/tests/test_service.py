@@ -70,7 +70,7 @@ def test_install_writes_three_jobs_and_loads_them(launchd, monkeypatch):
     collect = plistlib.loads(service.plist_path(service.COLLECT_LABEL).read_bytes())
     assert collect["ProgramArguments"][-1] == ("'/opt/my tools/prism-ledger' snapshot; "
                                                "'/opt/my tools/prism-ledger' sync")
-    assert collect["StartInterval"] == 3600
+    assert collect["StartInterval"] == 300
     assert launchd.verbs(service.SCANNER_LABEL) == ["bootout", "bootstrap"]
     # The port stays as installed when install runs again without --port (Factory's install does that).
     assert service.configured_port() == 8799

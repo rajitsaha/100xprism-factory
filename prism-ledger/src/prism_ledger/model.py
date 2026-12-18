@@ -197,6 +197,68 @@ def task_label(task: dict, live_role: str | None) -> tuple[str, str]:
     return label, reason
 
 
+SESSION_RESULTS = {"handed_off": "finished", "running": "running"}
+
+
+def task_steps(task: dict, attempts, invocations, evidence, checks) -> list[dict]:
+    """What happened to one task, oldest first: sessions, local checks, reviews, CI runs, waits and merges.
+
+    Every step has ``name``, ``result``, ``start`` and ``end``. ``end`` is ``None`` while a step
+    is still going, and equals ``start`` for something recorded at one moment.
+    """
+    attempts = sorted(attempts, key=lambda a: _num(a.get("number"), int) or 0)
+    numbers = {str(a.get("id")): _num(a.get("number"), int) for a in attempts}
+    out, last_end = [], {}
+
+    def add(kind, name, result, start, end, attempt=None):
+        step = {"kind": kind, "name": name, "result": result, "start": start, "end": end, "attempt": attempt}
+        if start and step not in out:  # several checks recorded together are one step
+            out.append(step)
+
+    for i in invocations:
+        n, end = numbers.get(str(i.get("attempt_id"))), i.get("ended_at")
+        status = i.get("status")
+        add("session", f"{str(i.get('role') or 'session').capitalize()} session", SESSION_RESULTS.get(status, status),
+            i.get("started_at"), end, n)
+        if end:
+            last_end[n] = max(last_end.get(n, ""), str(end))
+    groups = defaultdict(list)
+    for e in evidence:
+        if e.get("kind") == "local_check":
+            groups[e.get("created_at")].append(e)
+        elif e.get("kind") in ("review", "ci", "merge", "regression"):
+            names = {"review": "Review result", "ci": "Required CI result", "merge": "Merged", "regression": "Check after merge"}
+            add(e["kind"], names[e["kind"]], e.get("result"), e.get("created_at"), e.get("created_at"))
+    for at, group in groups.items():
+        failed = sorted(str(e.get("check_id")) for e in group if e.get("result") != "pass")
+        add("checks", f"Local checks ({len(group)})", f"failed: {', '.join(failed)}" if failed else "pass", at, at)
+    for c in checks:
+        start, end, result = c.get("started_at"), None, c.get("conclusion") or c.get("status")
+        if c.get("status") == "completed":
+            end = c.get("observed_at")
+        else:  # Factory stops watching a commit's CI when a newer attempt replaces it
+            later = [a["created_at"] for a in attempts if a.get("created_at") and start and str(a["created_at"]) > str(start)]
+            if later:
+                end, result = min(later), "replaced by a newer attempt"
+        add("ci_run", f"CI: {c.get('name')}", str(result or "").replace("_", " "), start, end)
+    for a in attempts:  # an owner retry ends a stretch in which the task could not move by itself
+        n = _num(a.get("number"), int)
+        if a.get("outcome") == "owner_retry" and last_end.get(n) and a.get("ended_at"):
+            add("wait", "Blocked until retried", "retried", last_end[n], a["ended_at"], n)
+    ready = None
+    for step in sorted(out, key=lambda s: str(s["start"])):
+        if step["kind"] in ("review", "ci") and step["result"] == "pass":
+            ready = step["start"]
+        elif step["kind"] == "merge" and ready:
+            add("wait", "Waiting for merge", "merged", ready, step["start"])
+            ready = None
+    waits = {"awaiting_human_merge": "Waiting for merge", "blocked": "Blocked", "paused": "Paused",
+             "merged_waiting_regression": "Checking the merged code"}
+    if task.get("state") in waits:
+        add("wait", waits[task["state"]], "now", task.get("state_changed_at"), None)
+    return sorted(out, key=lambda s: (str(s["start"]), s["end"] is None, str(s["end"])))
+
+
 def epic_graphs(factory, usage=None) -> dict:
     """``{(scope, epic_pk): graph}``: each epic's tasks and dependency edges from its approved plan.
 
@@ -226,6 +288,12 @@ def epic_graphs(factory, usage=None) -> dict:
         if e.get("kind") in EVIDENCE_KINDS:
             evidence.setdefault((h, str(e.get("task_pk"))), {})[e["kind"]] = {
                 "check": e.get("check_id"), "result": e.get("result"), "url": e.get("url"), "at": e.get("created_at")}
+    records = defaultdict(lambda: {"attempts": [], "invocations": [], "evidence": [], "github_check_runs": []})
+    for h, t, d in factory:
+        if t in ("attempts", "evidence", "github_check_runs"):
+            records[(h, str(d.get("task_pk")))][t].append(d)
+        elif t == "invocations":
+            records[(h, str(attempts.get((h, str(d.get("attempt_id"))), {}).get("task_pk")))][t].append(d)
     spend = defaultdict(lambda: {"cost_usd": 0.0, "tokens": 0, "unknown": 0})
     tools = defaultdict(lambda: defaultdict(lambda: {"sessions": 0, "cost_usd": 0.0, "tokens": 0}))
     for r in usage or []:
@@ -280,12 +348,21 @@ def epic_graphs(factory, usage=None) -> dict:
                 "spend": spend.get((host_of(h), repo, d.get("task_id")), {"cost_usd": 0.0, "tokens": 0, "unknown": 0}),
                 "tools": {k: dict(v) for k, v in sorted(tools.get((host_of(h), repo, d.get("task_id")), {}).items())},
                 "state_changed_at": d.get("state_changed_at"),
+                "steps": task_steps(d, *records[(h, str(d.get("id")))].values()),
             })
             edges += [{"from": x, "to": d.get("task_id"), "satisfied": states.get(x) == "verified"} for x in deps]
         graphs[key] = {"revision": revision, "plan": bool(plan), "digest": plan.get("digest") if plan else None,
                        "target_branch": doc.get("target_branch"), "max_parallel": (doc.get("policy") or {}).get("max_parallel"),
                        "nodes": nodes, "edges": edges}
     return graphs
+
+
+def _active_at(epic: dict, graph: dict | None) -> str | None:
+    """When anything last happened in an epic. Its own ``updated_at`` moves only when the plan does."""
+    times = [epic.get("updated_at")]
+    for n in (graph or {}).get("nodes", []):
+        times += [n["state_changed_at"]] + [t for s in n["steps"] for t in (s["start"], s["end"])]
+    return max((str(t) for t in times if t), default=None)
 
 
 def work_rows(factory, usage=None) -> list[dict]:
@@ -309,12 +386,13 @@ def work_rows(factory, usage=None) -> list[dict]:
             "epic": e.get("epic_id"), "title": e.get("title"), "status": e.get("status"),
             "tasks": total, "done": done, "stopped": stopped, "open": total - done - stopped,
             "states": states, "updated_at": e.get("updated_at"),
+            "active_at": _active_at(e, graphs.get((h, str(e.get("id"))))),
             "graph": graphs.get((h, str(e.get("id")))),
         })
     latest = {}  # an epic copied into a later lineage: keep its newest state
     for row in sorted(out, key=lambda r: r["updated_at"] or ""):
         latest[(row["host"], row["repo"], row["epic"])] = row
-    return sorted(latest.values(), key=lambda r: r["updated_at"] or "", reverse=True)
+    return sorted(latest.values(), key=lambda r: r["active_at"] or "", reverse=True)
 
 
 def _sum(values):

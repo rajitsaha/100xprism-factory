@@ -7,6 +7,10 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 ### Released separately (prism-ledger 0.4.2)
 
 - The portal's forms work in browsers: two-step sign-in, password sign-in, sign-up, password reset, and sign-out. The pages' `no-referrer` policy made browsers send `Origin: null`, which the portal refuses, so a correct code led back to the sign-in page. Signing out now also ends the session on the server.
+- The epic page shows how long each task has been running, waiting, failed, or stopped, in the graph, the list, and the details panel. Sessions and CI that last more than 30 minutes are marked slow.
+- The epic page and the Work list show when something last happened in an epic. They showed when its plan last changed, so a busy epic looked stale.
+- Machines upload to the portal (or collect into Postgres) every 5 minutes instead of every hour, so it keeps up with running work. Run `prism-ledger service install` after updating to switch. The daily backup is now daily on machines whose Factory uses Postgres too; there it was written on every run.
+- Opening a task on the epic page lists what happened step by step, with how long each step took: sessions, local checks, reviews, CI runs, waits, and the merge. For this, collection now also uploads the result (not the detail or link) of reviews, required CI, merges, and checks after merge; update prism-ledger on each machine to see them in the portal.
 - The portal answers faster: it runs in the region next to its database (`regions` in `vercel.json`), reuses database connections between requests, and lets Vercel's edge cache its scripts and styles.
 
 ## [0.6.0] - 2026-12-18

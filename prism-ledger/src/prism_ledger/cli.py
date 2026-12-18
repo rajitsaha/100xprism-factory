@@ -71,7 +71,7 @@ def main(argv=None) -> int:
     r = sub.add_parser("report", help="Spend per task from Postgres")
     r.add_argument("--limit", type=int, default=20)
     sub.add_parser("sources", help="Show which source databases were found")
-    sv = sub.add_parser("service", help="Run the dashboard and hourly collection in the background (macOS launchd)")
+    sv = sub.add_parser("service", help="Run the dashboard and regular collection in the background (macOS launchd)")
     sv.add_argument("action", choices=("install", "restart", "status", "remove"),
                     help="install: start both now and at every login; restart: restart only the dashboard "
                          "and collect now; status; remove: stop and delete both")
@@ -116,7 +116,7 @@ def main(argv=None) -> int:
         dest = Path(a.dest)
         from datetime import datetime, timezone
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if not a.force and list(dest.glob(f"factory-{today}T*.sqlite3")):
+        if not a.force and list(dest.glob(f"*-{today}T*.sqlite3")):  # only tokens-* when Factory uses Postgres
             print(f"snapshot for {today} already exists; skipping (use --force)")
             return 0
         for f in c.snapshot(dest):
