@@ -4,6 +4,7 @@ import base64
 import gzip
 import io
 import json
+import re
 import secrets
 import urllib.error
 import uuid
@@ -152,8 +153,9 @@ def portal(ledger, monkeypatch):
                         token_pepper="p" * 40, cron_secret="cron-secret")
     auth = FakeAuth()
     auth.add(OWNER, "admin@example.com", password="admin-pass-1234")
-    app = portal_app.build(cfg, auth=auth)
-    return app, auth, ledger
+    db = DB(cfg.database_url)
+    yield portal_app.build(cfg, db=db, auth=auth), auth, ledger
+    db.close()
 
 
 def field(page: str, name: str) -> str:
@@ -202,7 +204,9 @@ def test_headers_health_and_static(portal):
     assert "trusted-types prism" in r.headers["content-security-policy"]
     assert r.headers["strict-transport-security"].startswith("max-age=")
     assert r.headers["x-frame-options"] == "DENY" and r.headers["cache-control"] == "no-store"
-    assert client.get("/static/app.js").headers["cache-control"].endswith("immutable")
+    script = client.get("/static/app.js").headers
+    assert script["cache-control"].endswith("immutable") and "max-age" in script["vercel-cdn-cache-control"]
+    assert "vercel-cdn-cache-control" not in r.headers  # only files that are the same for everyone
     assert client.get("/static/../x.js").status_code == 404
     assert client.get("/static/Bad.JS").status_code == 404
     assert client.get("/nope").json() == {"error": "not_found"}
@@ -211,6 +215,106 @@ def test_headers_health_and_static(portal):
     assert anon.get("/").headers["location"] == "/sign-in"
     assert anon.get("/pending").headers["location"] == "/sign-in"
     assert anon.get("/mfa").headers["location"] == "/sign-in"
+
+
+def browser_origin(page):
+    """The Origin header a browser sends when a form on ``page`` posts back to the same site.
+
+    The page's own <meta> wins over the header; "no-referrer" turns a form post's Origin into "null".
+    """
+    meta = re.search(r'<meta name="referrer" content="([^"]+)">', page.text)
+    policy = meta.group(1) if meta else page.headers["referrer-policy"]
+    return {"origin": "null" if policy == "no-referrer" else BASE}
+
+
+def test_forms_work_with_the_origin_a_browser_sends(portal):
+    app, auth, _ = portal
+    client = TestClient(app, base_url=BASE, follow_redirects=False)
+    page = client.get("/sign-in")
+    assert page.headers["referrer-policy"] == "same-origin"
+    r = client.post("/auth/password", data={"email": "admin@example.com", "password": "admin-pass-1234",
+                                            "form": field(page.text, "form")}, headers=browser_origin(page))
+    assert r.headers["location"] == "/mfa"
+    page = client.get("/mfa")
+    data = {"factor": "factor-1", "code": "123456", "csrf": field(page.text, "csrf")}
+    # Another site, or a page that hides its origin, is still refused, and the page says so.
+    for origin in ("null", "https://evil.test"):
+        assert client.post("/auth/mfa", data=data, headers={"origin": origin}).headers["location"] == "/sign-in?m=error"
+    assert client.post("/auth/mfa", data=data, headers=browser_origin(page)).headers["location"] == "/"
+    home = client.get("/")
+    csrf = client.get("/api/me").json()["csrf"]
+    client.post("/auth/logout", data={"csrf": csrf}, headers=browser_origin(home))
+    assert len(auth.logged_out) == 1  # ended at Supabase too, not only in this browser
+    old = {**browser_origin(page), "cookie": "__Host-prism_session=ended"}
+    assert client.post("/auth/mfa", data=data, headers=old).headers["location"] == "/sign-in?m=session-ended"
+
+
+def test_every_page_lets_forms_send_their_origin():
+    from importlib import resources
+    pages = [f for f in resources.files("prism_ledger").joinpath("web").iterdir() if f.name.endswith(".html")]
+    assert len(pages) >= 8
+    for page in pages:
+        assert 'name="referrer" content="same-origin"' in page.read_text(), page.name
+
+
+def test_connections_are_reused_without_carrying_an_identity(portal, monkeypatch):
+    from prism_ledger.portal import db as portal_db
+    _, _, ledger = portal
+    db = DB(ledger.replace("postgres:t@", f"portal_login:{PASSWORD}@", 1))
+    who = "SELECT pg_backend_pid(), current_user::text, coalesce(current_setting('request.jwt.claims', true), '')"
+    with db.member(OWNER, "aal2", "all") as pg:
+        pid, user, claims = pg.execute(who).fetchone()
+        assert user == "ledger_user" and OWNER in claims
+    with db.login() as pg:
+        assert pg.execute(who).fetchone() == (pid, "portal_login", "")  # same connection, no identity
+
+    with pytest.raises(ZeroDivisionError):  # an error never returns a connection for reuse
+        with db.member(OWNER) as pg:
+            raise ZeroDivisionError
+    assert db._idle == [] and pg.closed
+
+    with db.login() as pg:
+        pid = pg.execute(who).fetchone()[0]
+    import psycopg
+    with psycopg.connect(ledger, autocommit=True) as admin:  # the pooler drops it while it is idle
+        admin.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+    with db.login() as pg:
+        second = pg.execute(who).fetchone()[0]
+    assert second != pid
+
+    monkeypatch.setattr(portal_db, "IDLE_SECONDS", -1)  # idle for too long: replaced
+    with db.login() as pg:
+        assert pg.execute(who).fetchone()[0] != second
+    monkeypatch.setattr(portal_db, "IDLE_SECONDS", 60)
+    monkeypatch.setattr(portal_db, "KEEP", 1)  # at most this many stay open
+    with db.login() as first, db.login() as other:
+        pass
+    assert len(db._idle) == 1 and sorted([first.closed, other.closed]) == [False, True]
+    db.close()
+    assert first.closed and other.closed
+
+
+def test_an_unusable_connection_is_closed_not_retried_forever(monkeypatch):
+    import psycopg
+    opened = []
+
+    class PG:
+        def __init__(self, error):
+            self.error, self.closed = error, False
+
+        def execute(self, sql):
+            raise self.error
+
+        def close(self):
+            self.closed = True
+
+    db = DB("postgresql://unused")
+    for error in (psycopg.OperationalError("gone"), RuntimeError("previous request")):
+        monkeypatch.setattr(db, "_connect", lambda error=error: opened.append(PG(error)) or opened[-1])
+        with pytest.raises(type(error)):
+            with db.login():
+                pass
+    assert len(opened) == 2 and all(pg.closed for pg in opened)
 
 
 def test_password_sign_in_rules(portal):

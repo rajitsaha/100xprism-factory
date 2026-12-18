@@ -95,7 +95,8 @@ class Portal:
     def headers(self, response: Response, turnstile: bool = False, cache: bool = False) -> Response:
         h = response.headers
         h["Content-Security-Policy"] = csp(turnstile)
-        h["Referrer-Policy"] = "no-referrer"
+        # Not "no-referrer": with it browsers send "Origin: null" on form posts, which same_origin refuses.
+        h["Referrer-Policy"] = "same-origin"
         h["X-Content-Type-Options"] = "nosniff"
         h["X-Frame-Options"] = "DENY"
         h["Cross-Origin-Opener-Policy"] = "same-origin"
@@ -322,6 +323,8 @@ def build(cfg: _config.Config | None = None, db: DB | None = None, auth: supabas
         kind = {"js": "text/javascript", "css": "text/css", "svg": "image/svg+xml"}[name.rsplit(".", 1)[1]]
         response = P.headers(Response(body, media_type=kind), cache=True)
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        # Vercel's edge keeps a copy near the visitor; every deployment starts with an empty one.
+        response.headers["Vercel-CDN-Cache-Control"] = "max-age=31536000"
         return response
 
     async def sign_in(request):
@@ -497,8 +500,10 @@ def build(cfg: _config.Config | None = None, db: DB | None = None, auth: supabas
     async def mfa_verify(request):
         form = await request.form()
         s = await run(P.session, request)
-        if s is None or not (P.same_origin(request) and hmac.compare_digest(str(form.get("csrf", "")), s["csrf"])):
-            return P.redirect("/sign-in")
+        if s is None:
+            return P.redirect("/sign-in?m=session-ended" if request.cookies.get(P.cookie) else "/sign-in")
+        if not (P.same_origin(request) and hmac.compare_digest(str(form.get("csrf", "")), s["csrf"])):
+            return P.redirect("/sign-in?m=error")
 
         def verify():
             with P.db.login() as pg:

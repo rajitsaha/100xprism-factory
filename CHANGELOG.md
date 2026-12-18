@@ -4,6 +4,11 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### Released separately (prism-ledger 0.4.2)
+
+- The portal's forms work in browsers: two-step sign-in, password sign-in, sign-up, password reset, and sign-out. The pages' `no-referrer` policy made browsers send `Origin: null`, which the portal refuses, so a correct code led back to the sign-in page. Signing out now also ends the session on the server.
+- The portal answers faster: it runs in the region next to its database (`regions` in `vercel.json`), reuses database connections between requests, and lets Vercel's edge cache its scripts and styles.
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

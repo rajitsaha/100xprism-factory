@@ -58,6 +58,10 @@ variables (Production):
 | `CRON_SECRET` | 32+ random characters (Vercel sends it to the daily history purge) |
 | `PORTAL_HISTORY_DAYS` | optional; days of row history to keep (default 365) |
 
+`vercel.json` runs the portal in Sydney (`syd1`), next to this project's Supabase database. If yours is elsewhere, change
+`regions` to the [Vercel region](https://vercel.com/docs/regions) nearest to it: every page makes several database round
+trips, so a distant region makes each page take seconds.
+
 Deploy, then check `https://<project>.vercel.app/healthz`.
 
 ## 4. First admin
