@@ -110,6 +110,217 @@ class LedgerTests(unittest.TestCase):
             self.assertFalse(comp.services_enabled({"FACTORY_LEDGER_SERVICE": off}))
 
 
+class PortalTests(IsolatedTestCase):
+    URL = "https://portal.example"
+    FOUND = {"uv": "/bin/uv", "prism-ledger": "/bin/prism-ledger"}
+
+    def ledger(self, run=None, login=True, **kw):
+        steps = []
+
+        def record(argv, timeout=comp.TIMEOUT):
+            steps.append(argv[1:])
+            return run(argv) if run else (True, "ok")
+
+        def sign_in(argv):
+            steps.append(argv[1:])
+            return login
+
+        with mock_env(FACTORY_LEDGER_SERVICE=kw.pop("service", None)):
+            return comp.install_ledger(which_from(self.FOUND), record, kw.pop("portal", self.URL), login=sign_in, **kw), steps
+
+    def save_device(self, text):
+        path = self.home / ".config" / "prism-ledger" / "device.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+
+    def test_collects_locally_then_signs_in_then_uploads(self):
+        row, steps = self.ledger()
+        self.assertEqual(steps[-6:], [["--version"], ["scan"], ["service", "install"], ["login", "--portal", self.URL],
+                                      ["push"], ["service", "install"]])
+        self.assertEqual((row["ok"], row["portal"], row["upload"], row["service"], row["hint"]),
+                         (True, "connected", "done", "installed", None))
+
+    def test_without_services_it_still_signs_in_and_uploads(self):
+        _, steps = self.ledger(service="off")
+        self.assertEqual(steps[-3:], [["scan"], ["login", "--portal", self.URL], ["push"]])
+
+    def test_a_failed_first_upload_says_how_to_retry(self):
+        row, steps = self.ledger(lambda argv: (False, "portal down") if argv[1:] == ["push"] else (True, "ok"))
+        self.assertEqual((row["portal"], row["upload"]), ("connected", "failed"))
+        self.assertIn("portal down", row["hint"])
+        self.assertEqual(steps[-1], ["service", "install"])  # the hourly job retries too
+
+    def test_device_code_is_passed_on(self):
+        _, steps = self.ledger(device_code=True)
+        self.assertIn(["login", "--portal", self.URL, "--device-code"], steps)
+
+    def test_a_connected_machine_is_not_asked_again(self):
+        self.save_device(json.dumps({"portal": self.URL, "token": "t"}))
+        row, steps = self.ledger()
+        self.assertEqual(steps[-2:], [["--version"], ["service", "install"]])
+        self.assertEqual(row["portal"], "already connected")
+        row, steps = self.ledger(portal="https://other.example")  # a different portal signs in again
+        self.assertIn(["login", "--portal", "https://other.example"], steps)
+
+    def test_unreadable_device_files_mean_not_connected(self):
+        self.save_device("not json")
+        self.assertIsNone(comp.connected_portal())
+
+    def test_a_declined_sign_in_still_installs_and_says_what_to_run(self):
+        row, steps = self.ledger(login=False)
+        self.assertEqual((row["ok"], row["portal"], row["service"]), (True, "not connected", "installed"))
+        self.assertIn(f"100xprism-factory install --portal {self.URL}", row["hint"])
+        self.assertIn(["service", "install"], steps)  # collecting locally did not wait for the sign-in
+        self.assertNotIn(["push"], steps)
+
+    def test_both_failures_are_reported(self):
+        from unittest import mock
+
+        def run(argv):
+            return (False, "}") if argv[1:] == ["service", "install"] else (True, "ok")
+
+        with mock.patch.object(comp.sys, "platform", "linux"):
+            row, _ = self.ledger(run, login=False)
+        self.assertIn("--portal", row["hint"])
+        self.assertIn("crontab -e", row["hint"])
+
+    def test_portal_is_reported_when_the_ledger_cannot_be_installed(self):
+        row = comp.install_ledger(which_from({}), Recorder(), self.URL)
+        self.assertEqual((row["ok"], row["portal"]), (False, "not connected"))
+
+    def test_login_output_stays_off_stdout(self):
+        import subprocess
+        import sys
+
+        code = ("from prism_factory import companions as c; "
+                "p = ['--portal', 'https://portal.example']; "
+                "print(c._login(['sh', '-c', 'echo link', *p]), c._login(['sh', '-c', 'exit 1', *p]), "
+                "c._login(['/no/such', *p]))")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                             env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+        self.assertEqual(out.stdout.strip(), "True False False")
+        self.assertIn("\nlink\n", out.stderr)
+        self.assertIn("Press Ctrl-C to skip", out.stderr)
+
+    def test_ctrl_c_skips_the_sign_in(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        with mock.patch.object(comp.subprocess, "run", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(comp._login(["x", "login", "--portal", self.URL]))
+
+    def test_portal_address_rules(self):
+        self.assertEqual(comp.portal_origin(" https://portal.example/ "), self.URL)
+        self.assertEqual(comp.portal_origin("http://localhost:8800"), "http://localhost:8800")
+        for bad in ("http://portal.example", "portal.example", "https://portal.example/connect", "https://u:p@portal.example",
+                    "https://portal.example?x=1", "https://[bad", ""):
+            with self.assertRaises(comp.InvalidInput, msg=bad):
+                comp.portal_origin(bad)
+
+    def test_install_passes_the_portal_on(self):
+        from unittest import mock
+
+        calls = []
+        with mock_env(FACTORY_COMPANIONS="on"), \
+                mock.patch.object(comp, "install_companions", lambda **kw: calls.append(kw) or [
+                    {"name": "prism-ledger", "ok": True, "version": "1", "hint": None, "upload": "done"}]):
+            code, out, err = self.cli(["install", "--portal", self.URL + "/", "--device-code"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(calls, [{"portal": self.URL, "device_code": True}])
+        self.assertIn(f"Connected to {self.URL}; this machine's usage is uploaded", err)
+
+    def test_invalid_combinations_are_refused_before_any_write(self):
+        for argv, switch, expected in ((["--portal", "http://portal.example"], "on", "invalid_portal"),
+                                       (["--portal", self.URL, "--no-companions"], "on", "portal_needs_companions"),
+                                       (["--portal", self.URL], "off", "portal_needs_companions"),
+                                       (["--device-code"], "on", "device_code_needs_portal")):
+            with mock_env(FACTORY_COMPANIONS=switch):
+                code, out, _ = self.cli(["install", *argv])
+            self.assertEqual((code, out["code"]), (2, expected))
+        self.assertFalse((self.home / ".claude" / "skills" / "factory").exists())
+
+
+class HistoryChoiceTests(IsolatedTestCase):
+    URL = "https://portal.example"
+
+    def setUp(self):
+        super().setUp()
+        self.env = mock_env(PRISM_LEDGER_DATABASE_URL=None)
+        self.env.__enter__()
+        self.addCleanup(self.env.__exit__, None, None, None)
+
+    def quiet(self, fn, *args):
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = fn(*args)
+        return result, err.getvalue()
+
+    def answer(self, *lines):
+        feed = iter([*(line + "\n" for line in lines), "", ""])
+        return self.quiet(comp.ask_history, lambda: next(feed))
+
+    def test_answers(self):
+        for lines, expected in (((""  ,), (None, True)), (("1",), (None, True)), (("what", "1"), (None, True)),
+                                (("2", self.URL + "/"), (self.URL, True)), (("2", ""), (None, True)),
+                                ((), (None, False)), (("2",), (None, False))):
+            self.assertEqual(self.answer(*lines)[0], expected, lines)
+        result, err = self.answer("2", "http://portal.example", self.URL)
+        self.assertEqual(result, (self.URL, True))
+        self.assertIn("Give --portal the portal's address only", err)
+
+    def choose(self, portal=None, local=False, interactive=True, ask=lambda: ("asked", True)):
+        return self.quiet(comp.choose_history, portal, local, interactive, ask)
+
+    def test_asks_once_and_only_at_a_terminal(self):
+        self.assertEqual(self.choose()[0], ("asked", True))
+        self.assertEqual(self.choose(interactive=False)[0], (None, False))
+        comp.save_choice(None)
+        self.assertEqual(self.choose()[0], (None, False))
+
+    def test_flags_win(self):
+        self.assertEqual(self.choose(portal=self.URL + "/")[0], (self.URL, True))
+        self.assertEqual(self.choose(local=True)[0], (None, True))
+
+    def test_an_unfinished_sign_in_resumes_at_a_terminal_only(self):
+        comp.save_choice(self.URL)
+        self.assertEqual(self.choose()[0], (self.URL, False))
+        result, err = self.choose(interactive=False)
+        self.assertEqual(result, (None, False))
+        self.assertIn(f"install --portal {self.URL}", err)
+
+    def test_a_machine_already_set_up_is_not_asked(self):
+        folder = self.home / ".config" / "prism-ledger"
+        folder.mkdir(parents=True)
+        (folder / ".env").write_text("OTHER=1\n")
+        self.assertEqual(self.choose()[0], ("asked", True))
+        (folder / ".env").write_text("PRISM_LEDGER_DATABASE_URL=postgresql://x\n")
+        self.assertEqual(self.choose()[0], (None, False))
+        (folder / ".env").unlink()
+        with mock_env(PRISM_LEDGER_DATABASE_URL="postgresql://x"):
+            self.assertEqual(self.choose()[0], (None, False))
+        (folder / "device.json").write_text(json.dumps({"portal": self.URL, "token": "t"}))
+        self.assertEqual(self.choose()[0], (None, False))
+        self.assertIn("prism-ledger logout", self.choose(local=True)[1])
+
+    def test_install_remembers_the_answer(self):
+        from unittest import mock
+
+        with mock_env(FACTORY_COMPANIONS="on"), mock.patch.object(comp, "install_companions", lambda **kw: []):
+            self.cli(["install"])  # no terminal: nothing asked, nothing remembered
+            self.assertIsNone(comp.saved_choice())
+            self.cli(["install", "--portal", self.URL])
+            self.assertEqual(comp.saved_choice(), {"portal": self.URL})
+            self.cli(["install", "--local"])
+            self.assertEqual(comp.saved_choice(), {"portal": None})
+            code, out, _ = self.cli(["install", "--local", "--portal", self.URL])
+        self.assertEqual((code, out["code"]), (2, "invalid_arguments"))
+
+
 class RunAndSwitchTests(unittest.TestCase):
     def test_run_reports_last_line_and_status(self):
         self.assertEqual(comp._run(["sh", "-c", "echo one; echo two"]), (True, "two"))
@@ -129,11 +340,11 @@ class InstallCompanionsTests(IsolatedTestCase):
         with mock_env(FACTORY_COMPANIONS="on"):
             from unittest import mock
 
-            with mock.patch.object(comp, "install_companions", lambda: calls.append(1) or [{"name": "x", "ok": True,
+            with mock.patch.object(comp, "install_companions", lambda **kw: calls.append(kw) or [{"name": "x", "ok": True,
                                    "version": "1", "hint": None}]):
                 code, out, err = self.cli(["install"])
         self.assertEqual(code, 0, out)
-        self.assertEqual(calls, [1])
+        self.assertEqual(calls, [{"portal": None, "device_code": False}])
         self.assertEqual(out["companions"][0]["name"], "x")
         self.assertIn("x: ready (v1)", err)
 

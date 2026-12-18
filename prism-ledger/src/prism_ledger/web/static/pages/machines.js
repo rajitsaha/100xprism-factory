@@ -22,7 +22,7 @@ function draw(ctx) {
       <button class="btn small danger" type="button" data-act="revoke" data-id="${d.id}" data-key="revoke-${d.id}">Revoke<span class="sr-only"> ${d.name}</span></button></div>` });
   }
   setHTML($("#devices-body"), devices.length ? ui.table({ name: "devices", caption: "Machines", rows: devices, columns, sort: ctx.store.sorts.devices })
-    : html`${raw(ui.empty("No machines connected yet."))}<p>Run <code>prism-ledger login --portal ${ctx.origin}</code> on a machine, then approve it on the <a href="${ctx.href("/connect")}" data-nav>Connect</a> page.</p>`);
+    : html`${raw(ui.empty("No machines connected yet."))}<p>The <a href="${ctx.href("/connect")}" data-nav>Connect</a> page shows the three commands to run on a machine.</p>`);
   const uploads = M.uploads || [];
   const ucols = [
     { key: "host", label: "Machine" }, { key: "source", label: "Data", render: u => ({ factory: "Factory", tokens: "AI sessions" }[u.source] || u.source) },

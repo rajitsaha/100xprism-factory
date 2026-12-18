@@ -1,5 +1,7 @@
 # PRD: hosted 100xPrism portal with Google sign-in and per-user isolation
 
+This is the design. To use the portal, see [Connect machines and people](portal-connect.md); to run one, see [Deploying the portal](portal-deploy.md).
+
 Status: **v3**: v2 was revised after architecture, frontend, UI/UX + accessibility, and security review; v3 applies the owner's cost and sign-in decisions. Awaiting owner approval. Branch `feat/ledger-dashboard-fold`.
 
 Owner decisions so far: hosted shared site; Google sign-in **and email + password**; roles `user` and `admin`; ship graphs, AI sessions, auth and isolation together; **stay on the Supabase Free plan**; **no custom domain** (use the default URLs the services give); **host the portal on Vercel**.

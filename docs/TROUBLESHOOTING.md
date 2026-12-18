@@ -27,6 +27,10 @@ prism-ledger service status               # scanner, dashboard, hourly collectio
 | `backend_switch` | `install` defaults to SQLite, but this Factory uses Postgres | `100xprism-factory install --database postgres`. Switching backends is a deliberate migration. |
 | `container_name_conflict` | A container with Factory's Postgres name exists but is not Factory's | Rename or remove that container, then rerun `install`. |
 | `postgres_start_failed` | The managed Postgres did not become healthy | Read the stderr tail in the message; `docker logs factory-pg-<id>-db`. A port clash or full disk are typical. |
+| `invalid_portal` | `--portal` is not a plain `https://` address | Give the address only, such as `https://example.vercel.app`, with no path. |
+| `portal_needs_companions` | `--portal` with `--no-companions` or `FACTORY_COMPANIONS=off` | Drop one of them: the portal connection belongs to prism-ledger. |
+| `device_code_needs_portal` | `--device-code` without `--portal` | Add `--portal https://<portal>`. |
+| `Not connected to the portal yet` | The portal sign-in was skipped, declined, or is waiting for an admin | Usage keeps collecting on this machine. Run `100xprism-factory install --portal https://<portal>` again ([guide](portal-connect.md)). |
 | `schema_incompatible` | The database was migrated by a newer Factory | Upgrade Factory to that version or later. |
 | `migration_failed` | A migration hit an error; the database stayed at the version in the message | Fix the cause in the message, then rerun `install`. Restore from a `pg_dump`/`factory.sqlite3` copy if needed. |
 | `database_read_only` | No write permission or the disk is full | Check permissions on `~/.local/state/100xprism-factory/` and free space. |

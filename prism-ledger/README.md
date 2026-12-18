@@ -14,7 +14,7 @@ It reads every source read-only and never uploads prompts, transcripts, plan tex
 
 ## Install
 
-If you use 100xPrism Factory, `100xprism-factory install` already installed it and started its services. Otherwise:
+If you use [100xPrism Factory](https://github.com/rajitsaha/100xprism-factory), `100xprism-factory install` already installed it and started its services; after Factory 0.5.0 it can also connect this machine to a portal (`--portal https://<portal>`). Otherwise:
 
 ```bash
 uv tool install prism-ledger                 # or: pipx install prism-ledger
@@ -40,8 +40,10 @@ prism-ledger service install                 # adds the hourly collection
 
 ```bash
 prism-ledger login --portal https://<portal>.vercel.app     # approve in the browser
-prism-ledger push                                            # the hourly job runs `sync` from now on
+prism-ledger service install                                # adds the hourly upload; run it after login
 ```
+
+More machines, machine names, Linux, and inviting people: [Connect machines and people](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md).
 
 ## Update
 
@@ -89,6 +91,8 @@ A failed collection commits nothing and is retried on the next hourly run, so no
 
 ## Documentation
 
+- [100xPrism](https://github.com/rajitsaha/100xprism) (workflows and quality gates) and [100xPrism Factory](https://github.com/rajitsaha/100xprism-factory) (plan to release), the tools it reports on
 - [Design](https://github.com/rajitsaha/100xprism-factory/blob/main/prism-ledger/docs/DESIGN.md): sources, background jobs, scanner, dashboard pages, every command, data model, and why the numbers stay exact
+- [Connect machines and people to a portal](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md)
 - [Hosted portal deploy](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-deploy.md) (Supabase + Vercel) · [portal design and security model](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/hosted-portal-prd.md)
 - Tests: `uv run pytest` (starts a throwaway `postgres:16` in Docker, or set `PRISM_LEDGER_TEST_URL`)

@@ -1,6 +1,8 @@
 # Deploying the prism-ledger portal
 
-The portal is the hosted dashboard from `docs/hosted-portal-prd.md`: members sign in with Google or email and
+Already have a portal? See [Connect machines and people](portal-connect.md).
+
+The portal is the hosted dashboard from [hosted-portal-prd.md](hosted-portal-prd.md): members sign in with Google or email and
 password, each member sees only their own machines' data, and admins (with two-factor sign-in) can view everyone.
 It runs on Vercel (Hobby) against the existing Supabase (Free) project. Do the steps in order; each one is safe to
 repeat.
@@ -72,11 +74,10 @@ On each machine:
 
 ```bash
 prism-ledger login --portal https://<project>.vercel.app   # approve in the browser
-prism-ledger push                                          # first upload
 prism-ledger service install                               # hourly uploads from now on
 ```
 
-A machine without a browser uses `prism-ledger login --portal … --device-code` and the code is typed at `/connect`.
+More machines, machines without a browser, and inviting people: [portal-connect.md](portal-connect.md).
 Once every machine uploads through the portal, remove `PRISM_LEDGER_DATABASE_URL` from them and rotate the
 database's owner password in Supabase.
 

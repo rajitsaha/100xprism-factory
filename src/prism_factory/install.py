@@ -18,7 +18,7 @@ from importlib import resources
 from pathlib import Path
 
 from . import __version__, paths
-from .errors import Conflict
+from .errors import Conflict, InvalidInput
 from .prereq import check_tools, require_docker
 
 MANIFEST_NAME = ".100xprism-factory.json"
@@ -164,9 +164,20 @@ def install_skill(version: str = __version__) -> tuple[Path, str]:
     return target, outcome
 
 
-def install(*, database: str = "sqlite", version: str = __version__, companions: bool = True) -> InstallResult:
+def install(*, database: str = "sqlite", version: str = __version__, companions: bool = True,
+            portal: str | None = None, device_code: bool = False) -> InstallResult:
     if database not in ("sqlite", "postgres"):
         raise Conflict("unsupported_database", f"Unsupported database backend: {database}")
+    from . import companions as comp
+
+    companions = companions and comp.enabled()
+    if portal:
+        portal = comp.portal_origin(portal)
+        if not companions:
+            raise InvalidInput("portal_needs_companions", "--portal connects prism-ledger, so it cannot be combined "
+                               "with --no-companions or FACTORY_COMPANIONS=off.")
+    elif device_code:
+        raise InvalidInput("device_code_needs_portal", "--device-code only applies with --portal URL.")
     docker = require_docker()  # before any write
     with file_lock(paths.lock_dir() / "install.lock"):
         target, outcome = install_skill(version)
@@ -181,8 +192,6 @@ def install(*, database: str = "sqlite", version: str = __version__, companions:
                 raise Conflict("backend_switch", "This Factory uses PostgreSQL; switching backends is an explicit "
                                "migration. Re-run with --database postgres.")
             db_report = store.provision_sqlite(paths.default_database_path())
-    from . import companions as comp
-
     # Outside the installer lock: npm and uv can take minutes, and never fail install.
-    extra = comp.install_companions() if companions and comp.enabled() else None
+    extra = comp.install_companions(portal=portal, device_code=device_code) if companions else None
     return InstallResult(target, outcome, version, db_report, docker.as_dict(), check_tools(), extra)

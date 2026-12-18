@@ -100,9 +100,11 @@ export default {
       <div class="grid2">
         ${raw(ui.card({ id: "connect", title: ctx.store.request ? "Approve this sign-in" : "Enter the code from your terminal", body: html`` }))}
         ${raw(ui.card({ id: "connect-how", title: "How to connect", body: html`<ol>
-          <li>On the machine, run:<pre class="cmd"><code>prism-ledger login --portal ${ctx.origin}</code></pre></li>
-          <li>A browser opens this page with the request. Check the machine name and code, then approve.</li>
-          <li>No browser on that machine? Add <code>--device-code</code> and type the code it prints here.</li></ol>` }))}
+          <li>On the machine, install prism-ledger (needs Python 3.11+ and uv):<pre class="cmd"><code>uv tool install --upgrade prism-ledger</code></pre></li>
+          <li>Connect it. A browser opens this page: check the machine name and code, then approve.<pre class="cmd"><code>prism-ledger login --portal ${ctx.origin}</code></pre>
+            No browser on that machine? Add <code>--device-code</code> and type the code it prints here.</li>
+          <li>Turn on scanning and hourly uploads:<pre class="cmd"><code>prism-ledger service install</code></pre></li></ol>
+          <p>Each of your machines needs its own name. <a href="https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md" target="_blank" rel="noopener noreferrer">Full guide</a>: names, Linux, inviting people, disconnecting.</p>` }))}
       </div>`);
   },
   load() { return Promise.resolve({}); },

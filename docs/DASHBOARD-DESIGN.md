@@ -19,7 +19,7 @@ In the example, Checkout API passed and Checkout UI failed required CI on attemp
 
 ### Task states
 
-Map the committed [EXEC-01](DESIGN.md#exec-01--one-task-through-a-human-merge) state and owned session activity to the graph.
+Map the committed [EXEC-01](DESIGN.md#exec-01--one-task-through-a-merge) state and owned session activity to the graph.
 
 | Label | Color | Controller state and what to show |
 |---|---|---|

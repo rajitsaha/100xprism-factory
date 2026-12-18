@@ -30,11 +30,21 @@ Once per machine, from your home folder. No project needed.
 cd ~
 uv tool install 100xprism-factory          # or: npm install -g 100xprism-factory  /  pipx install 100xprism-factory
 export PATH="$HOME/.local/bin:$PATH"       # add to ~/.zshrc or ~/.bashrc
-100xprism-factory install --database sqlite
+100xprism-factory install                  # one stop: Factory, 100xPrism and prism-ledger
 100xprism-factory doctor --json            # every check should say ready
 ```
 
 `install` puts the `/factory` skill in `~/.claude/skills/factory`, creates the database, installs or updates 100xPrism and prism-ledger, and starts prism-ledger's background scanner and dashboard (http://127.0.0.1:8766/). Pass `--no-companions` to skip the companions.
+
+**Where usage history lives** (releases after 0.5.0). Usage is always collected on this machine first; with a portal, you then sign in and it is uploaded, now and every hour.
+
+| Command | Where history goes |
+|---|---|
+| `100xprism-factory install` | Asks once |
+| `100xprism-factory install --local` | This machine only |
+| `100xprism-factory install --portal https://<portal>` | This machine and a central portal shared by your machines or team |
+
+More machines, inviting people, and fixes: [Connect machines and people](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md).
 
 **Postgres instead of SQLite** (Factory runs it in Docker, or uses yours):
 
@@ -117,6 +127,7 @@ All codes, causes, and recovery steps: [docs/TROUBLESHOOTING.md](https://github.
 | [Configuration](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/CONFIGURATION.md) | Providers and pair-loop, usage recording, Postgres and Supabase, dashboards |
 | [Troubleshooting](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/TROUBLESHOOTING.md) | Every error code with cause and fix |
 | [Architecture](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/ARCHITECTURE.md) · [Design spec](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/DESIGN.md) | Components, state, handoffs, gates; CLI contract and behavior |
+| [Hosted portal: connect](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md) | Connect machines, invite people, fix or disconnect a machine |
 | [Hosted portal: deploy](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-deploy.md) · [design](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/hosted-portal-prd.md) | The shared prism-ledger dashboard on Vercel + Supabase |
 
 ## Contribute
