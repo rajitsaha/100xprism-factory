@@ -36,7 +36,7 @@ export PATH="$HOME/.local/bin:$PATH"       # add to ~/.zshrc or ~/.bashrc
 
 `install` puts the `/factory` skill in `~/.claude/skills/factory`, creates the database, installs or updates 100xPrism and prism-ledger, and starts prism-ledger's background scanner and dashboard (http://127.0.0.1:8766/). Pass `--no-companions` to skip the companions.
 
-**Where usage history lives** (releases after 0.5.0). Usage is always collected on this machine first; with a portal, you then sign in and it is uploaded, now and every hour.
+**Where usage history lives** (0.6.0 and later). Usage is always collected on this machine first; with a portal, you then sign in and it is uploaded, now and every hour.
 
 | Command | Where history goes |
 |---|---|

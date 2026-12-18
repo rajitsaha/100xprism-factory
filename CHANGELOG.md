@@ -4,20 +4,22 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
 ### Added
 
 - `100xprism-factory install` asks once, at a terminal, whether to keep AI usage history on this machine only or in a central prism-ledger portal too. With a portal, usage is collected locally first; after you sign in, what was collected is uploaded and hourly uploads start. A skipped or declined sign-in does not fail the install: usage stays on the machine, and running `install` again resumes. `--local` and `--portal URL` answer without asking, and `--device-code` signs in from a machine without a browser. Agents and scripts are never asked.
-- The portal's Connect page lists every step: install prism-ledger, connect, and turn on hourly uploads.
 
 ### Documentation
 
 - `docs/portal-connect.md`: connect machines, invite people, and fix or disconnect a machine. The READMEs, runbook, configuration, design, overview, and troubleshooting docs link to it, and the configuration guide compares the places usage history can live. The prism-ledger README no longer says hourly uploads start after `login`; they need `prism-ledger service install` too.
 - The Factory and prism-ledger READMEs are now short guides to prerequisites, install, update, uninstall, and troubleshooting. The longer material moved to `docs/OVERVIEW.md` (why and how Factory works), `docs/CONFIGURATION.md` (providers, pair-loop, usage recording, Postgres and Supabase), `docs/TROUBLESHOOTING.md` (every error code with its fix), and `prism-ledger/docs/DESIGN.md`. README links are absolute, so they work on PyPI and npm.
 
-### Fixed
+### Released separately (prism-ledger 0.4.1)
 
 - The portal's Vercel project deploys as a working app. The entrypoint moved to `api/index.py` with a rewrite of every path to it; a root `app.py` is not detected for a Starlette app, so the project built as an empty static site, and `vercel.json`'s function setting for `app.py` was rejected.
 - The portal's two-step sign-in page shows the authenticator QR code; Supabase returns bare SVG, which the page used as an image address. Reloading the page or mistyping a code during setup now starts a new setup instead of saying the session ended.
+- The portal's Connect page lists every step: install prism-ledger, connect, and turn on hourly uploads.
 
 ## [0.5.0] - 2026-12-17
 

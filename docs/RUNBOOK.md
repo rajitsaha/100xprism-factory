@@ -15,7 +15,7 @@ cd /path/to/project && 100xprism init
 100xprism-factory doctor --repo . --json
 ```
 
-After 0.5.0, `install` asks once, at a terminal, whether usage history stays on this machine (`--local`) or also goes to a central portal (`--portal https://<portal>`). Scripts and agents are never asked. See [Connect machines and people to the portal](portal-connect.md); for your own Postgres instead, see [Remote data on Supabase](CONFIGURATION.md#remote-data-on-supabase-optional).
+From 0.6.0, `install` asks once, at a terminal, whether usage history stays on this machine (`--local`) or also goes to a central portal (`--portal https://<portal>`). Scripts and agents are never asked. See [Connect machines and people to the portal](portal-connect.md); for your own Postgres instead, see [Remote data on Supabase](CONFIGURATION.md#remote-data-on-supabase-optional).
 
 Each release is published under the same version in three places.
 

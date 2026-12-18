@@ -69,7 +69,7 @@ For Codex sessions or the default Claude–Codex pair loop, run `npm install -g 
 | A central portal | `100xprism-factory install --portal https://<portal>` | Several machines or a team. Machines hold no database password. [Guide](portal-connect.md) |
 | Your own Postgres | `PRISM_LEDGER_DATABASE_URL`, below | One person who wants direct database access |
 
-`--local` and `--portal` need a release after 0.5.0. Usage is collected on the machine first in every case. The answer is saved in `~/.local/state/100xprism-factory/usage-history.json`; pass the other option to change it. A connected machine keeps uploading until you run `prism-ledger logout`.
+`--local` and `--portal` need Factory 0.6.0 or later. Usage is collected on the machine first in every case. The answer is saved in `~/.local/state/100xprism-factory/usage-history.json`; pass the other option to change it. A connected machine keeps uploading until you run `prism-ledger logout`.
 
 ## Remote data on Supabase (optional)
 

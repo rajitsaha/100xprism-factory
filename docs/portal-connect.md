@@ -16,7 +16,7 @@ Run `login` first: `service install` turns on hourly uploads only on a connected
 
 ### Or let the Factory installer do it
 
-`100xprism-factory install` sets up 100xPrism, Factory and prism-ledger together, and asks where your usage history should live. This needs a Factory release newer than 0.5.0 and [Factory's prerequisites](../README.md#prerequisites), including Docker.
+`100xprism-factory install` sets up 100xPrism, Factory and prism-ledger together, and asks where your usage history should live. This needs Factory 0.6.0 or later and [Factory's prerequisites](../README.md#prerequisites), including Docker.
 
 1. **This machine only:** usage is collected and shown on the local dashboard. You can connect to a portal later.
 2. **A central portal too:** usage is collected on this machine straight away. You then sign in to the portal, and everything collected so far is uploaded, then new usage every hour.

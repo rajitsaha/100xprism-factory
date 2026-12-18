@@ -14,7 +14,7 @@ It reads every source read-only and never uploads prompts, transcripts, plan tex
 
 ## Install
 
-If you use [100xPrism Factory](https://github.com/rajitsaha/100xprism-factory), `100xprism-factory install` already installed it and started its services; after Factory 0.5.0 it can also connect this machine to a portal (`--portal https://<portal>`). Otherwise:
+If you use [100xPrism Factory](https://github.com/rajitsaha/100xprism-factory), `100xprism-factory install` already installed it and started its services; from Factory 0.6.0 it can also connect this machine to a portal (`--portal https://<portal>`). Otherwise:
 
 ```bash
 uv tool install prism-ledger                 # or: pipx install prism-ledger
