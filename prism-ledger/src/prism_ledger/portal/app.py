@@ -50,6 +50,8 @@ MESSAGES = {  # the only texts a redirect can ask a page to show
     "weak-password": "Use at least 12 characters, with letters and numbers.",
     "error": "Something went wrong. Try again.",
     "mfa-failed": "That code did not match. Try again.",
+    "mfa-enrol-failed": "That code did not match. Delete the 100xPrism entry you just added to your "
+                        "authenticator app, then scan the new code below.",
 }
 APP_PAGES = ("/", "/work", "/spend", "/ai", "/machines", "/connect", "/account", "/admin/members",
              "/admin/allowlist", "/admin/audit")
@@ -474,13 +476,17 @@ def build(cfg: _config.Config | None = None, db: DB | None = None, auth: supabas
         def prepare():
             with P.db.login() as pg:
                 access = pg.execute("SELECT access FROM ledger.session_tokens(%s)", (_hash(s["token"]),)).fetchone()[0]
-            factors = supabase.identity(P.auth.user(access))["totp"]
+            user = P.auth.user(access)
+            factors = supabase.identity(user)["totp"]
             if factors:
                 return {"factor": factors[0], "qr": "", "secret": "", "enrol": "off"}
-            enrolled = P.auth.enroll(access)
+            enrolled = P.auth.enroll(access, user)
             totp = enrolled.get("totp") or {}
-            return {"factor": enrolled["id"], "qr": totp.get("qr_code", ""), "secret": totp.get("secret", ""),
-                    "enrol": "on"}
+            values = {"factor": enrolled["id"], "qr": supabase.qr_image(totp.get("qr_code", "")),
+                      "secret": totp.get("secret", ""), "enrol": "on"}
+            if request.query_params.get("m") == "mfa-failed":  # the code scanned before no longer works
+                values["message"] = MESSAGES["mfa-enrol-failed"]
+            return values
 
         try:
             values = await run(prepare)

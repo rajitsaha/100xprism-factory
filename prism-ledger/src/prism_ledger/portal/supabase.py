@@ -28,6 +28,9 @@ class AuthError(Exception):
 # the portal passes the browser's single-use token through and never verifies it a second time.
 
 
+FACTOR_NAME = "100xPrism portal"
+
+
 class Auth:
     def __init__(self, url: str, key: str, opener=None):
         self.url = url.rstrip("/") + "/auth/v1"
@@ -96,8 +99,20 @@ class Auth:
             pass  # already expired: nothing to revoke
 
     # ---- second factor (TOTP)
-    def enroll(self, access: str) -> dict:
-        return self._call("POST", "/factors", {"factor_type": "totp", "friendly_name": "100xPrism portal"}, token=access)
+    def enroll(self, access: str, user: dict) -> dict:
+        """Start a new enrolment, replacing ``user``'s unfinished ones.
+
+        Supabase refuses a second factor with the same name, even an unverified one, and never
+        shows a secret twice: without this, reloading the page or mistyping a code would fail.
+        """
+        for f in user.get("factors") or []:
+            if f.get("friendly_name") == FACTOR_NAME and f.get("status") == "unverified":
+                try:
+                    self._call("DELETE", f"/factors/{urllib.parse.quote(f['id'], safe='')}", token=access)
+                except AuthError as exc:
+                    if exc.status != 404:  # 404: already expired or replaced
+                        raise
+        return self._call("POST", "/factors", {"factor_type": "totp", "friendly_name": FACTOR_NAME}, token=access)
 
     def challenge(self, access: str, factor_id: str) -> dict:
         return self._call("POST", f"/factors/{urllib.parse.quote(factor_id, safe='')}/challenge", {}, token=access)
@@ -105,6 +120,13 @@ class Auth:
     def verify_factor(self, access: str, factor_id: str, challenge_id: str, code: str) -> dict:
         return self._call("POST", f"/factors/{urllib.parse.quote(factor_id, safe='')}/verify",
                           {"challenge_id": challenge_id, "code": code}, token=access)
+
+
+def qr_image(svg: str) -> str:
+    """An <img> source for the QR code: Supabase's API returns bare SVG markup, not a data URL."""
+    if not svg or svg.startswith("data:"):
+        return svg
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
 
 
 def _captcha(token: str | None) -> dict:

@@ -11,6 +11,7 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 ### Fixed
 
 - The portal's Vercel project deploys as a working app. The entrypoint moved to `api/index.py` with a rewrite of every path to it; a root `app.py` is not detected for a Starlette app, so the project built as an empty static site, and `vercel.json`'s function setting for `app.py` was rejected.
+- The portal's two-step sign-in page shows the authenticator QR code; Supabase returns bare SVG, which the page used as an image address. Reloading the page or mistyping a code during setup now starts a new setup instead of saying the session ended.
 
 ## [0.5.0] - 2026-12-17
 
