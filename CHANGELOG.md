@@ -11,7 +11,7 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ### Documentation
 
-- `docs/portal-connect.md`: connect machines, invite people, and fix or disconnect a machine. The prism-ledger README no longer says hourly uploads start after `login`; they need `prism-ledger service install` too.
+- `docs/portal-connect.md`: connect machines, invite people, and fix or disconnect a machine. The READMEs, runbook, configuration, design, overview, and troubleshooting docs link to it, and the configuration guide compares the places usage history can live. The prism-ledger README no longer says hourly uploads start after `login`; they need `prism-ledger service install` too.
 - The Factory and prism-ledger READMEs are now short guides to prerequisites, install, update, uninstall, and troubleshooting. The longer material moved to `docs/OVERVIEW.md` (why and how Factory works), `docs/CONFIGURATION.md` (providers, pair-loop, usage recording, Postgres and Supabase), `docs/TROUBLESHOOTING.md` (every error code with its fix), and `prism-ledger/docs/DESIGN.md`. README links are absolute, so they work on PyPI and npm.
 
 ### Fixed

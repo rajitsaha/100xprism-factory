@@ -30,13 +30,21 @@ Once per machine, from your home folder. No project needed.
 cd ~
 uv tool install 100xprism-factory          # or: npm install -g 100xprism-factory  /  pipx install 100xprism-factory
 export PATH="$HOME/.local/bin:$PATH"       # add to ~/.zshrc or ~/.bashrc
-100xprism-factory install --database sqlite
+100xprism-factory install                  # one stop: Factory, 100xPrism and prism-ledger
 100xprism-factory doctor --json            # every check should say ready
 ```
 
 `install` puts the `/factory` skill in `~/.claude/skills/factory`, creates the database, installs or updates 100xPrism and prism-ledger, and starts prism-ledger's background scanner and dashboard (http://127.0.0.1:8766/). Pass `--no-companions` to skip the companions.
 
-**Where usage history lives** (newer than 0.5.0): `install` asks whether to keep it on this machine only or in a central portal too. Either way it is collected locally first; with a portal, you sign in and it is uploaded. Pass `--local` or `--portal https://<portal>` to skip the question. See [Connect machines and people](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md).
+**Where usage history lives** (releases after 0.5.0). Usage is always collected on this machine first; with a portal, you then sign in and it is uploaded, now and every hour.
+
+| Command | Where history goes |
+|---|---|
+| `100xprism-factory install` | Asks once |
+| `100xprism-factory install --local` | This machine only |
+| `100xprism-factory install --portal https://<portal>` | This machine and a central portal shared by your machines or team |
+
+More machines, inviting people, and fixes: [Connect machines and people](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md).
 
 **Postgres instead of SQLite** (Factory runs it in Docker, or uses yours):
 

@@ -1,6 +1,8 @@
 # Deploying the prism-ledger portal
 
-The portal is the hosted dashboard from `docs/hosted-portal-prd.md`: members sign in with Google or email and
+Already have a portal? See [Connect machines and people](portal-connect.md).
+
+The portal is the hosted dashboard from [hosted-portal-prd.md](hosted-portal-prd.md): members sign in with Google or email and
 password, each member sees only their own machines' data, and admins (with two-factor sign-in) can view everyone.
 It runs on Vercel (Hobby) against the existing Supabase (Free) project. Do the steps in order; each one is safe to
 repeat.

@@ -9,12 +9,13 @@ Prerequisites: macOS or Linux, Python 3.11+, Git, the GitHub CLI (`gh auth login
 ```bash
 cd ~                                 # once per machine, from your home folder
 npm install -g 100xprism-factory@latest   # or: pipx install 100xprism-factory
-100xprism-factory install --database sqlite   # /factory skill + SQLite schema; also installs the latest 100xprism and prism-ledger
+100xprism-factory install             # one stop: /factory skill, SQLite schema, the latest 100xprism and prism-ledger
 export PATH="$HOME/.local/bin:$PATH"  # put this in your shell profile
-prism-ledger collect                 # sets up and loads the ledger database
 cd /path/to/project && 100xprism init
 100xprism-factory doctor --repo . --json
 ```
+
+After 0.5.0, `install` asks once, at a terminal, whether usage history stays on this machine (`--local`) or also goes to a central portal (`--portal https://<portal>`). Scripts and agents are never asked. See [Connect machines and people to the portal](portal-connect.md); for your own Postgres instead, see [Remote data on Supabase](CONFIGURATION.md#remote-data-on-supabase-optional).
 
 Each release is published under the same version in three places.
 

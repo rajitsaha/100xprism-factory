@@ -96,6 +96,7 @@ recorded and shown to the member on their Account page. Machines never hold a da
 only upload. Only spend, tokens, task status and dependencies are uploaded; prompts, transcripts, plan text and
 file paths stay on the machine.
 
+Connecting machines and inviting people: [docs/portal-connect.md](../../docs/portal-connect.md).
 Deploying it (Supabase Free + Vercel Hobby): [docs/portal-deploy.md](../../docs/portal-deploy.md). Design and
 security model: [docs/hosted-portal-prd.md](../../docs/hosted-portal-prd.md).
 
@@ -118,7 +119,7 @@ When `cost_source = 'unknown'`, `cost_usd` is **NULL, never 0**, and is counted 
 - **Each invocation counted once.** Invocation ids are random and unique, so a copy in another lineage or on another host is the same invocation. `factory_usage` and the dashboard count its newest copy.
 - **Never rolled back.** A stale copy (an old file or a restored backup) cannot replace a newer row: `usage.updated_at`, the usage field rank, `epics.updated_at` and `tasks.state_changed_at` only move forward. Skipped rows are reported as `rows_stale`.
 - **Token sessions stay current.** A session still present in token economics replaces its day × model rows, so re-attributed tokens are not counted twice. Sessions that disappear from the source are kept.
-- **Stable host name.** The first `collect` saves this machine's name to `~/.config/prism-ledger/host`, so renaming the machine does not file its history twice. `PRISM_LEDGER_HOST` overrides it.
+- **Stable host name.** The first `collect` saves this machine's name to `~/.config/prism-ledger/host`, so renaming the machine does not file its history twice. `PRISM_LEDGER_HOST` overrides it. Two machines of one person need different names, or their data mixes ([how to set one](../../docs/portal-connect.md#connect-a-machine)).
 
 Rows are kept per host, so several machines can write to the same database. A ledger created by an earlier release is upgraded in place by `prism-ledger migrate` (`collect` never changes the schema and stops until it is current): existing rows become the first lineage. Upgrade prism-ledger on every machine that writes to the ledger; an older `collect` stops with an `ON CONFLICT` error against the migrated schema instead of writing duplicates.
 

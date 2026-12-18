@@ -1,6 +1,6 @@
 # Connect machines and people to the portal
 
-Every machine that uses AI coding tools can send its usage to one hosted portal. A machine never holds a database password, only an upload-only token, and its data belongs to **whoever approves it**. Replace `https://<portal>` with your portal's address. To set up a portal, see [portal-deploy.md](portal-deploy.md).
+Every machine that uses AI coding tools can send its usage to one hosted portal. A machine never holds a database password, only an upload-only token, and its data belongs to **whoever approves it**. Replace `https://<portal>` with your portal's address. To run your own portal, see [Deploying the portal](portal-deploy.md).
 
 ## Connect a machine
 
@@ -68,3 +68,10 @@ tail -20 ~/.local/share/prism-ledger/collect.log     # why an upload failed
 | The request expired (10 minutes) | Run `login` again |
 
 To disconnect a machine, choose **Revoke** on the portal's **Machines** page and run `prism-ledger logout` on it. Data it already sent stays.
+
+## Related
+
+- [Factory README](../README.md) and [configuration](CONFIGURATION.md#where-usage-history-lives): the one-stop installer and where usage history can live
+- [prism-ledger README](../prism-ledger/README.md) and [design](../prism-ledger/docs/DESIGN.md#hosted-portal): what is collected, and what never leaves the machine
+- [Deploying the portal](portal-deploy.md) and its [design and security model](hosted-portal-prd.md)
+- [100xPrism](https://github.com/rajitsaha/100xprism): the AI coding workflows that Factory's installer also sets up
