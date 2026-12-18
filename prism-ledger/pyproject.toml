@@ -1,6 +1,6 @@
 [project]
 name = "prism-ledger"
-version = "0.4.2"
+version = "0.4.3"
 description = "Durable cost and audit ledger, and the integrated dashboard, for 100xprism and 100xprism-factory"
 readme = "README.md"
 license = "MIT"

@@ -271,6 +271,10 @@ svg .icon-g { stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linej
 .panel { background: var(--surface-1); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; align-self: start;
   position: sticky; top: 12px; max-height: 80vh; overflow: auto; }
 .panel h2 { font-size: 16px; margin-bottom: 6px; display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+.steps { list-style: none; margin: 8px 0 0; padding: 0; font-size: 13px; }
+.steps li { display: grid; grid-template-columns: 1fr max-content; gap: 2px 12px; padding: 8px 0 8px 10px; border-top: 1px solid var(--line); border-left: 3px solid transparent; }
+.steps li.wait { border-left-color: var(--warn); } .steps li.now { border-left-color: var(--series-1); }
+.steps .muted { grid-column: 1 / -1; } .steps .step-took { font-weight: 600; white-space: nowrap; }
 .panel .reason { white-space: normal; margin: 6px 0 10px; }
 
 /* ---------- dialogs ---------- */

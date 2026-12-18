@@ -23,7 +23,7 @@ function checklist(ctx, d) {
   ] : [
     [(m.devices || []).some(x => !x.revoked_at), html`Connect a machine: <code>prism-ledger login --portal ${ctx.origin}</code>`],
     [(m.uploads || []).some(u => u.source === "tokens"), html`Keep the scanner and uploads running: <code>prism-ledger service install</code>`],
-    [(m.uploads || []).length > 0, html`First upload: <code>prism-ledger push</code> (or wait for the hourly sync)`],
+    [(m.uploads || []).length > 0, html`First upload: <code>prism-ledger push</code> (or wait up to 5 minutes)`],
   ];
   return html`<section class="card" aria-labelledby="start-h"><h2 id="start-h">Get started</h2>
     <p class="sub">No data yet. These steps tick themselves as data arrives.</p>

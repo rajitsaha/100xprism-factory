@@ -39,7 +39,7 @@ function draw(ctx) {
     { key: "openOnly", label: "Open", num: true, render: w => f.num(w.openOnly) },
     { key: "failed", label: "Failed", num: true, render: w => w.failed ? html`<span class="pill bad">${w.failed}</span>` : "0" },
     { key: "stopped", label: "Stopped", num: true, render: w => f.num(w.stopped) },
-    { key: "updated_at", label: "Updated", render: w => f.when(w.updated_at) }];
+    { key: "active_at", label: "Last activity", render: w => f.when(w.active_at) }];
   if (ctx.scoped()) columns.push({ key: "host", label: "Owner", render: w => ctx.ownerOfHost(w.host) });
   const body = $("#work-list-body");
   setHTML(body, !(D.work || []).length ? ui.empty("No Factory epics yet.")
@@ -53,7 +53,7 @@ export default {
   filters: ["repo", "scope"],
   poll: true,
   mount(ctx) {
-    ctx.store.sorts ||= { work: { key: "updated_at", dir: -1 } };
+    ctx.store.sorts ||= { work: { key: "active_at", dir: -1 } };
     setHTML(ctx.view, html`<div class="page-head"><div><h1>Work</h1><p class="sub">Every Factory epic with its tasks by state. Open an epic for its task graph.</p></div></div>
       ${raw(ui.card({ id: "work-list", title: "Epics", tools: html`<label class="inline"><span class="sr-only">Filter epics</span>
         <input type="search" id="work-q" placeholder="Filter epics…" value="${ctx.store.q || ""}" data-key="work-q"></label>

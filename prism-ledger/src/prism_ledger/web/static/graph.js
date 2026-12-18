@@ -3,6 +3,7 @@
 const v = new URL(import.meta.url).search;
 const { html, raw, svg, uniqueId } = await import(`./dom.js${v}`);
 const L = await import(`./graph-layout.js${v}`);
+const f = await import(`./format.js${v}`);
 
 export const LABELS = ["Passed", "Failed", "Running", "Waiting", "Draft", "Stopped", "Retired"];
 export const stClass = label => "st-" + (LABELS.includes(label) ? label.toLowerCase() : "unknown");
@@ -21,6 +22,12 @@ const iconPaths = label => ICONS[label] || ["M6 1.2a4.8 4.8 0 1 0 0.01 0Z"];
 
 /** The status icon as markup, for legends, lists and the details panel. */
 export const statusIcon = label => html`<svg class="status-icon" viewBox="0 0 12 12" aria-hidden="true" focusable="false"><g class="icon-g ${stClass(label)}">${raw(iconPaths(label).map(d => html`<path d="${d}"></path>`))}</g></svg>`;
+
+/** A task's status with how long it has been there: "Running · 12 min", "Waiting · 41 min, slow". */
+export function timedStatus(n, now = Date.now()) {
+  const time = f.elapsed(L.since(n), now);
+  return `${n.label || n.state || ""}${time ? ` · ${time}${L.isSlow(n, now) ? ", slow" : ""}` : ""}`;
+}
 
 function edgePath(e) {
   const p = e.points;
@@ -78,7 +85,7 @@ export function drawGraph(host, opts) {
     const icon = svg("g", { class: `icon-g ${stClass(n.label)}`, transform: `translate(${p.x + 13},${p.y + 10})` }, g);
     for (const d of iconPaths(n.label)) svg("path", { d }, icon);
     svg("text", { x: p.x + 31, y: p.y + 20, class: "id" }, g).textContent = n.task;
-    svg("text", { x: p.x + W - 10, y: p.y + 20, "text-anchor": "end", class: `status ${stClass(n.label)}` }, g).textContent = n.label || n.state || "";
+    svg("text", { x: p.x + W - 10, y: p.y + 20, "text-anchor": "end", class: `status ${stClass(n.label)}`, "data-timer": task }, g).textContent = timedStatus(n);
     L.wrapTitle(n.title, 32, 2).forEach((line, i) => {
       svg("text", { x: p.x + 13, y: p.y + 40 + i * 15, class: "title" }, g).textContent = line;
     });

@@ -33,14 +33,14 @@ chmod 600 ~/.config/prism-ledger/.env
 prism-ledger sources                         # confirm which Factory database and token file are read
 prism-ledger migrate                         # creates schema `ledger`
 prism-ledger collect                         # first upload; safe to repeat
-prism-ledger service install                 # adds the hourly collection
+prism-ledger service install                 # adds the 5-minute collection
 ```
 
 **Or connect to a hosted portal** (no database password on this machine):
 
 ```bash
 prism-ledger login --portal https://<portal>.vercel.app     # approve in the browser
-prism-ledger service install                                # adds the hourly upload; run it after login
+prism-ledger service install                                # adds the 5-minute upload; run it after login
 ```
 
 More machines, machine names, Linux, and inviting people: [Connect machines and people](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md).
@@ -58,7 +58,7 @@ Upgrade every machine that writes to the same ledger. If `collect` then says the
 
 ```bash
 prism-ledger logout                          # if connected to a portal; also revoke the machine on its Machines page
-prism-ledger service remove                  # stops and deletes the scanner, dashboard, and hourly jobs
+prism-ledger service remove                  # stops and deletes the scanner, dashboard, and collection jobs
 uv tool uninstall prism-ledger               # or: pipx uninstall prism-ledger
 rm -rf ~/.local/share/prism-ledger ~/.config/prism-ledger   # optional: scanner history, snapshots, logs, ledger URL
 ```
@@ -81,13 +81,13 @@ tail -50 ~/.local/share/prism-ledger/collect.log   # also dashboard.log, scanner
 | `The ledger's schema is at version N; this prism-ledger needs M` | Upgraded package, old schema | `prism-ledger migrate` with the owner's URL (see Update) |
 | `The ledger has no owner yet` | Schema migrated for the portal, first admin not signed in yet | Finish `migrate` as its message says, or sign in to the portal as the admin |
 | `ON CONFLICT` error from `collect` | An older prism-ledger writing to an upgraded ledger | Upgrade prism-ledger on that machine |
-| `Factory uses an external Postgres database, but FACTORY_DATABASE_URL is not set` | The hourly job cannot see your shell's variables | Add `FACTORY_DATABASE_URL=…` to `~/.config/prism-ledger/.env` |
+| `Factory uses an external Postgres database, but FACTORY_DATABASE_URL is not set` | The collection job cannot see your shell's variables | Add `FACTORY_DATABASE_URL=…` to `~/.config/prism-ledger/.env` |
 | `Dashboard port 8766 is already in use` | Another program holds the port | `prism-ledger service install --port 8767`, or stop the other program |
 | Dashboard says "Postgres unavailable …; showing this machine's local data" | The ledger is unreachable, so the page uses local data | Fix the ledger connection (above); the page recovers on the next refresh |
 | `The portal no longer accepts this machine's token` | Token revoked or expired | `prism-ledger login --portal URL` again |
 | `prism-ledger portal needs the portal extra` | Running the portal locally without its dependencies | `uv tool install 'prism-ledger[portal]'` |
 
-A failed collection commits nothing and is retried on the next hourly run, so no data is lost.
+A failed collection commits nothing and is retried on the next run, so no data is lost.
 
 ## Documentation
 

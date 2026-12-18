@@ -62,6 +62,18 @@ export function ago(v, now = Date.now()) {
   return `${Math.round(s / 86400)} days ago`;
 }
 
+/** How long something has lasted: "<1 min", "12 min", "1 h 5 min", "3 days". "" when the start is unknown. */
+export function elapsed(v, now = Date.now()) {
+  if (now == null) now = Date.now();
+  const d = toDate(v);
+  if (!d) return "";
+  const min = Math.max(0, Math.floor((now - d.getTime()) / 6e4));
+  if (min < 1) return "<1 min";
+  if (min < 60) return `${min} min`;
+  if (min < 48 * 60) return `${Math.floor(min / 60)} h${min % 60 ? ` ${min % 60} min` : ""}`;
+  return `${Math.floor(min / 1440)} days`;
+}
+
 export const hoursSince = (v, now = Date.now()) => { const d = toDate(v); return d ? (now - d.getTime()) / 36e5 : Infinity; };
 
 const TOOLS = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", pi: "Pi", antigravity: "Antigravity" };

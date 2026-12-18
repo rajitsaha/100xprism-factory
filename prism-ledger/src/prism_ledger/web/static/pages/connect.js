@@ -103,7 +103,7 @@ export default {
           <li>On the machine, install prism-ledger (needs Python 3.11+ and uv):<pre class="cmd"><code>uv tool install --upgrade prism-ledger</code></pre></li>
           <li>Connect it. A browser opens this page: check the machine name and code, then approve.<pre class="cmd"><code>prism-ledger login --portal ${ctx.origin}</code></pre>
             No browser on that machine? Add <code>--device-code</code> and type the code it prints here.</li>
-          <li>Turn on scanning and hourly uploads:<pre class="cmd"><code>prism-ledger service install</code></pre></li></ol>
+          <li>Turn on scanning and regular uploads:<pre class="cmd"><code>prism-ledger service install</code></pre></li></ol>
           <p>Each of your machines needs its own name. <a href="https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md" target="_blank" rel="noopener noreferrer">Full guide</a>: names, Linux, inviting people, disconnecting.</p>` }))}
       </div>`);
   },
