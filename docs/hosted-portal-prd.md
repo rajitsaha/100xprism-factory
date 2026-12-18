@@ -175,7 +175,7 @@ browser: GET pages + /api/* (cookie + CSRF)     ───▶   verify session �
   - Every POST checks a CSRF token and `Origin`.
 - **Headers:**
   - CSP: `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types prism`;
-  - also HSTS, `Referrer-Policy: no-referrer` and `nosniff`.
+  - also HSTS, `Referrer-Policy: same-origin` (`no-referrer` makes browsers send `Origin: null` on form posts, which the same-origin check refuses) and `nosniff`.
 - **Front end:** no build step, shipped as package data under `prism_ledger/web/`.
   - Server-rendered `signin.html` and `pending.html` with no JavaScript.
   - An `app.html` shell plus ES modules: `api.js` (state machine), `dom.js` (an `html` tagged template that escapes by default; `safeGithubUrl`), `format.js`, `charts.js`, `graph-layout.js` (pure functions), `graph.js` and `pages/*`.
