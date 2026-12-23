@@ -50,6 +50,15 @@ def main(argv=None) -> int:
     sub.add_parser("price", help="Price token usage read as JSON from stdin (list prices)", add_help=False)
     sub.add_parser("scan", help="Scan local AI tool logs (Claude Code, Codex, Cursor, Pi) into the token database",
                    add_help=False)
+    sub.add_parser("run-cost", help="Cost and models of a 100xprism pair-loop run, read as JSON from stdin")
+    tk = sub.add_parser("tokens", help="Tokens and sessions per AI tool on this machine")
+    tk.add_argument("--json", action="store_true")
+    tk.add_argument("--tool", choices=("claude-code", "codex", "cursor", "antigravity", "pi"), help="Only this tool")
+    vl = sub.add_parser("value", help="What a directory shipped: commits, merged PRs, releases, changed lines")
+    vl.add_argument("directory", nargs="?", default=".")
+    vl.add_argument("--since", metavar="YYYY-MM-DD")
+    vl.add_argument("--until", metavar="YYYY-MM-DD")
+    vl.add_argument("--json", action="store_true")
     lg = sub.add_parser("login", help="Connect this machine to the hosted portal (upload-only token, approved in the browser)")
     lg.add_argument("--portal", required=True, help="The portal's address, e.g. https://example.vercel.app")
     lg.add_argument("--device-code", action="store_true",
@@ -107,6 +116,31 @@ def main(argv=None) -> int:
         print(json.dumps({"factory": factory, "factory_error": error,
                           "tokens": str(c.tokens_db()), "tokens_exists": c.tokens_db().exists(),
                           "host": c.host()}, indent=2))
+    elif a.cmd == "run-cost":
+        from . import reports
+        try:
+            manifest = json.load(sys.stdin)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("rounds"), list):
+                raise ValueError("no rounds")
+            print(json.dumps(reports.run_cost(manifest, reports.fresh_summaries())))
+        except reports.ScanError as exc:
+            sys.exit(f"prism-ledger run-cost: {exc}")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            sys.exit(f"prism-ledger run-cost: invalid request ({type(exc).__name__})")
+    elif a.cmd == "tokens":
+        from . import reports
+        try:
+            out = reports.usage(reports.fresh_summaries(), a.tool)
+        except reports.ScanError as exc:
+            sys.exit(f"prism-ledger tokens: {exc}")
+        print(json.dumps(out, sort_keys=True) if a.json else reports.usage_text(out))
+    elif a.cmd == "value":
+        from . import shipped
+        try:
+            out = shipped.report(a.directory, a.since, a.until)
+        except ValueError as exc:
+            sys.exit(f"prism-ledger value: {exc}")
+        print(json.dumps(out) if a.json else shipped.text(out))
     elif a.cmd == "service":
         from . import service
         out = service.install(a.port) if a.action == "install" else getattr(service, a.action)()

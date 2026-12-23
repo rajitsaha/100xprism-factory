@@ -45,6 +45,29 @@ prism-ledger service install                                # adds the 5-minute 
 
 More machines, machine names, Linux, and inviting people: [Connect machines and people](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-connect.md).
 
+## Use
+
+```bash
+prism-ledger dashboard --open                # or http://127.0.0.1:8766/ once the service runs
+prism-ledger tokens                          # tokens and sessions per AI tool; --json, --tool codex
+prism-ledger value ~/code/my-app             # what a folder shipped: commits, merged PRs, releases, changed lines
+prism-ledger scan --verify-history           # check all kept history now
+prism-ledger scan --enable-content-search    # search your prompts on the dashboard; off by default
+```
+
+The dashboard has four pages, and every figure has an ⓘ that says how it is calculated:
+
+| Page | Shows |
+|---|---|
+| **Overview** | Total spend, split into Factory and your own AI sessions; failed tasks; models without a price |
+| **Work** | Each Factory epic with its progress, task graph and spend per task |
+| **Spend** | Factory spend per day, model and task, with links to each issue and PR |
+| **AI sessions** | Spend per day by model, token purpose, main agent and sub-agents, projects, sessions, skills, context size, recommendations, search |
+
+Costs are estimates at list prices, not your invoice. A model without a listed price stays unpriced and is counted as such, never shown as $0.
+
+`100xprism tokens`, `100xprism value` and the `/pair-loop` spending limit in [100xPrism](https://github.com/rajitsaha/100xprism) use these commands, and Factory uses the same price table. `tokens` and `value` need prism-ledger 0.5.0 or later.
+
 ## Update
 
 ```bash
@@ -53,6 +76,8 @@ prism-ledger service install                 # restarts the jobs on the new code
 ```
 
 Upgrade every machine that writes to the same ledger. If `collect` then says the schema is behind, run `prism-ledger migrate` with the database owner's URL. Read its notes in the [changelog](https://github.com/rajitsaha/100xprism-factory/blob/main/CHANGELOG.md) first: since 0.4.0 it also removes file paths and session ids already stored, and sets up portal ownership.
+
+**Coming from 100xPrism 3.5 or 3.6?** Their background collector is gone in later releases. The first `prism-ledger scan` imports the history it left in `~/.100xprism/token-economics/`. Install prism-ledger soon after updating: nothing collects usage in between.
 
 ## Uninstall
 
@@ -85,6 +110,7 @@ tail -50 ~/.local/share/prism-ledger/collect.log   # also dashboard.log, scanner
 | `Dashboard port 8766 is already in use` | Another program holds the port | `prism-ledger service install --port 8767`, or stop the other program |
 | Dashboard says "Postgres unavailable …; showing this machine's local data" | The ledger is unreachable, so the page uses local data | Fix the ledger connection (above); the page recovers on the next refresh |
 | `The portal no longer accepts this machine's token` | Token revoked or expired | `prism-ledger login --portal URL` again |
+| `100xprism tokens` or `value` fails with `invalid choice` | prism-ledger 0.4.3 or older | `uv tool install --upgrade prism-ledger` |
 | `prism-ledger portal needs the portal extra` | Running the portal locally without its dependencies | `uv tool install 'prism-ledger[portal]'` |
 
 A failed collection commits nothing and is retried on the next run, so no data is lost.

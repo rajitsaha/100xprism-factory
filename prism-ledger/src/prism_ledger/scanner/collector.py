@@ -544,13 +544,13 @@ def legacy_database():
 
 
 @contextmanager
-def collector_lock(root):
+def collector_lock(root,wait=False):
     lock=Path(root)/'collector.lock'
     if lock.is_symlink(): raise ValueError('collector lock is a symlink')
     fd=os.open(lock,os.O_RDWR|os.O_CREAT,0o600)
     os.fchmod(fd,0o600)
     try:
-        try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try: fcntl.flock(fd,fcntl.LOCK_EX|(0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
             yield False
             return
@@ -592,6 +592,7 @@ def main(argv=None):
     group.add_argument('--enable-content-search',action='store_true',help='Index prompt and reply text for local search')
     group.add_argument('--disable-content-search',action='store_true',help='Stop indexing and scrub indexed text')
     parser.add_argument('--import-from',default=None,help=argparse.SUPPRESS)
+    parser.add_argument('--wait',action='store_true',help='Wait for a scan in progress, then scan, instead of leaving it to that one')
     args=parser.parse_args(argv)
     raw_root=Path(args.root).absolute()
     if raw_root.is_symlink(): raise ValueError('scanner root is a symlink')
@@ -599,7 +600,7 @@ def main(argv=None):
     root=raw_root.resolve()
     os.chmod(root,0o700)
     db=database(root)
-    with collector_lock(root) as acquired:
+    with collector_lock(root,args.wait) as acquired:
         if not acquired: return 0
         imported=import_legacy(db,Path(args.import_from) if args.import_from else legacy_database())
         if args.enable_content_search or args.disable_content_search:

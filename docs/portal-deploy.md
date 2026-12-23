@@ -78,7 +78,7 @@ On each machine:
 
 ```bash
 prism-ledger login --portal https://<project>.vercel.app   # approve in the browser
-prism-ledger service install                               # hourly uploads from now on
+prism-ledger service install                               # uploads every 5 minutes from now on
 ```
 
 More machines, machines without a browser, and inviting people: [portal-connect.md](portal-connect.md).

@@ -34,13 +34,13 @@ The scanner used to run inside 100xprism (`com.100xprism.token-economics`). On i
 
 ## Scanner
 
-`prism-ledger scan [--verify-history] [--enable-content-search | --disable-content-search]`
+`prism-ledger scan [--verify-history] [--wait] [--enable-content-search | --disable-content-search]`
 
 - Reads `~/.claude/projects`, `~/.codex/sessions`, `~/.cursor/projects`, `~/.gemini/antigravity` and `~/.pi/agent/sessions` read-only, and never follows links out of them.
 - Each run parses only bytes appended since the last committed checkpoint, and verifies retained history in bounded integrity passes (32 MiB per run); `--verify-history` checks all of it now.
 - Claude Code usage is counted once per API response, and Codex sub-agent threads count toward their session.
 - Content search is off unless you turn it on; `--disable-content-search` drops the index and scrubs the file.
-- One scan at a time: a second one exits without work. Errors are logged by class only, never with log text.
+- One scan at a time: a second one exits without work, or waits its turn with `--wait`. Errors are logged by class only, never with log text.
 
 ## Pricing
 
@@ -48,6 +48,16 @@ The scanner used to run inside 100xprism (`com.100xprism.token-economics`). On i
 
 - `{"sessions": [{"tokens": {"input": …, "output": …, "cache_read": …, "cache_write": …}, "model": "…"}]}` returns one decimal string per session, or `null` for a model with no listed price.
 - `{"usage": {Codex turn counters}, "model": "…"}` returns the turn's token buckets and its estimate.
+
+## Reports for other tools
+
+100xprism has no log parser or price table of its own; it asks these commands. Each reads only this machine.
+
+- `prism-ledger run-cost` reads a pair-loop run (100xprism's `~/.100xprism/handoff-runs/<run>.json`) from stdin, scans, and prints its cost as `{"total", "coder", "reviewer", "fallback_tokens", "sessions"}`. `sessions` gives each session's cost and main model, which pair-loop uses to refuse a review by the coder's own model. A session that spans several rounds is counted once. A model with no listed price is charged at the fallback rate and counted in `fallback_tokens`, so it cannot slip under a spending cap; everywhere else such a model stays unpriced.
+- `prism-ledger tokens [--json] [--tool T]` scans, then prints tokens and sessions per AI tool.
+- `prism-ledger value [DIR] [--since D] [--until D] [--json]` prints what a directory shipped: commits, merged PRs, releases and changed lines from git, or the number of modified files without git.
+
+If the scan fails, `run-cost` and `tokens` exit with an error instead of printing old numbers.
 
 ## Dashboard
 
@@ -83,6 +93,7 @@ Every page filters by 7, 30 or 90 days or all time, and by repository, in light 
 | `portal [--port 8800]` | Runs the hosted portal locally (needs `prism-ledger[portal]`) |
 | `service install\|restart\|status\|remove` | Manages the background jobs (see Background services) |
 | `price` | Prices token usage read as JSON from stdin (see Pricing) |
+| `run-cost`, `tokens`, `value` | Cost of a pair-loop run, tokens per AI tool, and what a directory shipped (see Reports for other tools) |
 | `snapshot [--keep 60] [--force]` | Saves a daily copy of both SQLite files |
 | `report [--limit 20]` | Prints spend per task |
 | `dashboard [--port 8766] [--wait-for-port]` | Serves the interactive dashboard |
