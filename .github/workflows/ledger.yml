@@ -1,0 +1,37 @@
+name: ledger
+
+# Pull requests only: release-ledger.yml runs the Python tests again before it publishes.
+on:
+  pull_request:
+    paths:
+      - "prism-ledger/**"
+      - "!prism-ledger/**.md"
+      - ".github/workflows/ledger.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ledger-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ledger:
+    name: prism-ledger
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: prism-ledger
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Tests, including Postgres parity (Docker)
+        run: |
+          docker pull -q postgres:16-alpine
+          python -m pip install -q pytest pytest-xdist httpx '.[portal]'
+          python -m pytest -q -n auto tests
+      - name: Front-end tests (node)
+        run: node --test tests/js/*.test.mjs
