@@ -6,7 +6,7 @@ non-alphanumeric character of its path with "-", so the scanner walks $HOME once
 (``scan_home``) to build the reverse index. ``load_store`` reads 100xprism's old
 ~/.100xprism/value.json once, as a hint only; it is never written.
 
-Delivery value (git commits, PRs and releases per project) moves with the dashboard.
+What a project shipped (commits, PRs, releases) is in ``prism_ledger.shipped``.
 """
 import json
 import os
@@ -112,9 +112,7 @@ def resolve_real_dir(mangled_dirname, root="/"):
     return cur if os.path.isdir(cur) else None
 
 
-# ----------------------------------------------------------------- git value
-
-# ----------------------------------------------------------------- fs fallback + snapshot + cache
+# ----------------------------------------------------------------- discovery
 
 _SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__",
               "dist", "build", ".next", ".cache"}

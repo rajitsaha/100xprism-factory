@@ -4,6 +4,11 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 
 ## [Unreleased]
 
+### prism-ledger (next release)
+
+- `prism-ledger run-cost`, `tokens` and `value` report the cost of a 100xprism pair-loop run, tokens per AI tool, and what a directory shipped. 100xprism asks for these instead of keeping its own copy of the scanner, the price table and the dashboard.
+- `prism-ledger scan --wait` scans after a scan already in progress instead of leaving the work to it.
+
 ### Released separately (prism-ledger 0.4.3)
 
 - The epic page shows how long each task has been running, waiting, failed, or stopped, in the graph, the list, and the details panel. Sessions and CI that last more than 30 minutes are marked slow.
