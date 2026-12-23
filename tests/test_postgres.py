@@ -229,10 +229,11 @@ class ManagedPostgresTests(IsolatedTestCase):
 
     def test_reuse_a_configured_server_without_starting_containers(self):
         other = self.tmp / "other-state"
-        before = subprocess.run(["docker", "ps", "-q"], capture_output=True, text=True).stdout.split()
         report = pg.provision(state_root=other, url=self.url)
-        after = subprocess.run(["docker", "ps", "-q"], capture_output=True, text=True).stdout.split()
-        self.assertEqual((report["managed"], sorted(before)), (False, sorted(after)))
+        # Only the container this state root would own: other tests start and stop theirs meanwhile.
+        started = subprocess.run(["docker", "ps", "-aq", "--filter", f"name={pg.project_name(other)}"],
+                                 capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual((report["managed"], started), (False, []))
         self.assertFalse((other / "postgres").exists())
         self.assertIn("***", report["url"])
 
