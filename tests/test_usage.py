@@ -6,7 +6,7 @@ import json
 import unittest
 from decimal import Decimal
 
-from support import REAL_PRICE_COMMANDS, IsolatedTestCase
+from support import REAL_PRICE_COMMAND, IsolatedTestCase
 from test_plan import ORIGIN, REPO, sample
 
 from prism_factory import usage
@@ -340,7 +340,7 @@ class HostileTelemetryTests(UsageTestCase):
 
 
 class SharedPriceSourceTests(unittest.TestCase):
-    """Factory prices through prism-ledger, then an older 100xprism, then its own snapshot."""
+    """Factory prices through the installed prism-ledger, else with the same table as built in."""
 
     def setUp(self):
         import os
@@ -351,7 +351,7 @@ class SharedPriceSourceTests(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"PATH": f"{self.bin}:/usr/bin:/bin"})
         patcher.start()
         self.addCleanup(patcher.stop)
-        commands = mock.patch.object(usage, "PRICE_COMMANDS", REAL_PRICE_COMMANDS)
+        commands = mock.patch.object(usage, "PRICE_COMMAND", REAL_PRICE_COMMAND)
         commands.start()
         self.addCleanup(commands.stop)
 
@@ -363,19 +363,14 @@ class SharedPriceSourceTests(unittest.TestCase):
             fh.write("#!/bin/sh\n" + script + "\n")
         os.chmod(path, 0o755)
 
-    def test_prefers_prism_ledger_then_100xprism_then_the_snapshot(self):
-        fallback = lambda: "snapshot"  # noqa: E731
-        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), "snapshot")
-        self.tool("100xprism", 'cat >/dev/null; [ "$1" = usage-economics ] && echo \'["from-100xprism"]\'')
-        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), ["from-100xprism"])
-        # An older prism-ledger without the command exits non-zero: the next source answers.
-        self.tool("prism-ledger", "cat >/dev/null; exit 2")
-        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), ["from-100xprism"])
+    def test_prefers_the_installed_prism_ledger_and_falls_back_to_the_built_in_table(self):
+        request = {"sessions": [{"tokens": {"input": 1_000_000}, "model": "claude-opus-5-5"}]}
+        self.assertEqual(usage._shared_economics(request), ["4.0"])  # not installed
         self.tool("prism-ledger", 'cat >/dev/null; [ "$1" = price ] && echo \'["from-ledger"]\'')
-        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), ["from-ledger"])
-        self.tool("prism-ledger", "cat >/dev/null; echo not-json")
-        self.tool("100xprism", "cat >/dev/null; exit 1")
-        self.assertEqual(usage._shared_economics({"sessions": []}, fallback), "snapshot")
+        self.assertEqual(usage._shared_economics(request), ["from-ledger"])
+        for broken in ("exit 2", "echo not-json"):  # an older release without the command; a broken install
+            self.tool("prism-ledger", "cat >/dev/null; " + broken)
+            self.assertEqual(usage._shared_economics(request), ["4.0"])
 
 
 if __name__ == "__main__":

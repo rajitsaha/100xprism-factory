@@ -4,4 +4,8 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    # One pull request for all of them, so CI runs once.
+    groups:
+      actions:
+        patterns: ["*"]

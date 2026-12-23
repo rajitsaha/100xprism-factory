@@ -391,25 +391,23 @@ def display_usd(value: str | None) -> str:
     return f"${Decimal(value).quantize(Decimal('0.01'))}"
 
 
-# Where the shared price table lives, newest first: prism-ledger owns it now; older
-# installs still have it in 100xprism. Standalone Factory uses its vendored snapshot.
-PRICE_COMMANDS = (("prism-ledger", "price"), ("100xprism", "usage-economics"))
+# prism-ledger owns the price table and is updated more often than Factory, so ask it first.
+# ``_prism_pricing`` is that same file (a link into prism-ledger/), as it was when Factory was built.
+PRICE_COMMAND: tuple[str, ...] = ("prism-ledger", "price")
 
 
-def _shared_economics(payload: dict, fallback):
-    for name, command in PRICE_COMMANDS:
-        companion = shutil.which(name)
-        if not companion:
-            continue
+def _shared_economics(payload: dict):
+    companion = shutil.which(PRICE_COMMAND[0]) if PRICE_COMMAND else None
+    if companion:
         try:
             result = subprocess.run(
-                [companion, command], input=json.dumps(payload),
+                [companion, *PRICE_COMMAND[1:]], input=json.dumps(payload),
                 capture_output=True, text=True, timeout=5, check=True,
             )
             return json.loads(result.stdout)
         except (OSError, ValueError, subprocess.SubprocessError):
-            continue  # an older release without the command: try the next source
-    return fallback()
+            pass  # an older release without the command, or a broken install
+    return _prism_pricing.answer(payload)
 
 
 def _estimate_batch(rows: list[dict], model: str) -> list:
@@ -417,12 +415,7 @@ def _estimate_batch(rows: list[dict], model: str) -> list:
         return []
     buckets = [dict(zip(_prism_pricing.TOKEN_KEYS, (row.get(field, "0") for field in TOKEN_FIELDS), strict=True))
                for row in rows]
-
-    def standalone():
-        prices = [_prism_pricing.cost_of_decimal(tokens, model, allow_fallback=False) for tokens in buckets]
-        return [str(price) if price is not None else None for price in prices]
-
-    return _shared_economics({"sessions": [{"tokens": tokens, "model": model} for tokens in buckets]}, standalone)
+    return _shared_economics({"sessions": [{"tokens": tokens, "model": model} for tokens in buckets]})
 
 
 def estimate_usage(fields: dict, model: str | None) -> str | None:
@@ -441,8 +434,7 @@ def parse_codex_result(text: str, model: str | None = None) -> dict | None:
         if not isinstance(event, dict) or event.get("type") != "turn.completed":
             continue
         counters = event.get("usage")
-        result = _shared_economics({"usage": counters, "model": model},
-                                   lambda: _prism_pricing.codex_turn_economics(counters, model))
+        result = _shared_economics({"usage": counters, "model": model})
         if result is None:
             continue
         tokens = result["tokens"]

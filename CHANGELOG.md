@@ -21,6 +21,15 @@ All notable changes to 100xPrism Factory are recorded here. Versions follow [sem
 - The portal's forms work in browsers: two-step sign-in, password sign-in, sign-up, password reset, and sign-out. The pages' `no-referrer` policy made browsers send `Origin: null`, which the portal refuses, so a correct code led back to the sign-in page. Signing out now also ends the session on the server.
 - The portal answers faster: it runs in the region next to its database (`regions` in `vercel.json`), reuses database connections between requests, and lets Vercel's edge cache its scripts and styles.
 
+### Changed
+
+- Factory prices usage with prism-ledger's table only. `_prism_pricing.py` is now a link to it instead of a copy of 100xprism's, so there is one place to edit prices, and `scripts/sync_prism_pricing.py` is gone. Factory no longer asks an older `100xprism usage-economics`; without prism-ledger it uses the table it was built with.
+
+### Fixed
+
+- The managed Postgres container starts again after a reboot (`restart: unless-stopped`). It stayed stopped, so Factory and prism-ledger's collection failed until someone started it. Run `100xprism-factory install` once to apply this; the data volume is kept.
+- The overview says which skills and hooks a worker uses: those committed to the repository, not the ones in your `~/.claude`.
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

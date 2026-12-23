@@ -235,6 +235,8 @@ def compose_yaml(project: str, port: int, image: str = PG_IMAGE) -> str:
         "  db:\n"
         f"    image: {image}\n"
         f"    container_name: {project}-db\n"
+        # Factory and its collectors need the database after a reboot too, without rerunning `install`.
+        "    restart: unless-stopped\n"
         "    environment:\n"
         "      POSTGRES_USER: factory\n"
         "      POSTGRES_DB: factory\n"

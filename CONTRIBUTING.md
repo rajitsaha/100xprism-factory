@@ -28,7 +28,8 @@ Save a draft, then use its actual IDs with `/factory-dev <epic ID>` and `/factor
 Run from the repo root:
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 scripts/run_tests.py              # everything, test modules in parallel: about a minute
+python3 scripts/run_tests.py test_plan    # one module
 ```
 
 The automated suite runs with a temporary home, disposable Git fixtures, a scripted stand-in for Claude sessions, and a fake GitHub. The offline suite uses a stub Docker readiness check. The sandbox enforcement tests run under the real OS sandbox (Seatbelt on macOS, bubblewrap on Linux CI). The dashboard UI logic runs under `node --test` when Node is installed. The PostgreSQL tests and the real Docker staging drill run when psycopg, Docker, and the local `postgres:16-alpine` image are present. The manual Claude smoke test requires a running engine. The separate Claude Code smoke test verifies that the project skill can load, invoke the checkout, and reopen its saved draft.

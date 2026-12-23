@@ -5,6 +5,8 @@ parallel = true
 
 [report]
 include = src/*
+# A link into prism-ledger/, whose suite tests it.
+omit = src/prism_factory/_prism_pricing.py
 show_missing = true
 skip_covered = true
 exclude_lines =
