@@ -87,6 +87,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(pg.redact_url("postgresql://u:secret@h:5/db"), "postgresql://u:***@h:5/db")
         self.assertIn("pg_isready", pg.compose_yaml("p", 1))
         self.assertIn('"127.0.0.1:1:5432"', pg.compose_yaml("p", 1))
+        self.assertIn("    restart: unless-stopped\n", pg.compose_yaml("p", 1))
 
 
 class ProvisioningErrorTests(IsolatedTestCase):

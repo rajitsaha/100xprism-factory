@@ -4,6 +4,8 @@ FROM python:3.12-slim AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
+# src/prism_factory/_prism_pricing.py links to this file.
+COPY prism-ledger/src/prism_ledger/scanner/pricing.py ./prism-ledger/src/prism_ledger/scanner/pricing.py
 RUN pip install --no-cache-dir build \
     && python -m build --wheel --outdir /dist
 

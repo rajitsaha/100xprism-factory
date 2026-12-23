@@ -3,6 +3,7 @@
 !README.md
 !LICENSE
 !src
+!prism-ledger/src/prism_ledger/scanner/pricing.py
 **/__pycache__
 **/*.pyc
 **/*.egg-info
