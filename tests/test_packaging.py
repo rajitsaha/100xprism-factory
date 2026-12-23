@@ -32,6 +32,11 @@ class VersionTests(unittest.TestCase):
         self.assertTrue((ROOT / package["bin"]["100xprism-factory"]).is_file())
         self.assertTrue(os.access(BIN, os.X_OK))
 
+    def test_the_price_table_is_prism_ledgers_file_not_a_copy(self):
+        ours = ROOT / "src" / "prism_factory" / "_prism_pricing.py"
+        self.assertTrue(ours.is_symlink())
+        self.assertEqual(ours.resolve(), (ROOT / "prism-ledger/src/prism_ledger/scanner/pricing.py").resolve())
+
 
 @unittest.skipUnless(NODE, "node is required for the npm launcher tests")
 class LauncherTests(IsolatedTestCase):

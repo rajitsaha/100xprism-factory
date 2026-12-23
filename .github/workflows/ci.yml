@@ -1,86 +1,57 @@
 name: ci
 
+# prism-ledger has its own workflow (ledger.yml). The patterns are applied in order: run for
+# everything except docs, prism-ledger and other workflows, but do run for the price table,
+# which Factory links to.
 on:
   pull_request:
+    paths: &paths
+      - "**"
+      - "!*.md"
+      - "!docs/**"
+      - "!prism-ledger/**"
+      - "prism-ledger/src/prism_ledger/scanner/pricing.py"
+      - "!.github/**"
+      - ".github/workflows/ci.yml"
   push:
     branches: [main]
+    paths: *paths
 
 permissions:
   contents: read
 
+# A new push to a pull request replaces the run in progress. Runs on main always finish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The two jobs cover both sandboxes (bubblewrap, sandbox-exec) and both ends of the supported
+# setup: the oldest Python with every optional part, and a newer one with none.
 jobs:
-  test:
-    name: test (${{ matrix.os }}, py${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ["3.11", "3.12"]
+  linux:
+    name: linux (py3.11, Postgres, packaging)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
-      - name: Enable the bubblewrap sandbox (Linux)
-        if: runner.os == 'Linux'
+          python-version: "3.11"
+      - name: Enable the bubblewrap sandbox
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bubblewrap
           # Ubuntu 24.04 restricts unprivileged user namespaces, which bwrap needs.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --ro-bind / / --dev /dev true && echo "bubblewrap ready"
-      - name: Unit tests
-        # A hung test once left macOS jobs cancelled with no log. After 10 minutes (a full run
-        # takes about 6), dump every thread's stack and fail, so the log names the test.
-        run: >-
-          PYTHONPATH=src python -c "import faulthandler, unittest;
-          faulthandler.dump_traceback_later(600, exit=True);
-          unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '-p', 'test_*.py', '-v'])"
-
-  postgres:
-    name: postgres backend
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install the optional driver and the pinned image
+      - name: Install the optional Postgres driver and the pinned image
         run: |
-          python -m pip install 'psycopg[binary]>=3.1'
-          docker pull postgres:16-alpine
-          docker compose version
-      - name: PostgreSQL provisioning and the shared draft tests
-        run: PYTHONPATH=src:tests python -m unittest test_postgres test_plan -v
-
-  ledger:
-    name: prism-ledger
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Tests, including Postgres parity (Docker)
-        working-directory: prism-ledger
-        run: |
+          python -m pip install -q 'psycopg[binary]>=3.1'
           docker pull -q postgres:16-alpine
-          python -m pip install pytest httpx '.[portal]'
-          python -m pytest -q tests
-      - name: Front-end tests (node)
-        working-directory: prism-ledger
-        run: node --test tests/js/*.test.mjs
-
-  package:
-    name: package smoke
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
+      - name: Tests
+        run: python scripts/run_tests.py
       - name: Install from a built wheel and run outside the checkout
+        if: ${{ !cancelled() }}
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel --outdir "$RUNNER_TEMP/dist"
@@ -94,6 +65,7 @@ jobs:
           test -f "$HOME/.claude/skills/factory/SKILL.md"
           grep -q "100xprism-factory $("$RUNNER_TEMP/venv/bin/python" -c 'import prism_factory;print(prism_factory.__version__)')" "$HOME/.claude/skills/factory/SKILL.md"
       - name: npm package contains only the launcher
+        if: ${{ !cancelled() }}
         run: |
           npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
           python - "$RUNNER_TEMP/pack.json" <<'PY'
@@ -103,6 +75,21 @@ jobs:
           assert files == ["LICENSE", "README.md", "npm/bin/100xprism-factory.js", "npm/launcher.js", "package.json"], files
           PY
       - name: Container image builds and runs
+        if: ${{ !cancelled() }}
         run: |
           docker build -t 100xprism-factory:ci .
           docker run --rm 100xprism-factory:ci --version
+
+  macos:
+    name: macos (py3.12)
+    # The pull request already ran this; main reruns only the Linux job.
+    if: github.event_name == 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: python scripts/run_tests.py

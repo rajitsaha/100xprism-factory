@@ -36,7 +36,7 @@ The **AI-driven development life cycle (AI-DLC)** is a way for people and AI to 
 
 ## What is an AI software factory?
 
-An **AI software factory** is the tooling that makes this lifecycle repeatable in a repository. In this design, the team starts in Claude Code. A Claude supervisor proposes the plan and coordinates decisions. The Factory controller schedules tasks, applies repository policy, and records state. Claude workers and independent reviewers run in separate sessions with the team's approved 100xPrism skills, hooks, and workflows.
+An **AI software factory** is the tooling that makes this lifecycle repeatable in a repository. In this design, the team starts in Claude Code. A Claude supervisor proposes the plan and coordinates decisions. The Factory controller schedules tasks, applies repository policy, and records state. Claude workers and independent reviewers run in separate sessions. Each has its own Claude configuration, so it uses the skills, hooks, and instructions committed to the repository, not the ones in your `~/.claude`.
 
 ![Factory loops for plan review, code review, and release recovery](diagrams/02-factory-loops.png)
 
