@@ -89,9 +89,9 @@ There are two separate settings, and you can use either one or both:
   echo 'PRISM_LEDGER_DATABASE_URL=postgresql://…' > ~/.config/prism-ledger/.env
   chmod 600 ~/.config/prism-ledger/.env
   prism-ledger collect                  # creates schema `ledger` on first run
-  prism-ledger service install          # adds the hourly collection to the background jobs
+  prism-ledger service install          # adds collection every 5 minutes to the background jobs
   ```
-  If Factory itself uses an external Postgres, also add `FACTORY_DATABASE_URL=…` to that `.env` file so the hourly job can read Factory's data.
+  If Factory itself uses an external Postgres, also add `FACTORY_DATABASE_URL=…` to that `.env` file so the collection job can read Factory's data.
 
 For either one, use Supabase's **Session pooler** URL (Supabase > Connect > Session pooler). The direct `db.<ref>.supabase.co` host only works on IPv6 networks. URL-encode `@`, `:` or `/` in the password; for example, write `@` as `%40`.
 

@@ -151,12 +151,13 @@ The built-in `DockerProvider` deploys one image per pinned SHA to a local contai
 Factory's history lives in `~/.local/state/100xprism-factory/factory.sqlite3`. To keep it after cleanup and across machines, copy it to Postgres with [prism-ledger](../prism-ledger/README.md):
 
 ```bash
-cd prism-ledger
+mkdir -p ~/.config/prism-ledger
 echo 'PRISM_LEDGER_DATABASE_URL=postgresql://…?sslmode=require' > ~/.config/prism-ledger/.env
 chmod 600 ~/.config/prism-ledger/.env
-uv run prism-ledger collect        # first copy; safe to repeat
-./launchd/install.sh               # hourly snapshot + collect on macOS
-uv run prism-ledger dashboard      # http://127.0.0.1:8766/
+prism-ledger migrate               # creates schema `ledger`
+prism-ledger collect               # first copy; safe to repeat
+prism-ledger service install       # then every 5 minutes, with a daily local snapshot
+prism-ledger dashboard --open      # http://127.0.0.1:8766/
 ```
 
 To count the sessions that drove Factory before it recorded them, preview and then record them from this machine's Claude Code and Codex transcripts. It is safe to repeat, and the next collection carries the rows to the ledger:

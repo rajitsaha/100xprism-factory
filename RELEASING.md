@@ -1,6 +1,8 @@
-# Releasing 100xPrism Factory
+# Releasing 100xPrism Factory and prism-ledger
 
-A release publishes one version to PyPI, GHCR, and npm under the name `100xprism-factory` and creates a GitHub release. Pushing a tag `vX.Y.Z` that points at a commit on `main` runs [`.github/workflows/release.yml`](.github/workflows/release.yml).
+The two are released separately, from the same `main`. prism-ledger has [its own steps](#release-prism-ledger).
+
+A Factory release publishes one version to PyPI, GHCR, and npm under the name `100xprism-factory` and creates a GitHub release. Pushing a tag `vX.Y.Z` that points at a commit on `main` runs [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ## One-time setup
 
@@ -9,6 +11,15 @@ A release publishes one version to PyPI, GHCR, and npm under the name `100xprism
 3. **Environment.** In the repo settings, create the environment `pypi`. Add required reviewers if a human must approve each publish.
 
 The image is pushed to `ghcr.io/rajitsaha/100xprism-factory` with the workflow's own token, so GHCR needs no setup.
+
+## Release order
+
+100xPrism ([`rajitsaha/100xprism`](https://github.com/rajitsaha/100xprism)) asks prism-ledger for token counts and prices, and Factory ships a copy of its price table. When a change spans them, release in this order:
+
+1. prism-ledger
+2. Factory
+3. 100xPrism
+4. The website: merge its pull request into the `gh-pages` branch of the 100xPrism repository, which publishes it
 
 ## Cut a release
 
@@ -31,6 +42,23 @@ The workflow then:
 - creates the GitHub release with generated notes and the wheel and sdist attached.
 
 Nothing is published unless PyPI succeeds first. The npm package holds only a launcher: it runs the same version from PyPI through `uvx`, or `pipx run` when uv is absent.
+
+## Release prism-ledger
+
+1. Set the version in `prism-ledger/pyproject.toml`, and run `uv lock` in `prism-ledger/`.
+2. In `CHANGELOG.md`, put the notes under `### Released separately (prism-ledger X.Y.Z)`.
+3. Merge to `main`, then tag the merged commit and push the tag:
+
+   ```bash
+   git tag -a prism-ledger-vX.Y.Z -m "prism-ledger vX.Y.Z" <merged sha>
+   git push origin prism-ledger-vX.Y.Z
+   ```
+
+[`release-ledger.yml`](.github/workflows/release-ledger.yml) checks the tag against the version, runs the tests, publishes to PyPI, and creates a GitHub release that is not marked latest.
+
+## After the tag
+
+GitHub's generated notes only list pull requests. Edit the release page (`gh release edit <tag> --notes-file notes.md`) to say what changed for users, how to upgrade, and what was removed.
 
 ## If a publish fails
 

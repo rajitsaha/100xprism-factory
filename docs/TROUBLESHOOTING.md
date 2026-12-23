@@ -8,7 +8,7 @@ Every Factory command prints one JSON object on stdout. On failure it has `"stat
 100xprism-factory version                 # CLI version
 100xprism-factory doctor --repo . --json  # repo, Docker, database, skill, gh login: each with a code and a fix
 100xprism-factory status EPIC-1 --repo .  # every task's state, attempts, PRs, and blocking reason
-prism-ledger service status               # scanner, dashboard, hourly collection
+prism-ledger service status               # scanner, dashboard, collection
 ```
 
 - **Where things live:** state in `~/.local/state/100xprism-factory/` (`factory.sqlite3`, `backend.json`, `postgres/`, `inboxes/`, `worktrees/`, `locks/`); the skill in `~/.claude/skills/factory/`.

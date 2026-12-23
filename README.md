@@ -34,9 +34,9 @@ export PATH="$HOME/.local/bin:$PATH"       # add to ~/.zshrc or ~/.bashrc
 100xprism-factory doctor --json            # every check should say ready
 ```
 
-`install` puts the `/factory` skill in `~/.claude/skills/factory`, creates the database, installs or updates 100xPrism and prism-ledger, and starts prism-ledger's background scanner and dashboard (http://127.0.0.1:8766/). Pass `--no-companions` to skip the companions.
+`install` puts the `/factory` skill in `~/.claude/skills/factory`, creates the database, installs or updates 100xPrism and prism-ledger, and starts prism-ledger's background scanner and dashboard (http://127.0.0.1:8766/). prism-ledger is where all three tools get token counts and prices. Pass `--no-companions` to skip the companions.
 
-**Where usage history lives** (0.6.0 and later). Usage is always collected on this machine first; with a portal, you then sign in and it is uploaded, now and every hour.
+**Where usage history lives** (0.6.0 and later). Usage is always collected on this machine first; with a portal, you then sign in and it is uploaded, now and every 5 minutes.
 
 | Command | Where history goes |
 |---|---|
@@ -107,7 +107,7 @@ Every command prints one JSON object; on failure it has a `code` and a `message`
 |---|---|
 | `command not found: 100xprism-factory` | `uv tool update-shell` (or `pipx ensurepath`), open a new terminal |
 | `docker_engine_unreachable` | Start Docker Desktop |
-| `database_unreachable` (managed Postgres) | Docker quit and took the container down: `docker compose -f ~/.local/state/100xprism-factory/postgres/compose.yml up -d` |
+| `database_unreachable` (managed Postgres) | Docker quit and took the container down: `docker compose -f ~/.local/state/100xprism-factory/postgres/compose.yml up -d`. Since 0.6.1 it restarts by itself, once you rerun `install` |
 | `postgres_driver_missing` | An upgrade dropped the extra: run the `uv tool install --force '100xprism-factory[postgres]==…'` the message prints |
 | `backend_switch` | You use Postgres: `100xprism-factory install --database postgres` |
 | `claude_login_missing` / `claude_login_expiring` | Run `claude` and `/login`; the run resumes by itself |
@@ -131,5 +131,7 @@ All codes, causes, and recovery steps: [docs/TROUBLESHOOTING.md](https://github.
 | [Hosted portal: deploy](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/portal-deploy.md) · [design](https://github.com/rajitsaha/100xprism-factory/blob/main/docs/hosted-portal-prd.md) | The shared prism-ledger dashboard on Vercel + Supabase |
 
 ## Contribute
+
+Workers use the skills, hooks and instructions committed to the repository, not the ones in your `~/.claude`, so commit what `100xprism init` generates.
 
 Clone, run `100xprism init`, open Claude Code, and use `/factory-dev` against the checkout. See [CONTRIBUTING.md](https://github.com/rajitsaha/100xprism-factory/blob/main/CONTRIBUTING.md). Releases: push a `vX.Y.Z` tag matching `pyproject.toml`, `package.json`, and `prism_factory.__version__` ([RELEASING.md](https://github.com/rajitsaha/100xprism-factory/blob/main/RELEASING.md)).
